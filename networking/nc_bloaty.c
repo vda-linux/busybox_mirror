@@ -643,15 +643,30 @@ static int readwrite(void)
 
 	/* Ding!!  Something arrived, go check all the incoming hoppers, net first */
 		if (pfds[1].revents) {                /* net: ding! */
+			if (!pfds[1].events) {
+				/* We already saw EOF, and now POLLHUP/POLLERR:
+				 * peer won't accept our data either, we are done */
+				break;
+			}
 			rr = read(netfd, bigbuf_net, BIGSIZ);
 			if (rr <= 0) {
 				if (rr < 0 && o_verbose > 1) {
 					/* nc 1.10 doesn't do this */
 					bb_simple_perror_msg("net read");
 				}
-				pfds[1].fd = -1;                   /* don't poll for netfd anymore */
+				/* EOF only means peer won't send anymore (it may have
+				 * done shutdown(SHUT_WR) and may still read our data).
+				 * Stop reading netfd, but keep polling it with events = 0:
+				 * poll still reports POLLHUP/POLLERR, which mean
+				 * peer won't accept our data either (unix socket peer
+				 * closed it, or TCP RST, or both directions are shut down).
+				 * nc 1.10 exits on EOF instead.
+				 */
+				pfds[1].events = 0;
 				fds_open--;
 				rzleft = 0;                        /* can't write anymore: broken pipe */
+				if (pfds[1].revents & (POLLHUP | POLLERR))
+					break; /* already closed both ways */
 			} else {
 				rnleft = rr;
 				np = bigbuf_net;
