@@ -51,15 +51,7 @@ int nproc_main(int argc UNUSED_PARAM, char **argv UNUSED_PARAM)
 	} else
 #endif
 	{
-		int i;
-		unsigned sz = 2 * 1024;
-		unsigned long *mask = get_malloc_cpu_affinity(0, &sz);
-		sz /= sizeof(long);
-		for (i = 0; i < sz; i++) {
-			if (mask[i] != 0) /* most mask[i] are usually 0 */
-				count += bb_popcnt_long(mask[i]);
-		}
-		IF_FEATURE_CLEAN_UP(free(mask);)
+		count = count_allowed_cpus();
 	}
 
 	IF_LONG_OPTS(count -= ignore;)

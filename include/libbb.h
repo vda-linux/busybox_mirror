@@ -2189,6 +2189,7 @@ int read_line_input(const char* prompt, char* command, int maxsize) FAST_FUNC;
 #endif
 
 unsigned long* FAST_FUNC get_malloc_cpu_affinity(int pid, unsigned *sz);
+unsigned FAST_FUNC count_allowed_cpus(void);
 
 #ifndef COMM_LEN
 # ifdef TASK_COMM_LEN

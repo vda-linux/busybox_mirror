@@ -27,3 +27,23 @@ unsigned long* FAST_FUNC get_malloc_cpu_affinity(int pid, unsigned *sz)
 	*sz = sz_in_bytes;
 	return mask;
 }
+
+/* Number of CPUs we are allowed to run on (taskset-aware), at least 1.
+ * Useful as "how much parallel work can I do" estimate.
+ */
+//TODO: CPU affinity does not reflect container CPU quotas (cgroup cpu.max):
+//a container limited to 2 CPUs on a 64-CPU machine sees 64.
+unsigned FAST_FUNC count_allowed_cpus(void)
+{
+	unsigned sz = 2 * 1024;
+	unsigned long *mask = get_malloc_cpu_affinity(0, &sz);
+	unsigned i, count = 0;
+
+	sz /= sizeof(long);
+	for (i = 0; i < sz; i++) {
+		if (mask[i] != 0) /* most mask[i] are usually 0 */
+			count += bb_popcnt_long(mask[i]);
+	}
+	free(mask);
+	return count ? count : 1;
+}
