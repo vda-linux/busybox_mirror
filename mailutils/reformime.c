@@ -161,10 +161,13 @@ static int parse(const char *boundary, char **argv)
 
 			/* Compose target filename */
 			char *filename = (char *)find_token(tokens, "filename", NULL);
+			char *allocated;
 			if (!filename)
-				filename = xasprintf(uniq, monotonic_us());
-			else
-				filename = bb_get_last_path_component_strip(xstrdup(filename));
+				filename = allocated = xasprintf(uniq, monotonic_us());
+			else {
+				allocated = xstrdup(filename);
+				filename = bb_get_last_path_component_strip(allocated);
+			}
 
 			if (option_mask32 & OPT_X) {
 				int fd[2];
@@ -192,7 +195,7 @@ static int parse(const char *boundary, char **argv)
 				fp = xfopen_for_write(fname);
 				free(fname);
 			}
-			free(filename);
+			free(allocated);
 
 			/* write to fp */
 			end = NULL;
