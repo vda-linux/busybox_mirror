@@ -222,7 +222,8 @@ static NOINLINE void fabricate_ctrl_D_on_pty(int fd)
 
 #define TELNET_CONNECTION \
 	STRUCT_CONNECTION \
-	pid_t shell_pid;
+	pid_t shell_pid; \
+	smallint detach_now;
 
 typedef struct telnet_conn {
 	TELNET_CONNECTION
@@ -234,7 +235,6 @@ typedef struct pty_to_net {
 	TELNET_CONNECTION
 	struct net_to_pty *sibling; /* must be directly after TELNET_CONNECTION */
 	int rdidx, wridx, size;
-	unsigned deadline_us;
 	unsigned eio_count;
 //TODO: these two can be unified into one:
 	smallint respond_to_AYT;
@@ -251,7 +251,6 @@ typedef struct net_to_pty {
 	TELNET_CONNECTION
 	pty_to_net_t *sibling; /* must be directly after TELNET_CONNECTION */
 	int rdidx, wridx, size;
-	unsigned deadline_us;
 	smallint skip_LF_or_NUL;
 	/* circular buffer follows */
 #define BUF2PTY(ts) ((unsigned char*)(ts + 1))
@@ -299,43 +298,6 @@ static void ALWAYS_INLINE remove_and_free_to_net(pty_to_net_t *ts)
 //  conn->read(), ->write(), ->timeout(): return < 0 if conn freed itself.
 //  (conn parameters are void*, like "this" in callbacks: no casts needed
 //  for our conn types.)
-//
-// Theory of operation
-// (AKA "when should I close fds? when should I detach from ioloop?").
-// The fds are named read_fd and write_fd, but for clarity let's call them netfd and ptyfd.
-// net_to_pty::write
-//  if ptyfd < 0 (sibling closed it): free this conn
-//    (if sibling exists: do not close netfd, sibling uses it;
-//    if we close ptyfd: tell sibling, it reads ptyfd)
-//  write (a part of) our buffer to pty
-//  if netfd EOF was seen and everything is written: fabricate ^D,
-//    wait 20 ms, free this conn in timer
-// net_to_pty::timer
-//  handle the above "free this conn in timer", as well as if scheduled by pty_to_net::read.
-// net_to_pty::read
-//  read info our buffer
-//  if netfd read detects EOF or error (there is no way to tell pty the difference):
-//    if no sibling: close(netfd);
-//    netfd = -1; //no longer try to read, but do not detach yet
-// pty_to_net::write
-//  write (a part of) our buffer to net
-//  if pty is closed and everything is sent to net: free this conn
-//  if error on write: free this conn
-// pty_to_net::read
-//  unless shell exited + -K, read into our buffer
-//  if ptyfd read detects EOF or error, or shell exited + -K):
-//    if EIO: delay 1ms via timer. Eventually reenter and retry read. Repeat 10 times.
-//    close ptyfd, tell sibling (it writes to ptyfd), kick sibling for it to free itself
-// pty_to_net::timer
-//  enable read polling (in order to reenter pty_to_net::read)
-//
-// Each of these functions needs to not forget to enable/disable read and/or
-// write polling whenever conditions change (e.g. "buffer full -> can't read
-// into it anymore, stop polling for reading"). Bugs here cause a stall
-// (neither read nor write polled), calls to read with no free buffer,
-// calls to write with no data to write. Another easily introduced deficiency
-// is redundant calls to enable already-enabled polling (can impact performance
-// - such as unnecessary epoll(EPOLL_CTL_MOD) syscalls).
 
 static unsigned char read_byte_unescaping_IAC(int *iac_cnt, unsigned char **pp)
 {
@@ -465,7 +427,6 @@ static int net_to_pty__process_special_sequences(net_to_pty_t *ts)
 			// the write of 'A' (ordinary visible char) can be delayed!
 			// Also mishandles 255*HH case (10 bytes) by delaying its processing
 			// until at least one more byte after it is received and size becomes >= 11.
-log1("pfd:%d size:%d", ts->write_fd, size);
 			if (size < 9) // postpone parsing until have 9+ bytes
 				goto cant_write;
 			memset(&s, 0, sizeof(s)); // pixel sizes are set to 0
@@ -498,39 +459,77 @@ log1("pfd:%d size:%d", ts->write_fd, size);
 	goto inc;
 }
 
+// Theory of operation
+// (AKA "when should I close fds? when should I detach from ioloop?").
+// The fds are named read_fd and write_fd, but for clarity let's also call them netfd and ptyfd.
+//
+// Logic of EOF/error handling:
+// read side sees EOF/error:
+//  stop read polling. close read_fd if !sibling. set read_fd to -1 (flag for our write side).
+//  (sibling still has its write_fd open, and will try to write).
+//  if this is NOT a half-close EOF (if it's fatal to other side too):
+//  sibling->detach_now = 1; ioloop_set_timer(sibling, 0).
+//  if buffer is empty (if write side is not polled):
+//    if sibling shares our write_fd, set it to -1. remove this conn.
+// write side sees write error:
+//  if sibling: set read_fd = write_fd = -1 (IOW: avoid implicit fd close during detach).
+//  remove this conn.
+// On errors on ptyfd do NOT set sibling's ptyfd to -1: let it see its own error
+// (doing otherwise is a plausible pty-specific optimization, but it would require
+// disabling its polling, and having to check for ptyfd < 0 in each sibling's code).
+// IOW: handle it as if ptyfd can have half-closed state. It's safe to do so.
+// With this rule, the fds are never *changed by sibling* under your feet.
+//
+// net_to_pty::write
+//  write (a part of) our buffer to pty
+//  if netfd EOF was seen and everything is written: fabricate ^D,
+//    wait 20 ms, free this conn in timer
+// net_to_pty::timer
+//  handle the above "free this conn in timer", as well as if scheduled by pty_to_net::read.
+//  After the 20 ms pause, also make sibling detach: being the last user of ptyfd,
+//  it closes it - this hangs up the pty (^D alone does not stop e.g. readline shells).
+// net_to_pty::read
+//  read info our buffer
+//  if netfd read detects EOF or error (there is no way to tell pty the difference):
+//    if no sibling: close(netfd);
+//    netfd = -1; //no longer try to read, but do not detach yet
+// pty_to_net::write
+//  write (a part of) our buffer to net
+//  if pty is closed and everything is sent to net: free this conn
+//  if error on write: free this conn
+// pty_to_net::read
+//  unless shell exited + -K, read into our buffer
+//  if ptyfd read detects EOF or error, or shell exited + -K):
+//    if EIO: delay 1ms via timer. Eventually reenter and retry read. Repeat 10 times.
+//    close ptyfd, tell sibling (it writes to ptyfd), kick sibling for it to free itself
+// pty_to_net::timer
+//  enable read polling (in order to reenter pty_to_net::read)
+//
+// Each of these functions needs to not forget to enable/disable read and/or
+// write polling whenever conditions change (e.g. "buffer full -> can't read
+// into it anymore, stop polling for reading"). Bugs here cause a stall
+// (neither read nor write polled), calls to read with no free buffer,
+// calls to write with no data to write.
+
 /* We are called because buffer is not empty and pty is ready for writing.
  * Write some buffer data to pty, processing IACs. Update wridx and size.
  * If buffer drained and netfd < 0: schedule 20 ms final timer.
- * In all cases, change read/write polling status of us and sibling if necessary.
+ * In all cases, change read/write polling status if necessary.
  */
 static int net_to_pty__write(void *this)
 {
 	//connection_t *conn = this;
 	net_to_pty_t *ts = this;
-	unsigned wr, can_write;
-	int rc;
+	unsigned can_write;
+	int count;
 	unsigned char *buf;
 	unsigned char *found;
 
-	/* The sibling may have closed our ptyfd after getting 10 EIO's */
-	if (ts->write_fd < 0) {
-		dbg_close("%s:%d: remove_and_free_to_pty:%p wr:%d pid:%d",
-				__func__, __LINE__, ts, ts->write_fd, ts->shell_pid);
-		if (ts->sibling) {
-			/* do not close netfd: (if it's not already -1), it's in use by sibling */
-			ioloop_want_read(ts, 0); /* before changing fd */
-			ts->read_fd = -1;
-		}
-		/* else: read_fd is not set to -1 and therefore _is_ closed below */
-		remove_and_free_to_pty(ts); /* closes ts->write_fd (ptyfd) */
-		return -1; /* "don't use me anymore, I'm gone" */
-	}
-
 	buf = BUF2PTY(ts) + ts->wridx;
-	wr = MIN(TO_PTY_BUFSIZE - ts->wridx, ts->size);
+	count = MIN(TO_PTY_BUFSIZE - ts->wridx, ts->size);
 	/* wr is at least 1 here */
 
-	found = memchr(buf, IAC, wr);
+	found = memchr(buf, IAC, count);
 	if (found == buf) {
 		/* The first char is IAC.
 		 * net_to_pty__process_special_sequences() ensures
@@ -542,48 +541,48 @@ static int net_to_pty__write(void *this)
 		 */
 //TODO: advance ptr by one, and memchr up to _next_ IAC (if any):
 //this would write more data
-		rc = safe_write(ts->write_fd, buf, 1);
-		if (rc > 0) {
+		count = safe_write(ts->write_fd, buf, 1);
+		if (count > 0) {
 			//dbg_iac("wrote: IAC");
-			rc = 2;
+			count = 2;
 			goto adjust_buf;
 		}
 		/* Leave it to pty2net side to deal with closing pty on errors
 		 * (it'll see them when it tries to read pty).
 		 */
-		goto decide_whether_stop_polling;
+		goto check_for_eof_error;
 	}
 	/* No leading IACs: found != buf.
 	 * IOW: there is a "prefix" of non-IAC chars.
 	 * Write only them, and return.
 	 */
 	if (found)
-		wr = found - buf;
+		count = found - buf;
 
 	/* We map \r\n ==> \r for pragmatic reasons:
 	 * many client implementations send \r\n when
 	 * the user hits the CarriageReturn key.
 	 * See RFC 1123 3.3.1 Telnet End-of-Line Convention.
 	 */
-	found = memchr(buf, '\r', wr);
+	found = memchr(buf, '\r', count);
 	if (found)
-		wr = found - buf + 1; /* write up to and including \r */
-	rc = safe_write(ts->write_fd, buf, wr);
-	if (rc <= 0) {
-		goto decide_whether_stop_polling;
+		count = found - buf + 1; /* write up to and including \r */
+	count = safe_write(ts->write_fd, buf, count);
+	if (count <= 0) {
+		goto check_for_eof_error;
 	}
 	//dbg_iac("wrote: %s", bin_to_hex(buf, rc));
 	/* check is needed: imagine that write was _short_ */
-	if (buf[rc - 1] == '\r') /* last written byte was CR? */
+	if (buf[count - 1] == '\r') /* last written byte was CR? */
 		ts->skip_LF_or_NUL = 1;
  adjust_buf:
-	BUF2PTY_INC(ts->wridx, rc);
+	BUF2PTY_INC(ts->wridx, count);
 	if (ts->size == TO_PTY_BUFSIZE) { /* buffer transitioning from full to not-full? */
-		dbg_poll("net_to_pty__write size:TO_PTY_BUFSIZE rc:%d", rc);
+		dbg_poll("net_to_pty__write size:TO_PTY_BUFSIZE count:%d", count);
 		if (ts->read_fd >= 0)
 			ioloop_want_read(ts, 1); /* start polling netfd for reading */
 	}
-	ts->size -= rc;
+	ts->size -= count;
 	if (ts->size == 0) { /* very typical */
 		/* Avoid buffer wrapping most of the time (-> have bigger writes) */
 		//dbg_buffer("zero size");
@@ -591,13 +590,31 @@ static int net_to_pty__write(void *this)
 		ts->wridx = 0;
 		goto stop_polling_for_writing;
 	}
+	goto decide_whether_stop_polling;
+
+ check_for_eof_error:
+	if (count < 0 && errno != EAGAIN) {
+// write side sees write error:
+//  if sibling: set read_fd = write_fd = -1 (IOW: avoid implicit fd close during detach).
+//  remove this conn.
+		if (ts->sibling) {
+			ioloop_want_read(ts, 0);  // before changing fds
+			ioloop_want_write(ts, 0);
+			if (ts->sibling->write_fd >= 0)
+				ts->read_fd = -1;
+			if (ts->sibling->read_fd >= 0)
+				ts->write_fd = -1;
+		}
+		remove_and_free_to_pty(ts);
+		return -1; // "I'm gone"
+	}
  decide_whether_stop_polling:
 	/* Decide whether stop polling, or outright remove this conn? */
 	can_write = net_to_pty__process_special_sequences(ts);
 	if (!can_write) {
 		/* Wrote everything we could: buffer empty or only has incomplete IAC seq */
-		/* Do not poll for writing */
  stop_polling_for_writing:
+		/* Do not poll for writing */
 		dbg_poll("net_to_pty__write !can_write ts->size:%d", ts->size);
 		ioloop_want_write(ts, 0);
 		if (ts->read_fd < 0) {
@@ -614,52 +631,75 @@ static int net_to_pty__write(void *this)
 			 */
 			fabricate_ctrl_D_on_pty(ts->write_fd);
 			ioloop_set_timer(ts, 20000);
-			return 0; /* "I did not remove myself" */
+			//return 0; // "I did not remove myself"
 		}
 	}
-	/* else: "is buffer full?" state stays the same, do not change netfd polling */
+	// else: do not change netfd polling (we can write more)
 
-	return 0; /* "I did not remove myself" */
+	return 0; // "I did not remove myself"
 }
 
 /* Timer callback:
  * We reached the end of final 20 ms pause.
  * OR
- * sibling was closing itself, it set our >write_fd = -1 and kicked us
- * to ensure we react to it by freeing ourself.
- * Returns < 0 if we freed ourself.
+ * sibling told us to detach.
  */
 static int net_to_pty__timeout(void *this)
 {
 	net_to_pty_t *ts = this;
 
-	// ts->read_fd is < 0
-	// ts->size might be > 0 (incomplete IAC), ignore
-	dbg_close("EOF on netfd, closing ptyfd:%d", ts->write_fd);
 	if (ts->sibling) {
-		ioloop_want_read(ts->sibling, 0);
-		ts->sibling->read_fd = -1;
-		ioloop_set_timer(ts->sibling, 0);
+		pty_to_net_t *sib = ts->sibling;
+		if (!ts->detach_now) {
+			/* Our final 20 ms pause after netfd EOF ended: client is gone.
+			 * Make sibling detach too: it will be the last user of ptyfd,
+			 * its removal closes ptyfd, which hangs up the pty
+			 * (shell and its children get SIGHUP).
+			 * Our ^D is not enough: shells with line editing (readline etc),
+			 * vi and other raw mode programs don't see it as EOF
+			 * (and fabricate_ctrl_D_on_pty() does nothing in non-canonical mode).
+			 * Sibling drops its unsent data (if any).
+			 */
+			sib->detach_now = 1;
+			ioloop_set_timer(sib, 0);
+		}
+		/* Leave fds which sibling still uses to it */
+		if (sib->write_fd >= 0) { /* sibling writes to netfd */
+			ioloop_want_read(ts, 0); /* before changing fd */
+			ts->read_fd = -1;
+		}
+		if (sib->read_fd >= 0) { /* sibling reads ptyfd */
+			ioloop_want_write(ts, 0); /* before changing fd */
+			ts->write_fd = -1;
+		}
 	}
-	remove_and_free_to_pty(ts); /* closes ts->write_fd (ptyfd) */
+	remove_and_free_to_pty(ts);
 //So far ioloop code does not use this retval:
 	return -1; /* "don't use me anymore, I'm gone" */
 }
 
-/* Read from socket to buffer, stripping trailing NUL if present */
+// Read from socket to buffer
 static int net_to_pty__read(void *this)
 {
 	net_to_pty_t *ts = this;
 	int count;
-	int avail;
 
 	/* Calculate available space and contiguous segment */
 	/* we ensure we never poll for read if buffer has 0 free bytes */
-	avail = TO_PTY_BUFSIZE - ts->size; /* > 0 */
-	count = MIN(TO_PTY_BUFSIZE - ts->rdidx, avail);
+	count = TO_PTY_BUFSIZE - ts->size; /* > 0 */
+	count = MIN(TO_PTY_BUFSIZE - ts->rdidx, count);
 	/* Read into contiguous segment from rdidx */
 	count = safe_read(ts->read_fd, BUF2PTY(ts) + ts->rdidx, count);
 	if (count <= 0) {
+		if (count < 0 && errno == EAGAIN)
+			return 0; // "didn't read anything"
+// read side sees EOF/error:
+//  stop read polling. close read_fd if !sibling. set read_fd to -1 (flag for our write side).
+//  (sibling still has its write_fd open, and will try to write).
+//  if this is NOT a half-close EOF (if it's fatal to other side too):
+//  sibling->detach_now = 1; ioloop_set_timer(sibling, 0).
+//  if buffer is empty (if write side is not polled):
+//    if sibling shares our write_fd, set it to -1. remove this conn.
 		dbg_close("EOF/error on netfd:%d sibling:%p ts->polling_for_write:%d", ts->read_fd, ts->sibling, ts->polling_for_write);
 		/* There is no way to signal to pty that input is in "error state",
 		 * therefore treat both EOF and error the same.
@@ -668,6 +708,8 @@ static int net_to_pty__read(void *this)
 		if (!ts->sibling)
 			close(ts->read_fd); /* close netfd if not in use by sibling */
 		ts->read_fd = -1;
+		// (Read error is handled the same as EOF: when we are done,
+		// net_to_pty__timeout() makes sibling detach too)
 		if (!ts->polling_for_write) {
 			/* The write side is drained already,
 			 * we can't depend on it wrapping things up.
@@ -710,27 +752,12 @@ static net_to_pty_t *new_net_to_pty(int from, int to)
 	return this;
 }
 
-/* Close ptyfd (sibling writes to it: tell it) */
-static void pty_to_net__close_pty(pty_to_net_t *ts)
-{
-	dbg_close("closing ptyfd:%d", ts->read_fd);
-	if (ts->sibling) {
-		/* net2pty pipe needs to close (nowhere to write its data) */
-		ioloop_want_write(ts->sibling, 0);
-		ts->sibling->write_fd = -1;
-		ioloop_set_timer(ts->sibling, 0); /* let sibling free itself later */
-	}
-	ioloop_want_read(ts, 0); /* before close: don't poll closed fds */
-	close(ts->read_fd);
-	ts->read_fd = -1;
-}
-
-static int pty_to_net__timer(void *this)
+static int pty_to_net__timeout(void *this)
 {
 	pty_to_net_t *ts = this;
 
-	/* Were we kicked by sibling in order to remove ourselves? */
-	if (ts->read_fd < 0) {
+	// Were we kicked by sibling in order to remove ourselves?
+	if (ts->detach_now) {
 		remove_and_free_to_net(ts);
 		return -1;
 	}
@@ -746,17 +773,15 @@ static int pty_to_net__read(void *this)
 	//connection_t *conn = this;
 	pty_to_net_t *ts = this;
 	int count;
-	int avail;
 
-	if (ts->shell_pid == -1) /* -K and the process exited. Treat it as if ptyfd closed */
-		goto close_ptyfd;
+	if (ts->shell_pid == -1) // -K and the process exited. Treat it as if ptyfd had an error
+		goto pty_error;
 
 	/* Calculate available space and contiguous segment */
-	avail = TO_NET_BUFSIZE - ts->size;
+	count = TO_NET_BUFSIZE - ts->size;
 	// not zero: we are not polled for reading if buffer is full
-
 	/* Read into contiguous segment from rdidx */
-	count = MIN(TO_NET_BUFSIZE - ts->rdidx, avail);
+	count = MIN(TO_NET_BUFSIZE - ts->rdidx, count);
 	count = safe_read(ts->read_fd, BUF2NET(ts) + ts->rdidx, count);
 	if (count <= 0) {
 		if (count < 0) {
@@ -774,34 +799,52 @@ static int pty_to_net__read(void *this)
 						(unsigned)(monotonic_us() % 1000000)
 				);
 				if (ts->eio_count >= 10)
-					goto close_ptyfd;
+					goto pty_error;
 				ioloop_want_read(ts, 0); /* do not read for now */
 				ioloop_set_timer(ts, 1000);
 				return 0; /* "I read nothing", timer() will retry 1 ms later */
 			}
 			dbg_close("error on ptyfd:%d %m", ts->read_fd);
 			/* (what other read errors from pty are possible, apart from EIO?) */
+//redundant, not needed?
 			ts->eio_count = 10; /* "fatally bad error" */
-			goto close_ptyfd;
 		}
-		/* EOF. (Doesn't happen with master ptys on Linux when slave closes - always EIO instead?) */
-		dbg_close("EOF on ptyfd:%d", ts->read_fd);
-		ts->eio_count = 0;
- close_ptyfd:
-		pty_to_net__close_pty(ts); /* also sets sibling's ptyfd to -1 */
-		if (ts->size == 0) {
-			/* Wrote everything */
-			dbg_close("%s:%d: remove_and_free_to_net:%p rd:%d eio_count:%d",
-					__func__, __LINE__, ts, ts->read_fd, ts->eio_count);
+		// else: EOF (doesn't happen with master ptys on Linux when slave closes - always EIO instead?)
+// read side sees EOF/error:
+//  stop read polling. close read_fd if !sibling or sibling->write_fd < 0.
+//  set read_fd to -1 (flag for our write side).
+//  (sibling still has its write_fd open, and will try to write).
+//  if buffer is empty (if write side is not polled):
+//    if this is NOT a half-close EOF (if it's fatal to other side too):
+//    sibling->detach_now = 1; ioloop_set_timer(sibling, 0).
+//    if sibling shares our write_fd, set it to -1. remove this conn.
+//  (write path should also do
+//  sibling->detach_now = 1; ioloop_set_timer(sibling, 0).
+//  in its "if read_fd < 0" code)
+ pty_error:
+		dbg_close("closing ptyfd:%d", ts->read_fd);
+		ioloop_want_read(ts, 0);
+		if (!ts->sibling || ts->sibling->write_fd < 0)
+			close(ts->read_fd);
+		ts->read_fd = -1; // prevent close during detach
+		if (ts->size == 0
+		 && !ts->extra_byte_to_write
+		// ignore ts->respond_to_AYT=1 case: we close anyway
+		) {
+			// Nothing to drain
+			dbg_close("%s:%d: remove_and_free_to_net:%p eio_count:%d",
+					__func__, __LINE__, ts, ts->eio_count);
 			if (ts->sibling) {
-				/* set sibling's netfd to -1 */
-				ioloop_want_read(ts->sibling, 0);
-				ts->sibling->read_fd = -1;
+				//if (!ts->sibling->polling_for_write) //optimization?
+				ts->sibling->detach_now = 1;
+				ioloop_set_timer(ts->sibling, 0);
+				if (ts->sibling->read_fd >= 0)
+					ts->write_fd = -1; // prevent close during detach
 			}
-			remove_and_free_to_net(ts); /* also closes netfd */
-			return -1; /* "I'm gone" */
+			remove_and_free_to_net(ts);
+			return -1; // "I'm gone"
 		}
-		return 0; /* stay alive yet: need to flush data to net */
+		return 0; // stay alive yet: need to drain data to net
 	}
 	ts->eio_count = 0;
 
@@ -835,11 +878,14 @@ static int pty_to_net__write(void *this)
 	if (ts->extra_byte_to_write) {
 		count = safe_write(ts->write_fd, &ts->extra_byte_to_write, 1);
 		if (count == 1) {
-			if (ts->size == 0 && !ts->respond_to_AYT) {
+			ts->respond_to_AYT = 0; // the peer saw us just now
+			ts->extra_byte_to_write = 0;
+			if (ts->size == 0) {
 				/* this the only byte we wanted to send */
 				ioloop_want_write(ts, 0);
+				if (ts->read_fd < 0)
+					goto pty_is_dead;
 			}
-			ts->extra_byte_to_write = 0;
 		}
 		goto check_for_write_error; /* => 0: "I did not remove myself" */
 	}
@@ -888,40 +934,58 @@ static int pty_to_net__write(void *this)
 			goto check_for_write_error;
 	}
 
-	/* count > 1 now, and we did write _from the buffer_ */
-	if (ts->size == TO_NET_BUFSIZE)
-		if (ts->read_fd >= 0)
+	/* count >= 1 now, and we did write _from the buffer_ */
+	ts->respond_to_AYT = 0; // the peer now knows we are indeed here
+	if (ts->size == TO_NET_BUFSIZE) { /* are we currenty not polling for read? */
+		if (ts->read_fd >= 0) /* ptyfd did not error out? */
 			ioloop_want_read(ts, 1);
+	}
 	BUF2NET_INC(ts->wridx, count);
 	ts->size -= count;
-	if (ts->size == 0) { /* very typical */
-		/* Avoid buffer wrapping most of the time (-> have bigger writes) */
+	if (ts->size == 0) {
+		if (!ts->extra_byte_to_write && ts->read_fd < 0) {
+ pty_is_dead:
+			// pty is dead and buffer is drained: we are done.
+			if (ts->sibling) {
+				// do not allow sibling to happily wait for net input while pty is dead
+				ts->sibling->detach_now = 1;
+				ioloop_set_timer(ts->sibling, 0);
+				if (ts->sibling->read_fd >= 0) {
+					ioloop_want_write(ts, 0);
+					ts->write_fd = -1;
+				}
+			}
+			remove_and_free_to_net(ts);
+			return -1; // "I'm gone"
+		}
+		// Optimization: avoid buffer wrapping most of the time (-> have bigger writes)
 		//dbg_buffer("zero size");
 		ts->rdidx = 0;
 		ts->wridx = 0;
-		if (!ts->extra_byte_to_write && !ts->respond_to_AYT)
+		if (!ts->extra_byte_to_write)
 			ioloop_want_write(ts, 0);
-		return 0;
 	}
+	return 0; // "I'm still alive"
+
  check_for_write_error:
-	if (count >= 0 || errno == EAGAIN) { /* "not error" */
-		//if (count > 0)
-		//	ioloop_want_read(ts, 1);
-		//^^^ WRONG! we did not write _from the buffer_, it might be still full
+	if (count >= 0 || errno == EAGAIN) { // "not error"
 		return 0;
 	}
-	/* Assuming fatal write error */
 	/* If peer closes its read side with
 	 * shutdown(SHUT_RD), we'll see EPIPE
 	 * or ECONNRESET.
 	 * (both were seen to occur in practice)
 	 */
+// write side sees write error:
+//  if sibling: set read_fd = write_fd = -1 (IOW: avoid implicit fd close during detach).
+//  remove this conn.
 	if (ts->sibling) {
-		/* Sibling exists, don't close yet */
-		ioloop_want_read(ts, 0); /* before changing fds */
+		ioloop_want_read(ts, 0);  // before changing fds
 		ioloop_want_write(ts, 0);
-		ts->read_fd = -1;
-		ts->write_fd = -1;
+		if (ts->sibling->write_fd >= 0)
+			ts->read_fd = -1;
+		if (ts->sibling->read_fd >= 0)
+			ts->write_fd = -1;
 	}
 	dbg_close("%s:%d: remove_and_free_to_net:%p", __func__, __LINE__, ts);
 	remove_and_free_to_net(ts);
@@ -933,7 +997,7 @@ static pty_to_net_t *new_pty_to_net(int from, int to)
 	pty_to_net_t *this = xzalloc(sizeof(*this) + TO_NET_BUFSIZE);
 	this->read    = pty_to_net__read;
 	this->write   = pty_to_net__write;
-	this->timeout = pty_to_net__timer;
+	this->timeout = pty_to_net__timeout;
 	this->read_fd = from;
 	this->write_fd = to;
 	/* indexes and size are all 0 */
@@ -1859,8 +1923,8 @@ int telnetd_main(int argc UNUSED_PARAM, char **argv)
 		signal(SIGCHLD, SIG_IGN);
 
 #if ENABLE_FEATURE_TELNETD_INETD_WAIT
-	if (G.io.max_timeout >= UINT_MAX / 1000000) /* -w TMOUT capped at 4293 sec */
-		G.io.max_timeout = (UINT_MAX / 1000000) - 1;
+	if (G.io.max_timeout > IOLOOP_TIMER_MAX_SEC)
+		G.io.max_timeout = IOLOOP_TIMER_MAX_SEC;
 	G.io.max_timeout *= 1000000;
 #endif
 	G.io.flags |= IOLOOP_FLAG_EXIT_IF_TIMEOUT;
