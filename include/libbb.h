@@ -724,14 +724,15 @@ struct connection;
 typedef struct ioloop_state {
 	struct connection *conns;
 	unsigned flags;
+	/* Set to < UINT_MAX if you want to exit the loop on inactivity N usec */
 	unsigned max_timeout;
-	unsigned current_iteration_timeout;
-	unsigned last_timeout;
+	unsigned conns_with_deadlines;
 	/* select() fd sets, sized to fit the largest fd seen so far.
-	 * One allocation: [rdbits: N longs][wrbits: N longs], N = wrbits - rdbits.
-	 * Both NULL initially (N = 0).
+	 * One allocation: [rdbits: N longs][wrbits: N longs]
+	 * NULL initially. (fdbytes = N * sizeof(long) = 0).
 	 */
-	unsigned long *rdbits, *wrbits;
+	unsigned fdbytes;
+	unsigned long *rdbits;
 } ioloop_state_t;
 
 /* The list of conns is doubly-linked: ioloop_remove_conn() is O(1)
@@ -742,12 +743,16 @@ typedef struct ioloop_state {
 	struct connection *next; \
 	struct connection **pprev; \
 	ioloop_state_t *io; \
+	unsigned has_deadline; \
+	unsigned conn_deadline_us; \
+	/* Current polling status, changed by ioloop_want_read/write() */ \
+	smallint polling_for_read; \
+	smallint polling_for_write; \
 	int read_fd; \
 	int write_fd; \
-	int (*should_poll_read_fd)(void *this); \
-	int (*should_poll_write_fd)(void *this); \
 	int (*read)(void *this); \
 	int (*write)(void *this); \
+	int (*timeout)(void *this); \
 
 typedef struct connection {
 	STRUCT_CONNECTION
@@ -770,14 +775,14 @@ static ALWAYS_INLINE void free_ioloop_state(ioloop_state_t *io)
 	free(io->rdbits); /* frees wrbits too */
 	free(io);
 }
-static ALWAYS_INLINE void ioloop_decrease_current_timeout(ioloop_state_t *io, unsigned n)
-{
-	if (io->current_iteration_timeout > n)
-		io->current_iteration_timeout = n;
-}
 
 void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn);
 void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn);
+void FAST_FUNC ioloop_want_read(void *conn, int on);
+void FAST_FUNC ioloop_want_write(void *conn, int on);
+void FAST_FUNC ioloop_set_timer(void *conn, unsigned usec);
+/* Constant for -T SECONDS option parsing: cap the value to be less that this: */
+#define IOLOOP_TIMER_MAX_SEC (int)(INT_MAX / 1000000 - 1)
 enum {
 	IOLOOP_FLAG_EXIT_IF_TIMEOUT = (1 << 0),
 	IOLOOP_FLAG_EXIT_IF_EINTR   = (1 << 1),

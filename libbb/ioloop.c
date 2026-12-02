@@ -9,20 +9,125 @@
 
 #include "libbb.h"
 
+#define SANITY_CHECK 1
+
 #define DEBUG 0
+#define DEBUG_WANT_RD 0
+#define DEBUG_WANT_WR 0
 
 #if DEBUG
 # define dbg(...) bb_error_msg(__VA_ARGS__)
-static char *bin_to_hex(const void *hash_value, unsigned hash_length)
-{
-	/* xzalloc zero-terminates */
-	char *hex_value = xzalloc((hash_length * 2) + 1);
-	bin2hex(hex_value, (char*)hash_value, hash_length);
-	return auto_string(hex_value);
-}
 #else
 # define dbg(...) ((void)0)
 #endif
+
+#if DEBUG_WANT_RD
+# define dbg_wantrd(...) bb_error_msg(__VA_ARGS__)
+#else
+# define dbg_wantrd(...) ((void)0)
+#endif
+
+#if DEBUG_WANT_WR
+# define dbg_wantwr(...) bb_error_msg(__VA_ARGS__)
+#else
+# define dbg_wantwr(...) ((void)0)
+#endif
+
+#define BPL (sizeof(long) * 8)
+#define FDBIT_SET(set, fd)   ((set)[(unsigned)(fd) / BPL] |= 1UL << ((unsigned)(fd) % BPL))
+#define FDBIT_CLEAR(set, fd) ((set)[(unsigned)(fd) / BPL] &= ~(1UL << ((unsigned)(fd) % BPL)))
+#define FDBIT_ISSET(set, fd) (((set)[(unsigned)(fd) / BPL] >> ((unsigned)(fd) % BPL)) & 1)
+//^^^^ FDBIT_ISSET can be better optimized (needing only 1 intermediate, not 2)
+
+static NOINLINE unsigned grow_fdsets(ioloop_state_t *io, unsigned fd)
+{
+	uint8_t *p;
+	/* Kernel reads fd_sets in longs: size must be a multiple of sizeof(long)
+	 * (this also keeps wrbits aligned) */
+	unsigned new = (fd / BPL + 1) * sizeof(long);
+	unsigned old = io->fdbytes;
+
+	/* Must preserve bits: we are called in the middle of filling the sets */
+	p = xrealloc(io->rdbits, 2 * new);
+	io->rdbits = (void*)p;
+	/* [old, 2*old) -> [new, new+old) may overlap if new < 2*old */
+	memmove(p + new, p + old, old);           /* move wrbits */
+	memset(p + new + old, 0, new - old);      /* wrbits tail */
+	memset(p + old, 0, new - old);            /* rdbits tail */
+	return new; /* bytes */
+}
+
+/* Redundant calls (polling status does not change) are cheap NOPs:
+ * callers don't need to track polling status themselves.
+ */
+void FAST_FUNC ioloop_want_read(void *this, int on)
+{
+	connection_t *conn = this;
+	ioloop_state_t *io = conn->io;
+	int fd;
+
+	on = !!on;
+	if (conn->polling_for_read == on)
+		return;
+	conn->polling_for_read = on;
+	fd = conn->read_fd;
+#if SANITY_CHECK
+	/* Polling status changes: fd must be valid
+	 * (turn off polling *before* setting read_fd to -1) */
+	if (fd < 0)
+		bb_error_msg_and_die("BUG want read(%d,%d)", fd, on);
+#endif
+	if (on) {
+		if (fd >= io->fdbytes * 8)
+			io->fdbytes = grow_fdsets(io, fd);
+		dbg_wantrd("read on: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		FDBIT_SET(io->rdbits, fd);
+	} else {
+		dbg_wantrd("read off: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		/* fd < io->fdbytes * 8 is true: we were polling it */
+		FDBIT_CLEAR(io->rdbits, fd);
+	}
+}
+
+#define WRBITS(io) (unsigned long*) ((char*)(io)->rdbits + (io)->fdbytes)
+void FAST_FUNC ioloop_want_write(void *this, int on)
+{
+	connection_t *conn = this;
+	ioloop_state_t *io = conn->io;
+	int fd;
+
+	on = !!on;
+	if (conn->polling_for_write == on)
+		return;
+	conn->polling_for_write = on;
+	fd = conn->write_fd;
+#if SANITY_CHECK
+	/* Polling status changes: fd must be valid
+	 * (turn off polling *before* setting write_fd to -1) */
+	if (fd < 0)
+		bb_error_msg_and_die("BUG want write(%d,%d)", fd, on);
+#endif
+	if (on) {
+		if (fd >= io->fdbytes * 8)
+			io->fdbytes = grow_fdsets(io, fd);
+		dbg_wantwr("write on: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		FDBIT_SET(WRBITS(io), fd);
+	} else {
+		dbg_wantwr("write off: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		/* fd < io->fdbytes * 8 is true: we were polling it */
+		FDBIT_CLEAR(WRBITS(io), fd);
+	}
+}
+
+void FAST_FUNC ioloop_set_timer(void *this, unsigned usec)
+{
+	connection_t *conn = this;
+	conn->conn_deadline_us = monotonic_us() + usec;
+	if (!conn->has_deadline) {
+		conn->has_deadline = 1;
+		conn->io->conns_with_deadlines++;
+	}
+}
 
 /* Inserts at the head: if called from a callback during ioloop_run(),
  * the new conn is not visited until the next iteration.
@@ -44,8 +149,12 @@ void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn)
  */
 void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t *conn)
 {
-	connection_t *next = conn->next;
+	connection_t *next;
 
+	if (conn->has_deadline)
+		conn->io->conns_with_deadlines--;
+
+	next = conn->next;
 	*conn->pprev = next;
 	if (next)
 		next->pprev = conn->pprev;
@@ -54,6 +163,9 @@ void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t 
 
 void FAST_FUNC conn_close_fds(connection_t *conn)
 {
+	/* Before close: don't poll closed fds (NOPs if not polling) */
+	ioloop_want_read(conn, 0);
+	ioloop_want_write(conn, 0);
 	if (conn->read_fd >= 0)
 		close(conn->read_fd);
 	if (conn->write_fd >= 0 && conn->write_fd != conn->read_fd)
@@ -86,27 +198,6 @@ void FAST_FUNC ioloop_close_fd_in_all_conns(ioloop_state_t *io, int fd)
 }
 #endif
 
-// should_poll_write_fd() - Should ioloop poll write_fd for writability?
-// May return error if knows that write side is closed, even if it has free buffer space.
-// > 0: Yes, poll write_fd (has data to write, or can generate such data)
-//    In this case, write_fd must be valid! (it's a bug if it is < 0, can crash)
-// 0: No, don't poll write_fd currently
-// < 0: error, I probably freed myself (do not use my structure in this iteration,
-// on next iteration, if I indeed freed myself, you won't find me in the list).
-//
-// should_poll_read_fd() - Should ioloop poll read_fd for readability?
-// May return error if knows that write side is closed, even if it has free buffer space.
-// > 0: Yes, poll read_fd (has buffer space, healthy)
-//    In this case, read_fd must be valid! (it's a bug if it is < 0)
-// 0: No, don't poll read_fd. One of:
-//    Buffer is full (hopefully write() will free some)
-//    Got error/EOF, want to drain write buffer first
-// < 0: Error/EOF, I probably freed myself (do not use my structure)
-//
-// Essentially: add your "this connection is dead, close+ioloop_remove_conn(this)+free(this)" code
-// to either of the above two functions.
-// Either would work equally well from ioloop POV.
-//
 // RULE: a callback may remove/free only its own conn ("this"), never another one.
 // ioloop_run() saves conn->next before calling into a conn; if the callback
 // frees some other conn which happens to be that "next" one, ioloop_run()
@@ -154,152 +245,91 @@ void FAST_FUNC ioloop_close_fd_in_all_conns(ioloop_state_t *io, int fd)
 // After this, should_poll_write_fd() can return 0 if fd has to stay open (socket)
 // or can return -1 and free itself if fd is closed.
 
-static ALWAYS_INLINE int should_poll_write_fd(connection_t *conn)
-{
-	return conn->should_poll_write_fd(conn);
-}
-static ALWAYS_INLINE int should_poll_read_fd(connection_t *conn)
-{
-	return conn->should_poll_read_fd(conn);
-}
-static ALWAYS_INLINE int write_from_buf(connection_t *conn)
-{
-	return conn->write(conn);
-}
-static ALWAYS_INLINE int read_to_buf(connection_t *conn)
-{
-	return conn->read(conn);
-}
-
 /* Linux select() is not limited to FD_SETSIZE fds, but FD_SET/FD_ISSET are
  * (with _FORTIFY_SOURCE, glibc aborts on fd >= FD_SETSIZE).
  * Use our own bit ops on variable-sized sets.
  */
-#define BPL (sizeof(long) * 8)
-#define FDBIT_SET(set, fd)   ((set)[(unsigned)(fd) / BPL] |= 1UL << ((unsigned)(fd) % BPL))
-#define FDBIT_ISSET(set, fd) (((set)[(unsigned)(fd) / BPL] >> ((unsigned)(fd) % BPL)) & 1)
 /* NB: bit ops must stay on longs: on big-endian, fd_set bit order
  * within bytes differs from "byte fd/8, bit fd%8" */
-
-#define IO_FDBYTES(io) ((uint8_t*)((io)->wrbits) - (uint8_t*)((io)->rdbits))
-#define IO_FDBITS(io)  (IO_FDBYTES(io) * 8)
-
-static NOINLINE void grow_fdsets(ioloop_state_t *io, unsigned fd)
-{
-	uint8_t *p;
-	/* Kernel reads fd_sets in longs: size must be a multiple of sizeof(long)
-	 * (this also keeps wrbits aligned) */
-	unsigned new = (fd / BPL + 1) * sizeof(long);
-	unsigned old = IO_FDBYTES(io);
-
-	if (new <= old) return; /* paranoia */
-
-	/* Must preserve bits: we are called in the middle of filling the sets */
-	p = xrealloc(io->rdbits, 2 * new);
-	io->rdbits = (void*)p;
-	io->wrbits = (void*)(p + new);
-	/* [old, 2*old) -> [new, new+old) may overlap if new < 2*old */
-	memmove(p + new, p + old, old);           /* move wrbits */
-	memset(p + new + old, 0, new - old);      /* wrbits tail */
-	memset(p + old, 0, new - old);            /* rdbits tail */
-}
-
-static ALWAYS_INLINE int track_maxfd(ioloop_state_t *io, int fd, int maxfd)
-{
-	if (fd > maxfd) {
-		if ((unsigned)fd >= IO_FDBITS(io))
-			grow_fdsets(io, fd);
-		maxfd = fd;
-	}
-	return maxfd;
-}
 
 int FAST_FUNC ioloop_run(ioloop_state_t *io)
 {
 	connection_t *conn;
+	unsigned long *rdbits = NULL;
+	unsigned long *wrbits;
 	unsigned poll_timeout_us;
-	int maxfd;
 	int count;
+	unsigned n;
 	struct timeval tv;
 	struct timeval *tv_ptr;
 
-	io->current_iteration_timeout = io->max_timeout ? io->max_timeout : UINT_MAX;
-//bb_error_msg("io->current_iteration_timeout:%d", io->current_iteration_timeout);
  again:
-	/* The sets are contiguous: one memset clears both.
-	 * (Guard is needed: memset's arg is declared nonnull,
-	 * the compiler may assume rdbits != NULL afterwards).
-	 */
-	if (io->rdbits)
-		memset(io->rdbits, 0, 2 * IO_FDBYTES(io));
-
 	conn = io->conns;
-	if (!conn)
+	if (!conn) {
+		free(rdbits);
 		return IOLOOP_NO_CONNS;
-
-	maxfd = -1;
-	while (conn) {
-		connection_t *next;
-		int rcw, rcr;
-
-		next = conn->next; /* in case conn is freed */
-		rcw = should_poll_write_fd(conn);
-		if (rcw < 0) {
-			/* often indicates that conn is gone (freed), do not use it anymore */
-			goto next;
-		}
-		/* Do not add conn->write_fd to waiting set yet,
-		 * the *reader* may decide to abort (return rcr < 0)!
-		 * Check it first:
-		 */
-		rcr = should_poll_read_fd(conn);
-		if (rcr < 0)
-			goto next;
-		/* track_maxfd() before FDBIT_SET(): it may grow the sets */
-		if (rcw > 0) {
-			maxfd = track_maxfd(io, conn->write_fd, maxfd);
-			FDBIT_SET(io->wrbits, conn->write_fd);
-		}
-		if (rcr > 0) {
-			maxfd = track_maxfd(io, conn->read_fd, maxfd);
-			FDBIT_SET(io->rdbits, conn->read_fd);
-		}
- next:
-		conn = next;
 	}
-	if (!io->conns)
+
+	poll_timeout_us = io->max_timeout ? io->max_timeout : UINT_MAX;
+	if (io->conns_with_deadlines != 0) {
+		unsigned now = monotonic_us();
+		while (conn) {
+			connection_t *next;
+			next = conn->next; /* in case conn is freed */
+			if (!conn->has_deadline)
+				goto next;
+			n = conn->conn_deadline_us - now;
+			if ((int)n >= 0) {
+				if (n < poll_timeout_us)
+					poll_timeout_us = n;
+				goto next;
+			}
+			conn->has_deadline = 0;
+			io->conns_with_deadlines--;
+			conn->timeout(conn); // how to use return value?!
+			/* NB: can re-arm its deadline! (has_deadline can be 1 again here) */
+			if (io->conns_with_deadlines == 0)
+				break;
+ next:
+			conn = next;
+		}
+	}
+	if (!io->conns) {
+		free(rdbits);
 		return IOLOOP_NO_CONNS; /* all conns removed themselves before we reached polling */
+	}
 
-	poll_timeout_us = io->current_iteration_timeout;
-	/* May be useful to know after loop exit: */
-	io->last_timeout = poll_timeout_us;
 	dbg("poll_timeout_us:%d", poll_timeout_us);
-
 	tv_ptr = NULL; /* infinite timeout */
 	if (poll_timeout_us != UINT_MAX) {
 		tv.tv_sec = poll_timeout_us / 1000000;
 		tv.tv_usec = poll_timeout_us % 1000000;
 		tv_ptr = &tv;
 	}
-	maxfd++; /* now: highest fd + 1, or 0 if no fds to wait on */
-	/* If maxfd == 0, sets are not accessed (they may be NULL) */
-	count = select(maxfd, (fd_set*)io->rdbits, (fd_set*)io->wrbits, NULL, tv_ptr);
+
+	/* Okay, let's poll for the ready fds! */
+	n = io->fdbytes;
+	rdbits = xrealloc(rdbits, n * 2);
+	memcpy(rdbits, io->rdbits, n * 2);
+	wrbits = (void*) ((char*)rdbits + n);
+	n *= 8; /* how many bits in sets, same as number of fds, same as maxfd+1 */
+	count = select(n, (void*)rdbits, (void*)wrbits, NULL, tv_ptr);
 	dbg("select:%d", count);
-
-	/* Any function in the loop can change it, modifying next select() timeout */
-	io->current_iteration_timeout = io->max_timeout ? io->max_timeout : UINT_MAX;
-	dbg("io->current_iteration_timeout:%d", io->current_iteration_timeout);
-
 	if (count <= 0) {
 		/* 0: timeout */
-		if (count == 0 && (io->flags & IOLOOP_FLAG_EXIT_IF_TIMEOUT))
+		if (count == 0 && (io->flags & IOLOOP_FLAG_EXIT_IF_TIMEOUT)) {
+			free(rdbits);
 			return IOLOOP_TIMEOUT;
+		}
 		/* < 0: EINTR or ENOMEM */
-		if (count < 0 && (io->flags & IOLOOP_FLAG_EXIT_IF_EINTR) && errno == EINTR)
+		if (count < 0 && (io->flags & IOLOOP_FLAG_EXIT_IF_EINTR) && errno == EINTR) {
+			free(rdbits);
 			return IOLOOP_EINTR;
+		}
 		goto again;
 	}
 
+	/* Process what we found */
 	conn = io->conns;
 	while (conn) {
 		connection_t *next = conn->next; /* in case conn freed */
@@ -308,24 +338,29 @@ int FAST_FUNC ioloop_run(ioloop_state_t *io)
 
 		/* We do check for valid fd >=0: this means that conns
 		 * may prevent I/O of other conns by setting fds to -1.
-		 * fd < maxfd check: conns inserted (or fds changed) after
-		 * the sets were filled may have fds beyond the sets' size.
+		 * fd < maxfd+1 check: conns inserted after sets
+		 * were filled may have fds beyond the sets' size.
 		 */
 		fd = conn->write_fd;
 		dbg("conn->write_fd:%d ?", fd);
-		if (fd >= 0 && fd < maxfd && FDBIT_ISSET(io->wrbits, fd)) {
+		if (fd >= 0 && fd < n && FDBIT_ISSET(wrbits, fd)) {
 			dbg("conn->write_fd:%d ready", fd);
-			rcw = write_from_buf(conn);
+			rcw = conn->write(conn);
+			dbg("conn->write_fd:%d returned %d", fd, rcw);
 			if (rcw < 0) {
 				/* often indicates that conn is gone (freed), do not use it anymore */
 				goto next1;
 			}
+			if (--count == 0)
+				break;
 		}
 		fd = conn->read_fd;
 		dbg("conn->read_fd:%d ?", fd);
-		if (fd >= 0 && fd < maxfd && FDBIT_ISSET(io->rdbits, fd)) {
+		if (fd >= 0 && fd < n && FDBIT_ISSET(rdbits, fd)) {
 			dbg("conn->read_fd:%d ready", fd);
-			read_to_buf(conn);
+			conn->read(conn);
+			if (--count == 0)
+				break;
 		}
  next1:
 		conn = next;
