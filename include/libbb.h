@@ -727,7 +727,6 @@ typedef struct ioloop_state {
 	unsigned max_timeout;
 	unsigned current_iteration_timeout;
 	unsigned last_timeout;
-	int (*pre_poll_callback)(struct ioloop_state*);
 	/* select() fd sets, sized to fit the largest fd seen so far.
 	 * One allocation: [rdbits: N longs][wrbits: N longs], N = wrbits - rdbits.
 	 * Both NULL initially (N = 0).
@@ -735,8 +734,13 @@ typedef struct ioloop_state {
 	unsigned long *rdbits, *wrbits;
 } ioloop_state_t;
 
+/* The list of conns is doubly-linked: ioloop_remove_conn() is O(1)
+ * (matters for servers with many short-lived conns).
+ * pprev points to the previous conn's "next", or to io->conns.
+ */
 #define STRUCT_CONNECTION \
 	struct connection *next; \
+	struct connection **pprev; \
 	ioloop_state_t *io; \
 	int read_fd; \
 	int write_fd; \

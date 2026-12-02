@@ -24,23 +24,32 @@ static char *bin_to_hex(const void *hash_value, unsigned hash_length)
 # define dbg(...) ((void)0)
 #endif
 
+/* Inserts at the head: if called from a callback during ioloop_run(),
+ * the new conn is not visited until the next iteration.
+ */
 void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn)
 {
+	connection_t *next = io->conns;
+
 	conn->io = io;
-	conn->next = io->conns;
+	conn->next = next;
+	conn->pprev = &io->conns;
+	if (next)
+		next->pprev = &conn->next;
 	io->conns = conn;
 }
 
-void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn)
+/* O(1). Must be called only once, only for an inserted conn
+ * (removing twice crashes on NULL pprev - better than corrupting the list).
+ */
+void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t *conn)
 {
-	connection_t **pp = &io->conns;
-	while (*pp) {
-		if (*pp == conn) {
-			*pp = conn->next;
-			return;
-		}
-		pp = &(*pp)->next;
-	}
+	connection_t *next = conn->next;
+
+	*conn->pprev = next;
+	if (next)
+		next->pprev = conn->pprev;
+	conn->pprev = NULL;
 }
 
 void FAST_FUNC conn_close_fds(connection_t *conn)
@@ -97,6 +106,16 @@ void FAST_FUNC ioloop_close_fd_in_all_conns(ioloop_state_t *io, int fd)
 // Essentially: add your "this connection is dead, close+ioloop_remove_conn(this)+free(this)" code
 // to either of the above two functions.
 // Either would work equally well from ioloop POV.
+//
+// RULE: a callback may remove/free only its own conn ("this"), never another one.
+// ioloop_run() saves conn->next before calling into a conn; if the callback
+// frees some other conn which happens to be that "next" one, ioloop_run()
+// uses freed memory. To make a sibling conn go away, signal it instead
+// (e.g. set its read_fd/write_fd to -1, or set a flag), and let it
+// remove+free itself in its own should_poll_*() call on the next iteration.
+// (telnetd's net_to_pty/pty_to_net pair is an example.)
+// Inserting new conns from callbacks is fine (they are inserted at the head,
+// and are first visited on the next iteration).
 //
 // write() - Perform write
 // Even if poll shows that write_fd become ready, the method will not be called if conn->write_fd become < 0.
