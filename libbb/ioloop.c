@@ -6,6 +6,7 @@
  */
 //kbuild:lib-$(CONFIG_TELNETD) += ioloop.o
 //kbuild:lib-$(CONFIG_TELNET) += ioloop.o
+//kbuild:lib-$(CONFIG_UHTTPD) += ioloop.o
 
 #include "libbb.h"
 
