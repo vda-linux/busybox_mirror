@@ -726,7 +726,7 @@ typedef struct ioloop_state {
 	unsigned flags;
 	/* Set to < UINT_MAX if you want to exit the loop on inactivity N usec */
 	unsigned max_timeout;
-	unsigned conns_with_deadlines;
+	unsigned flows_with_deadlines;
 	/* select() fd sets, sized to fit the largest fd seen so far.
 	 * One allocation: [rdbits: N longs][wrbits: N longs]
 	 * NULL initially. (fdbytes = N * sizeof(long) = 0).
@@ -734,6 +734,35 @@ typedef struct ioloop_state {
 	unsigned fdbytes;
 	unsigned long *rdbits;
 } ioloop_state_t;
+
+/* A conn has two flows of data: f12 and f21 ("from 1 to 2" and back).
+ * Each flow is like a unidirectional connection: it reads its read_fd
+ * and writes its write_fd. The flows can share fds: e.g. telnetd's
+ * f12 reads socket and writes pty, f21 reads pty and writes socket.
+ * One-directional conns leave f21's fds at -1 (and its callbacks NULL).
+ * An fd may be used only by one conn (but by both its flows).
+ * Callbacks get the conn ("this"), not the flow;
+ * they return < 0 if they freed the conn.
+ */
+#define STRUCT_FLOW \
+	int read_fd; \
+	int write_fd; \
+	/* Current polling status, changed by ioloop_want_read/write() */ \
+	smallint polling_for_read; \
+	smallint polling_for_write; \
+	smallint has_deadline; \
+	unsigned deadline_us; \
+	int (*read)(void *this); \
+	int (*write)(void *this); \
+	int (*timeout)(void *this); \
+
+typedef struct ioloop_flow {
+	STRUCT_FLOW
+} ioloop_flow_t;
+enum {
+	IOLOOP_FLOW12 = 0,
+	IOLOOP_FLOW21 = 1,
+};
 
 /* The list of conns is doubly-linked: ioloop_remove_conn() is O(1)
  * (matters for servers with many short-lived conns).
@@ -743,16 +772,8 @@ typedef struct ioloop_state {
 	struct connection *next; \
 	struct connection **pprev; \
 	ioloop_state_t *io; \
-	unsigned has_deadline; \
-	unsigned conn_deadline_us; \
-	/* Current polling status, changed by ioloop_want_read/write() */ \
-	smallint polling_for_read; \
-	smallint polling_for_write; \
-	int read_fd; \
-	int write_fd; \
-	int (*read)(void *this); \
-	int (*write)(void *this); \
-	int (*timeout)(void *this); \
+	ioloop_flow_t f12; \
+	ioloop_flow_t f21; \
 
 typedef struct connection {
 	STRUCT_CONNECTION
@@ -763,6 +784,7 @@ static ALWAYS_INLINE void free_connection(connection_t *conn)
 	free(conn);
 }
 
+/* Close all fds of the conn (each only once, even if shared by flows) */
 void FAST_FUNC conn_close_fds(connection_t *conn);
 void FAST_FUNC conn_close_fds_remove_and_free(connection_t *conn);
 static ALWAYS_INLINE ioloop_state_t *new_ioloop_state(void)
@@ -776,11 +798,32 @@ static ALWAYS_INLINE void free_ioloop_state(ioloop_state_t *io)
 	free(io);
 }
 
+/* Allocate a conn (size: of user's struct starting with STRUCT_CONNECTION):
+ * zero-filled, but all fds are -1 (0 is a valid fd!)
+ */
+void* FAST_FUNC new_ioloop_connection(unsigned size);
+/* For conns allocated otherwise (e.g. malloc, to not die on OOM):
+ * STRUCT_CONNECTION part must be zeroed, this sets all fds to -1 */
+void FAST_FUNC ioloop_init_connection(void *conn);
 void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn);
 void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn);
-void FAST_FUNC ioloop_want_read(void *conn, int on);
-void FAST_FUNC ioloop_want_write(void *conn, int on);
-void FAST_FUNC ioloop_set_timer(void *conn, unsigned usec);
+/* "conn" parameters are void*, like "this" in callbacks:
+ * user conn types (which start with STRUCT_CONNECTION) need no casts.
+ * flow is IOLOOP_FLOW12 or IOLOOP_FLOW21.
+ */
+void FAST_FUNC ioloop_want_read(void *conn, int flow, int on);
+void FAST_FUNC ioloop_want_write(void *conn, int flow, int on);
+void FAST_FUNC ioloop_set_timer(void *conn, int flow, unsigned usec);
+/* The flow is done with its read_fd / write_fd: stop polling it,
+ * close it unless the other flow still uses it, set it to -1.
+ * Returns 1 if the conn has no fds left (caller may remove+free it).
+ */
+int FAST_FUNC ioloop_flow_drop_read_fd(void *conn, int flow);
+int FAST_FUNC ioloop_flow_drop_write_fd(void *conn, int flow);
+int FAST_FUNC ioloop_flow_drop_fds(void *conn, int flow);
+/* Same, but the fd is not owned by the conn (e.g. stdin/stdout): don't close it */
+int FAST_FUNC ioloop_flow_forget_read_fd(void *conn, int flow);
+int FAST_FUNC ioloop_flow_forget_write_fd(void *conn, int flow);
 /* Constant for -T SECONDS option parsing: cap the value to be less that this: */
 #define IOLOOP_TIMER_MAX_SEC (int)(INT_MAX / 1000000 - 1)
 enum {

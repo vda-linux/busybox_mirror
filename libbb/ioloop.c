@@ -33,6 +33,59 @@
 # define dbg_wantwr(...) ((void)0)
 #endif
 
+// A conn has two flows of data, f12 and f21. Each flow reads its read_fd
+// and writes its write_fd, has its own read(), write() and timeout()
+// callbacks, polling status and timer. Flows of one conn can share fds
+// (typical: a socket is read by one flow and written by the other).
+// Examples:
+//  telnetd:   f12: socket -> pty,      f21: pty -> socket
+//  telnet:    f12: socket -> stdout,   f21: stdin -> socket
+//  CGI relay: f12: socket -> CGI's stdin pipe, f21: CGI's stdout pipe -> socket
+//  inetd mode: socket can be read via fd 0 and written via fd 1.
+//  One-directional conns (e.g. accept): f21's fds are -1.
+// An fd may be used only by one conn: ioloop's per-fd state (and epoll)
+// can then be computed from this conn's flows alone.
+//
+// The conn owns its fds. ioloop_flow_drop_read_fd() / _write_fd() say
+// "this flow is done with this fd": the fd is closed unless the other flow
+// (or the other side of the same flow) still uses it. Thus flows never need
+// to know whether the fd is shared, and no "set fd to -1 so that it's not
+// closed" tricks are needed. When the conn has no fds left, it can be
+// removed and freed.
+//
+// RULE: a callback may remove/free only its own conn ("this"), never another one.
+// ioloop_run() saves conn->next before calling into a conn; if the callback
+// frees some other conn which happens to be that "next" one, ioloop_run()
+// uses freed memory. To make another conn go away, signal it instead
+// (e.g. set a flag in it and set its timer to 0), and let it remove+free
+// itself in its own callback. Inserting new conns from callbacks is fine
+// (they are inserted at the head, and are first visited on the next iteration).
+//
+// read(), write(), timeout() return value:
+// >= 0: No error (ioloop does not handle 0 specially)
+// < 0: I freed the conn (do not use it). Other callbacks of this conn
+//      are not called in this iteration.
+// A read()/write() callback is called only if its flow still polls the fd
+// (e.g. another callback of the same conn may turn its polling off,
+// or drop its fd, in this iteration).
+//
+// Polling: ioloop_want_read/write(conn, flow, 1/0). Redundant calls are
+// cheap NOPs, callers don't need to track polling status themselves.
+// Turn off polling before changing a flow's fd (ioloop_flow_drop_*()
+// do it for you).
+//
+// Write function, if it performs some processing, needs to account for the possibility
+// that any "incomplete data, can't write, wait for more" logic should also check whether
+// "more" is even possible: read side may be at EOF.
+// Thus a hang: read not reading, write waits for more data.
+//
+// One-sided close, such as when HTTP/1.x client sends us
+// "GET / HTTP/1.1\r\n\r\n" and closes its writing side with shutdown(SHUT_WR):
+// when the flow's read() sees EOF, it drops its read_fd (stops reading);
+// write() flushes remaining data to write_fd and then signals EOF to it:
+// shutdown(SHUT_WR) for sockets, close() for pipes (how to do this for ptys!?)
+// or simply drops it.
+
 #define BPL (sizeof(long) * 8)
 #define FDBIT_SET(set, fd)   ((set)[(unsigned)(fd) / BPL] |= 1UL << ((unsigned)(fd) % BPL))
 #define FDBIT_CLEAR(set, fd) ((set)[(unsigned)(fd) / BPL] &= ~(1UL << ((unsigned)(fd) % BPL)))
@@ -57,76 +110,187 @@ static NOINLINE unsigned grow_fdsets(ioloop_state_t *io, unsigned fd)
 	return new; /* bytes */
 }
 
-/* Redundant calls (polling status does not change) are cheap NOPs:
- * callers don't need to track polling status themselves.
- */
-void FAST_FUNC ioloop_want_read(void *this, int on)
+static ALWAYS_INLINE ioloop_flow_t *get_flow(void *conn, int flow)
 {
-	connection_t *conn = this;
-	ioloop_state_t *io = conn->io;
+	connection_t *c = conn;
+	return flow == IOLOOP_FLOW12 ? &c->f12 : &c->f21;
+}
+
+#if SANITY_CHECK
+/* Proposed rule (testing whether it's viable): fds can be shared only as
+ * "endpoint 1": f12.read_fd == f21.write_fd,
+ * "endpoint 2": f21.read_fd == f12.write_fd.
+ * A flow never reads and writes the same fd, two flows never both
+ * read (or both write) the same fd.
+ * If it holds, fd_is_used() and future epoll code can be simpler.
+ */
+static void check_fd_sharing_rule(connection_t *c)
+{
+	int r12 = c->f12.read_fd, w12 = c->f12.write_fd;
+	int r21 = c->f21.read_fd, w21 = c->f21.write_fd;
+	if ((r12 >= 0 && (r12 == w12 || r12 == r21))
+	 || (w21 >= 0 && (w21 == r21 || w21 == w12))
+	) {
+		bb_error_msg_and_die("BUG fd sharing: f12:%d->%d f21:%d->%d", r12, w12, r21, w21);
+	}
+}
+#else
+# define check_fd_sharing_rule(c) ((void)0)
+#endif
+
+#define WRBITS(io) (unsigned long*) ((char*)(io)->rdbits + (io)->fdbytes)
+
+void FAST_FUNC ioloop_want_read(void *conn, int flow, int on)
+{
+	ioloop_state_t *io = ((connection_t*)conn)->io;
+	ioloop_flow_t *f = get_flow(conn, flow);
 	int fd;
 
 	on = !!on;
-	if (conn->polling_for_read == on)
+	if (f->polling_for_read == on)
 		return;
-	conn->polling_for_read = on;
-	fd = conn->read_fd;
+	f->polling_for_read = on;
+	fd = f->read_fd;
 #if SANITY_CHECK
 	/* Polling status changes: fd must be valid
 	 * (turn off polling *before* setting read_fd to -1) */
 	if (fd < 0)
-		bb_error_msg_and_die("BUG want read(%d,%d)", fd, on);
+		bb_error_msg_and_die("BUG want read(flow:%d,fd:%d,%d)", flow, fd, on);
 #endif
 	if (on) {
+		check_fd_sharing_rule(conn);
 		if (fd >= io->fdbytes * 8)
 			io->fdbytes = grow_fdsets(io, fd);
-		dbg_wantrd("read on: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		dbg_wantrd("read on: flow:%d fd:%d io->fdbytes*8:%d", flow, fd, io->fdbytes * 8);
 		FDBIT_SET(io->rdbits, fd);
 	} else {
-		dbg_wantrd("read off: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		dbg_wantrd("read off: flow:%d fd:%d io->fdbytes*8:%d", flow, fd, io->fdbytes * 8);
 		/* fd < io->fdbytes * 8 is true: we were polling it */
 		FDBIT_CLEAR(io->rdbits, fd);
 	}
 }
 
-#define WRBITS(io) (unsigned long*) ((char*)(io)->rdbits + (io)->fdbytes)
-void FAST_FUNC ioloop_want_write(void *this, int on)
+void FAST_FUNC ioloop_want_write(void *conn, int flow, int on)
 {
-	connection_t *conn = this;
-	ioloop_state_t *io = conn->io;
+	ioloop_state_t *io = ((connection_t*)conn)->io;
+	ioloop_flow_t *f = get_flow(conn, flow);
 	int fd;
 
 	on = !!on;
-	if (conn->polling_for_write == on)
+	if (f->polling_for_write == on)
 		return;
-	conn->polling_for_write = on;
-	fd = conn->write_fd;
+	f->polling_for_write = on;
+	fd = f->write_fd;
 #if SANITY_CHECK
 	/* Polling status changes: fd must be valid
 	 * (turn off polling *before* setting write_fd to -1) */
 	if (fd < 0)
-		bb_error_msg_and_die("BUG want write(%d,%d)", fd, on);
+		bb_error_msg_and_die("BUG want write(flow:%d,fd:%d,%d)", flow, fd, on);
 #endif
 	if (on) {
+		check_fd_sharing_rule(conn);
 		if (fd >= io->fdbytes * 8)
 			io->fdbytes = grow_fdsets(io, fd);
-		dbg_wantwr("write on: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		dbg_wantwr("write on: flow:%d fd:%d io->fdbytes*8:%d", flow, fd, io->fdbytes * 8);
 		FDBIT_SET(WRBITS(io), fd);
 	} else {
-		dbg_wantwr("write off: fd:%d io->fdbytes*8:%d", fd, io->fdbytes * 8);
+		dbg_wantwr("write off: flow:%d fd:%d io->fdbytes*8:%d", flow, fd, io->fdbytes * 8);
 		/* fd < io->fdbytes * 8 is true: we were polling it */
 		FDBIT_CLEAR(WRBITS(io), fd);
 	}
 }
 
-void FAST_FUNC ioloop_set_timer(void *this, unsigned usec)
+void FAST_FUNC ioloop_set_timer(void *conn, int flow, unsigned usec)
+{
+	ioloop_flow_t *f = get_flow(conn, flow);
+
+	f->deadline_us = monotonic_us() + usec;
+	if (!f->has_deadline) {
+		f->has_deadline = 1;
+		((connection_t*)conn)->io->flows_with_deadlines++;
+	}
+}
+
+/* Is fd still used by any of conn's flows? */
+static int fd_is_used(connection_t *conn, int fd)
+{
+	return conn->f12.read_fd == fd || conn->f12.write_fd == fd
+	    || conn->f21.read_fd == fd || conn->f21.write_fd == fd;
+}
+
+static int conn_has_no_fds(connection_t *conn)
+{
+	/* All are < 0 if and only if their bitwise AND is < 0
+	 * (sign bit survives AND only if it's set in all of them) */
+	return (conn->f12.read_fd & conn->f12.write_fd & conn->f21.read_fd & conn->f21.write_fd) < 0;
+}
+
+static int release_read_fd(void *conn, int flow, int do_close)
+{
+	ioloop_flow_t *f = get_flow(conn, flow);
+	int fd = f->read_fd;
+
+	if (fd >= 0) {
+		ioloop_want_read(conn, flow, 0); /* before changing fd */
+		f->read_fd = -1;
+		if (do_close && !fd_is_used(conn, fd))
+			close(fd);
+	}
+	return conn_has_no_fds(conn);
+}
+
+static int release_write_fd(void *conn, int flow, int do_close)
+{
+	ioloop_flow_t *f = get_flow(conn, flow);
+	int fd = f->write_fd;
+
+	if (fd >= 0) {
+		ioloop_want_write(conn, flow, 0); /* before changing fd */
+		f->write_fd = -1;
+		if (do_close && !fd_is_used(conn, fd))
+			close(fd);
+	}
+	return conn_has_no_fds(conn);
+}
+
+int FAST_FUNC ioloop_flow_drop_read_fd(void *conn, int flow)
+{
+	return release_read_fd(conn, flow, 1);
+}
+
+int FAST_FUNC ioloop_flow_drop_write_fd(void *conn, int flow)
+{
+	return release_write_fd(conn, flow, 1);
+}
+
+int FAST_FUNC ioloop_flow_forget_read_fd(void *conn, int flow)
+{
+	return release_read_fd(conn, flow, 0);
+}
+
+int FAST_FUNC ioloop_flow_forget_write_fd(void *conn, int flow)
+{
+	return release_write_fd(conn, flow, 0);
+}
+
+int FAST_FUNC ioloop_flow_drop_fds(void *conn, int flow)
+{
+	ioloop_flow_drop_read_fd(conn, flow);
+	return ioloop_flow_drop_write_fd(conn, flow);
+}
+
+void FAST_FUNC ioloop_init_connection(void *this)
 {
 	connection_t *conn = this;
-	conn->conn_deadline_us = monotonic_us() + usec;
-	if (!conn->has_deadline) {
-		conn->has_deadline = 1;
-		conn->io->conns_with_deadlines++;
-	}
+	conn->f12.read_fd = conn->f12.write_fd = -1;
+	conn->f21.read_fd = conn->f21.write_fd = -1;
+}
+
+void* FAST_FUNC new_ioloop_connection(unsigned size)
+{
+	void *conn = xzalloc(size);
+	ioloop_init_connection(conn);
+	return conn;
 }
 
 /* Inserts at the head: if called from a callback during ioloop_run(),
@@ -151,8 +315,10 @@ void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t 
 {
 	connection_t *next;
 
-	if (conn->has_deadline)
-		conn->io->conns_with_deadlines--;
+	if (conn->f12.has_deadline)
+		conn->io->flows_with_deadlines--;
+	if (conn->f21.has_deadline)
+		conn->io->flows_with_deadlines--;
 
 	next = conn->next;
 	*conn->pprev = next;
@@ -163,15 +329,9 @@ void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t 
 
 void FAST_FUNC conn_close_fds(connection_t *conn)
 {
-	/* Before close: don't poll closed fds (NOPs if not polling) */
-	ioloop_want_read(conn, 0);
-	ioloop_want_write(conn, 0);
-	if (conn->read_fd >= 0)
-		close(conn->read_fd);
-	if (conn->write_fd >= 0 && conn->write_fd != conn->read_fd)
-		close(conn->write_fd);
-	conn->write_fd = -1;
-	conn->read_fd = -1;
+	/* Each fd is closed once: when the last field referring to it is dropped */
+	ioloop_flow_drop_fds(conn, IOLOOP_FLOW12);
+	ioloop_flow_drop_fds(conn, IOLOOP_FLOW21);
 }
 
 void FAST_FUNC conn_close_fds_remove_and_free(connection_t *conn)
@@ -181,69 +341,33 @@ void FAST_FUNC conn_close_fds_remove_and_free(connection_t *conn)
 	free_connection(conn);
 }
 
-#ifdef UNUSED
-void FAST_FUNC ioloop_close_fd_in_all_conns(ioloop_state_t *io, int fd)
+/* If flow's timer expired, run its timeout(). Update poll timeout.
+ * Returns < 0 if conn was freed.
+ */
+static int run_flow_timer(ioloop_state_t *io, connection_t *conn, ioloop_flow_t *f,
+		unsigned now, unsigned *poll_timeout_us)
 {
-	connection_t *conn;
+	unsigned n;
 
-	close(fd);
-	conn = io->conns;
-	while (conn) {
-		if (conn->read_fd == fd)
-			conn->read_fd = -1;
-		if (conn->write_fd == fd)
-			conn->write_fd = -1;
-		conn = conn->next;
+	if (!f->has_deadline)
+		return 0;
+	n = f->deadline_us - now;
+	if ((int)n < 0) {
+		f->has_deadline = 0;
+		io->flows_with_deadlines--;
+		if (f->timeout(conn) < 0)
+			return -1; /* conn is gone */
+		/* timeout() may have re-armed the timer: account for it */
+		if (!f->has_deadline)
+			return 0;
+		n = f->deadline_us - now;
+		if ((int)n < 0)
+			n = 0;
 	}
+	if (n < *poll_timeout_us)
+		*poll_timeout_us = n;
+	return 0;
 }
-#endif
-
-// RULE: a callback may remove/free only its own conn ("this"), never another one.
-// ioloop_run() saves conn->next before calling into a conn; if the callback
-// frees some other conn which happens to be that "next" one, ioloop_run()
-// uses freed memory. To make a sibling conn go away, signal it instead
-// (e.g. set its read_fd/write_fd to -1, or set a flag), and let it
-// remove+free itself in its own should_poll_*() call on the next iteration.
-// (telnetd's net_to_pty/pty_to_net pair is an example.)
-// Inserting new conns from callbacks is fine (they are inserted at the head,
-// and are first visited on the next iteration).
-//
-// write() - Perform write
-// Even if poll shows that write_fd become ready, the method will not be called if conn->write_fd become < 0.
-// However, changing it to another fd >= 0 is a bug.
-// >= 0: No error (ioloop() does not handle 0 specially)
-// < 0: Error occurred, I probably freed myself (do not use my structure)
-//
-// Error returns from read() and write() will skip the opposite op.
-// (Which one happens first depends on ioloop_run() code, as I write this, write()
-// is done first - therefore read() can't skip write()).
-// IOW: if you "remove(this)" in either of them you MUST return < 0.
-//
-// Write function, if it performs some processing, needs to account for the possibility
-// that any "incomplete data, can't write, wait for more" logic should also check whether
-// "more" is even possible: your other code may know that the read side is at EOF,
-// and arrange for it to not be polled. Thus a hang: read not reading, write waits for more data.
-//
-// read() - Perform read
-// Will not be called if read_fd become < 0.
-// >= 0: No error (0 is EOF, ioloop() does not handle 0 specially)
-// < 0: Error occurred, I probably freed myself (do not use my structure)
-//
-// Putting "this connection is dead, close+remove+free" code into read function
-// is often inconvenient: if you got EOF/error on read, you still want to poll write side
-// and try to write out the buffered data to it. Which means read() can't "remove+free".
-// Instead, you can remember EOF/error and make future should_poll_read_fd() respond 0.
-// One way is to close (if possible) read_fd, set it to -1 and use as a flag.
-//
-// If need to support one-sided close, such as when HTTP/1.x client sends us
-// "GET / HTTP/1.1\r\n\r\n" and closes its writing side with shutdown(SHUT_WR),
-// the idiom is that when read() sees EOF, it sets conn->read_fd to -1
-// and subsequently should_poll_read_fd() always return 0 (no more attempts to read);
-// write() flushes all remaining data to conn->write_fd and then signals EOF
-// to write_fd: shutdown(SHUT_WR) for sockets, close() for pipes
-// (how to do this for ptys!?).
-// After this, should_poll_write_fd() can return 0 if fd has to stay open (socket)
-// or can return -1 and free itself if fd is closed.
 
 /* Linux select() is not limited to FD_SETSIZE fds, but FD_SET/FD_ISSET are
  * (with _FORTIFY_SOURCE, glibc aborts on fd >= FD_SETSIZE).
@@ -271,26 +395,14 @@ int FAST_FUNC ioloop_run(ioloop_state_t *io)
 	}
 
 	poll_timeout_us = io->max_timeout ? io->max_timeout : UINT_MAX;
-	if (io->conns_with_deadlines != 0) {
+	if (io->flows_with_deadlines != 0) {
 		unsigned now = monotonic_us();
 		while (conn) {
-			connection_t *next;
-			next = conn->next; /* in case conn is freed */
-			if (!conn->has_deadline)
-				goto next;
-			n = conn->conn_deadline_us - now;
-			if ((int)n >= 0) {
-				if (n < poll_timeout_us)
-					poll_timeout_us = n;
-				goto next;
-			}
-			conn->has_deadline = 0;
-			io->conns_with_deadlines--;
-			conn->timeout(conn); // how to use return value?!
-			/* NB: can re-arm its deadline! (has_deadline can be 1 again here) */
-			if (io->conns_with_deadlines == 0)
+			connection_t *next = conn->next; /* in case conn is freed */
+			if (run_flow_timer(io, conn, &conn->f12, now, &poll_timeout_us) >= 0)
+				run_flow_timer(io, conn, &conn->f21, now, &poll_timeout_us);
+			if (io->flows_with_deadlines == 0)
 				break;
- next:
 			conn = next;
 		}
 	}
@@ -333,35 +445,51 @@ int FAST_FUNC ioloop_run(ioloop_state_t *io)
 	conn = io->conns;
 	while (conn) {
 		connection_t *next = conn->next; /* in case conn freed */
-		int rcw;
 		int fd;
 
-		/* We do check for valid fd >=0: this means that conns
-		 * may prevent I/O of other conns by setting fds to -1.
+		/* Callback is called only if the flow still polls its fd:
+		 * a callback may turn off polling (or drop an fd) of another flow
+		 * of the same conn after select() returned.
+		 * (If polling is on, fd >= 0.)
 		 * fd < maxfd+1 check: conns inserted after sets
 		 * were filled may have fds beyond the sets' size.
+		 * Writes first: they free buffer space for reads.
+		 * Any callback returning < 0 means conn is gone.
 		 */
-		fd = conn->write_fd;
-		dbg("conn->write_fd:%d ?", fd);
-		if (fd >= 0 && fd < n && FDBIT_ISSET(wrbits, fd)) {
-			dbg("conn->write_fd:%d ready", fd);
-			rcw = conn->write(conn);
-			dbg("conn->write_fd:%d returned %d", fd, rcw);
-			if (rcw < 0) {
-				/* often indicates that conn is gone (freed), do not use it anymore */
+#define READY(polling, set, fd) ((polling) && (fd) < n && FDBIT_ISSET(set, fd))
+		fd = conn->f12.write_fd;
+		if (READY(conn->f12.polling_for_write, wrbits, fd)) {
+			dbg("f12 write_fd:%d ready", fd);
+			if (conn->f12.write(conn) < 0)
 				goto next1;
-			}
 			if (--count == 0)
 				break;
 		}
-		fd = conn->read_fd;
-		dbg("conn->read_fd:%d ?", fd);
-		if (fd >= 0 && fd < n && FDBIT_ISSET(rdbits, fd)) {
-			dbg("conn->read_fd:%d ready", fd);
-			conn->read(conn);
+		fd = conn->f21.write_fd;
+		if (READY(conn->f21.polling_for_write, wrbits, fd)) {
+			dbg("f21 write_fd:%d ready", fd);
+			if (conn->f21.write(conn) < 0)
+				goto next1;
 			if (--count == 0)
 				break;
 		}
+		fd = conn->f12.read_fd;
+		if (READY(conn->f12.polling_for_read, rdbits, fd)) {
+			dbg("f12 read_fd:%d ready", fd);
+			if (conn->f12.read(conn) < 0)
+				goto next1;
+			if (--count == 0)
+				break;
+		}
+		fd = conn->f21.read_fd;
+		if (READY(conn->f21.polling_for_read, rdbits, fd)) {
+			dbg("f21 read_fd:%d ready", fd);
+			if (conn->f21.read(conn) < 0)
+				goto next1;
+			if (--count == 0)
+				break;
+		}
+#undef READY
  next1:
 		conn = next;
 	}
