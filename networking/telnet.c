@@ -128,13 +128,26 @@ enum {
 
 typedef unsigned char byte;
 
+/* One bidirectional conn (G.conn) with two flows:
+ * NET2OUT: f12.read_fd = netfd, f12.write_fd = STDOUT_FILENO
+ * IN2NET:  f21.read_fd = STDIN_FILENO, f21.write_fd = netfd
+ * netfd is owned by the conn (ioloop_flow_drop_*() closes it when unused),
+ * stdin/stdout are not (ioloop_flow_forget_*(): we need fd 0 to restore
+ * termios on exit, fd 1 for messages).
+ * The fds are constant, I/O code uses STDIN_FILENO/STDOUT_FILENO/netfd
+ * directly (smaller code): a flow's read()/write() is called only while
+ * it polls the fd. The fd fields are still checked (< 0: this side is done).
+ * Flows' state is in G.n2s and G.s2n.
+ */
+enum {
+	NET2OUT = IOLOOP_FLOW12,
+	IN2NET  = IOLOOP_FLOW21,
+};
 typedef struct stdin_to_net {
-	STRUCT_CONNECTION
 	int rdidx, wridx, size;
 	//byte buf[BUFSIZE];
 } stdin_to_net_t;
 typedef struct net_to_stdout {
-	STRUCT_CONNECTION
 	int rdidx, wridx, size;
 	byte input_state;
 	byte negotiation_verb;
@@ -191,8 +204,9 @@ struct globals {
 	IF_FEATURE_TELNET_TTYPE(    const char *ttype;)
 	IF_FEATURE_TELNET_AUTOLOGIN(const char *autologin;)
 	ioloop_state_t  io;
-	stdin_to_net_t  conn_stdin2net;
-	net_to_stdout_t conn_net2stdout;
+	connection_t    conn;
+	stdin_to_net_t  s2n;
+	net_to_stdout_t n2s;
 	struct termios  termios_def;
 	struct termios  termios_raw;
 // buf[] arrays in conn structs are conceptually cleaner, but they
@@ -244,7 +258,7 @@ static void doexit(int ev)
 
 static void put_iac(int c)
 {
-	stdin_to_net_t *conn = &G.conn_stdin2net;
+	stdin_to_net_t *conn = &G.s2n;
 	/* Write directly to stdin2net buffer */
 	BUF_TTY2NET[conn->rdidx] = c; /* "... & 0xff" is implicit */
 	conn->rdidx = (conn->rdidx + 1) & BUFMASK;
@@ -402,8 +416,9 @@ static void put_iac_naws(void)
 //> rows
 //Rows currently set to 24.
 //^^^ server understood TTYPE but not NAWS. ?!
-static void handle_changes_in_options(stdin_to_net_t *conn)
+static void handle_changes_in_options(void)
 {
+	stdin_to_net_t *conn = &G.s2n;
 	int count;
 
 	log1("changed:%x flags:%x", G.changes_seen, G.flags);
@@ -573,24 +588,62 @@ static void show_menu(void)
 		cookmode();
 }
 
-static int should_poll_read_fd_stdin(void *this)
+/* All fds are released: our only conn is closed in both directions, exit */
+static void exit_if_no_fds(int no_fds)
 {
-	stdin_to_net_t *conn = this;
-	if (conn->read_fd < 0)
-		return 0;
-	return conn->size < BUFSIZE;
+	if (no_fds) {
+		dbg("connection is closed");
+		doexit(EXIT_SUCCESS);
+	}
 }
 
-static int read_from_stdin(void *this)
+/* Set polling status of IN2NET flow (stdin -> netfd) according to its state.
+ * If stdin is done and everything is sent: signal EOF to server,
+ * stop using netfd for writing (exit if NET2OUT is finished too).
+ */
+static void in2net_update(void)
 {
-	stdin_to_net_t *conn = this;
+	connection_t *c = &G.conn;
+
+	if (c->f21.write_fd < 0) /* this flow is finished */
+		return;
+	if (c->f21.read_fd >= 0)
+		ioloop_want_read(c, IN2NET, G.s2n.size < BUFSIZE);
+	else if (G.s2n.size == 0) {
+		/* buffer drained and stdin EOF - signal EOF to server */
+		shutdown(netfd, SHUT_WR); /* (== c->f21.write_fd) */
+		exit_if_no_fds(ioloop_flow_drop_write_fd(c, IN2NET));
+		return;
+	}
+	/* Write if we have data, or option or NAWS changes to send */
+	ioloop_want_write(c, IN2NET, G.s2n.size > 0 || G_changes_or_WINCH != 0);
+}
+
+/* Set polling status of NET2OUT flow (netfd -> stdout) according to its state.
+ * If netfd is done and everything is written: stop using stdout
+ * (exit if IN2NET is finished too).
+ */
+static void net2out_update(void)
+{
+	connection_t *c = &G.conn;
+
+	if (c->f12.write_fd < 0) /* this flow is finished */
+		return;
+	if (c->f12.read_fd >= 0)
+		ioloop_want_read(c, NET2OUT, G.n2s.size < BUFSIZE);
+	else if (G.n2s.size == 0) { /* buffer drained and network read EOF */
+		exit_if_no_fds(ioloop_flow_forget_write_fd(c, NET2OUT));
+		return;
+	}
+	ioloop_want_write(c, NET2OUT, G.n2s.size > 0);
+}
+
+static int read_from_stdin(void *this UNUSED_PARAM)
+{
+	stdin_to_net_t *conn = &G.s2n;
 	int count, rem, expand_count;
 	byte *start, *src, *end;
 	byte c;
-
-	//if (conn->read_fd < 0)
-	//	return 0; /* Already stopped reading stdin */
-	//ioloop_run() guarantees it won't call us with fd < 0
 
 	count = BUFSIZE - conn->size;
 	count = MIN(BUFSIZE - conn->rdidx, count);
@@ -599,10 +652,14 @@ static int read_from_stdin(void *this)
 		return 0;
 
 	start = BUF_TTY2NET + conn->rdidx;
-	count = safe_read(conn->read_fd, start, count);
+	count = safe_read(STDIN_FILENO, start, count); /* (== G.conn.f21.read_fd) */
 	if (count <= 0) {
-		conn->read_fd = -1;
-		return 0; /* Error or EOF - didn't read anything */
+		if (count < 0 && errno == EAGAIN)
+			return 0;
+		/* Error or EOF - stop reading stdin (it's not ours, don't close) */
+		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
+		in2net_update();
+		return 0;
 	}
 
 	/* First pass: scan forward counting characters that need expansion */
@@ -647,45 +704,37 @@ static int read_from_stdin(void *this)
 	conn->rdidx = (conn->rdidx + count) & BUFMASK;
 
 	if (found_escape)
-		show_menu();
+		show_menu(); /* may set G.changes_seen */
 #undef found_escape
 
-	return count;
+	in2net_update();
+	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
-static int should_poll_write_fd_net(void *this)
+static int write_to_net(void *this UNUSED_PARAM)
 {
-	stdin_to_net_t *conn = this;
-	if (conn->size == 0 && conn->read_fd < 0) {
-		/* buffer drained and stdin EOF - signal EOF to server */
-		shutdown(conn->write_fd, SHUT_WR);
-		/* Remove this pipe */
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1;
-	}
-	return conn->size > 0 || G_changes_or_WINCH != 0;
-}
-
-static int write_to_net(void *this)
-{
-	stdin_to_net_t *conn = this;
+	stdin_to_net_t *conn = &G.s2n;
 	int count;
 
 	/* Do we have option or NAWS changes to handle? */
 	if (G_changes_or_WINCH)
-		handle_changes_in_options(conn); /* yes */
+		handle_changes_in_options(); /* yes */
 
+	// conn->size _can_ be zero on entry to this function (we are polled
+	// for writing if size > 0 or option changes are pending),
+	// but in this case handle_changes_in_options() adds data and grows size:
+	// with empty buffer, every pending change produces output.
+	// Thus count > 0 here.
 	count = MIN(BUFSIZE - conn->wridx, conn->size);
-	// can be zero due to handle_changes_in_options()
-	if (count == 0)
-		return 0;
-	count = safe_write(conn->write_fd, BUF_TTY2NET + conn->wridx, count);
+	count = safe_write(netfd, BUF_TTY2NET + conn->wridx, count); /* (== G.conn.f21.write_fd) */
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		full_write1_str("Error writing to foreign host\r\n");
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1; /* "I'm gone" */
+		/* Stop this flow (NET2OUT continues until netfd EOF) */
+		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
+		exit_if_no_fds(ioloop_flow_drop_write_fd(&G.conn, IN2NET));
+		return 0;
 	}
 
 	conn->wridx = (conn->wridx + count) & BUFMASK;
@@ -694,20 +743,14 @@ static int write_to_net(void *this)
 		conn->rdidx = 0;
 		conn->wridx = 0;
 	}
-	return count;
+	/* Buffer has more space now, maybe nothing more to write */
+	in2net_update();
+	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
-static int should_poll_read_fd_net(void *this)
+static int read_from_net(void *this UNUSED_PARAM)
 {
-	net_to_stdout_t *conn = this;
-	if (conn->read_fd < 0)
-		return 0;
-	return conn->size < BUFSIZE;
-}
-
-static int read_from_net(void *this)
-{
-	net_to_stdout_t *conn = this;
+	net_to_stdout_t *conn = &G.n2s;
 	int count;
 	byte *src, *dst;
 	byte c;
@@ -716,34 +759,34 @@ static int read_from_net(void *this)
 	count = BUFSIZE - conn->size;
 	//if (count == 0)
 	//	return 0; /* buffer full */
-	//ioloop_run() ensures this does not happen
+	//we don't poll for reading if buffer is full
 	count = MIN(BUFSIZE - conn->rdidx, count); /* can't be zero */
 
 	/* Read directly into circular buffer's linear fragment */
 	dst = BUF_NET2TTY + conn->rdidx;
-	count = safe_read(conn->read_fd, dst, count);
+	count = safe_read(netfd, dst, count); /* (== G.conn.f12.read_fd) */
 	dbg("read_from_net bytes:%d input_state:%d %s",
 		count, conn->input_state, bin_to_hex(dst, count > 0 ? count : 0));
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		full_write1_str("EOF on read from foreign host\r\n");
-		conn->read_fd = -1;
+		/* Stop reading netfd (it's closed when IN2NET is done with it too) */
+		ioloop_flow_drop_read_fd(&G.conn, NET2OUT);
 		/* Imagine scenario: "cat" is running in the server.
 		 * We connect and press ^D. Byte 0x04 is transmitted to "cat",
 		 * it sees that as EOF and exits.
 		 * We see EOF here (netfd read side is closed).
 		 * Our stdin is still open, but we have no buffered data to write to net.
-		 * ioloop_run() will not _poll_ the netfd for writing.
+		 * We would not poll the netfd for writing.
 		 * We will not realize that netfd write side is also closed (!!!)
 		 * until something is typed in our stdin and we poll netfd to write that data.
 		 */
 //FIXME: send a few IAC NOPs to see whether the peer can still receive?
 		/* This is a workaround: pretend that our stdin is also closed: */
-		G.conn_stdin2net.read_fd = -1;
+		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
 		/* Unlike just exiting, this will try to send any buffered data */
-
-		return 0;
+		goto update;
 	}
 
 	/* Copy option states - will be updated during processing, then compared after */
@@ -890,36 +933,30 @@ static int read_from_net(void *this)
 	conn->rdidx = (conn->rdidx + count) & BUFMASK;
 
 	dbg("read_from_net: user bytes:%d input_state:%d", count, conn->input_state);
-
-	return count;
+ update:
+	/* Option changes may need to be sent (IN2NET), buffer may be full,
+	 * may have data for stdout, or EOF (NET2OUT) */
+	in2net_update();
+	net2out_update();
+	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
-static int should_poll_write_fd_stdout(void *this)
+static int write_to_stdout(void *this UNUSED_PARAM)
 {
-	net_to_stdout_t *conn = this;
-	if (conn->size == 0 && conn->read_fd < 0) {
-		/* buffer drained and network read EOF */
-		/* Remove this pipe */
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1;
-	}
-	return conn->size > 0;
-}
-
-static int write_to_stdout(void *this)
-{
-	net_to_stdout_t *conn = this;
+	net_to_stdout_t *conn = &G.n2s;
 	int wr = MIN(BUFSIZE - conn->wridx, conn->size);
 	ssize_t count;
 
 	dbg("write_to_stdout: wr:%d %s", wr, bin_to_hex(BUF_NET2TTY + conn->wridx, wr));
-	count = safe_write(conn->write_fd, BUF_NET2TTY + conn->wridx, wr);
+	count = safe_write(STDOUT_FILENO, BUF_NET2TTY + conn->wridx, wr); /* (== G.conn.f12.write_fd) */
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		//full_write1_str("Error writing to stdout\r\n");
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1; /* "I'm gone" */
+		/* Stop this flow (IN2NET continues until stdin EOF) */
+		ioloop_flow_drop_read_fd(&G.conn, NET2OUT);
+		exit_if_no_fds(ioloop_flow_forget_write_fd(&G.conn, NET2OUT));
+		return 0;
 	}
 
 	conn->wridx = (conn->wridx + count) & BUFMASK;
@@ -928,7 +965,9 @@ static int write_to_stdout(void *this)
 		conn->rdidx = 0;
 		conn->wridx = 0;
 	}
-	return count;
+	/* Buffer has more space now, maybe nothing more to write */
+	net2out_update();
+	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
 int telnet_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
@@ -984,26 +1023,23 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 	// Without this, SIGPIPE was seen on loopback connections:
 	signal(SIGPIPE, SIG_IGN);
 
-	// Initialize connections
-	G.conn_stdin2net.should_poll_read_fd = should_poll_read_fd_stdin;
-	G.conn_stdin2net.should_poll_write_fd = should_poll_write_fd_net;
-	G.conn_stdin2net.read = read_from_stdin;
-	G.conn_stdin2net.write = write_to_net;
-	if (STDIN_FILENO != 0)
-		G.conn_stdin2net.read_fd = STDIN_FILENO;
-	G.conn_stdin2net.write_fd = netfd;
-
-	G.conn_net2stdout.should_poll_read_fd = should_poll_read_fd_net;
-	G.conn_net2stdout.should_poll_write_fd = should_poll_write_fd_stdout;
-	G.conn_net2stdout.read = read_from_net;
-	G.conn_net2stdout.write = write_to_stdout;
-	G.conn_net2stdout.read_fd = netfd;
-	G.conn_net2stdout.write_fd = STDOUT_FILENO;
+	// Initialize the connection
+	ioloop_init_connection(&G.conn); /* (G is zeroed) all fds = -1 */
+	G.conn.f12.read  = read_from_net;
+	G.conn.f12.write = write_to_stdout;
+	G.conn.f12.read_fd  = netfd;
+	G.conn.f12.write_fd = STDOUT_FILENO;
+	G.conn.f21.read  = read_from_stdin;
+	G.conn.f21.write = write_to_net;
+	G.conn.f21.read_fd  = STDIN_FILENO;
+	G.conn.f21.write_fd = netfd;
 	if (TS_NORMAL != 0)
-		G.conn_net2stdout.input_state = TS_NORMAL;
+		G.n2s.input_state = TS_NORMAL;
 
-	ioloop_insert_conn(&G.io, (connection_t*)&G.conn_stdin2net);
-	ioloop_insert_conn(&G.io, (connection_t*)&G.conn_net2stdout);
+	ioloop_insert_conn(&G.io, &G.conn);
+	/* Buffers are empty: read both stdin and netfd */
+	ioloop_want_read(&G.conn, NET2OUT, 1);
+	ioloop_want_read(&G.conn, IN2NET, 1);
 
 	G.echo_sga_response_size = 3 * (2
 		IF_FEATURE_TELNET_WIDTH( + 1)
@@ -1021,17 +1057,18 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 	// in line mode, otherwise just a call to ioloop_run() would do.
 	// TODO: replace primitive line mode with read_line_input()!!!
 	G.io.flags |= IOLOOP_FLAG_EXIT_IF_EINTR;
+	/* We exit when the connection is closed in both directions (in exit_if_no_fds()) */
 	for (;;) {
-		int rc = ioloop_run(&G.io);
-		if (rc == IOLOOP_NO_CONNS) {
-			dbg("connection is closed");
-			break;
-		}
-		if (bb_got_signal /*&& rc == IOLOOP_EINTR*/) {
+		ioloop_run(&G.io); /* returns IOLOOP_EINTR */
+		if (bb_got_signal) {
 			bb_got_signal = 0;
-			show_menu();
+			show_menu(); /* may set G.changes_seen */
 		}
+		/* SIGWINCH handler may have set G.got_SIGWINCH,
+		 * and show_menu() may have changed options:
+		 * poll netfd for writing if we need to send them.
+		 * (Not done in signal handler: ioloop API isn't async-signal-safe)
+		 */
+		in2net_update();
 	}
-
-	doexit(EXIT_SUCCESS);
 }
