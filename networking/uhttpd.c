@@ -161,9 +161,9 @@ struct globals {
 	ioloop_state_t io;
 	int verbose;            /* must be int (used by getopt32) */
 	/* -T: idle timeout, no progress in either direction for this long */
-	unsigned timeout_ms;
+	unsigned timeout_us;
 	/* -k: waiting for the next request on a keep-alive conn (0: no keep-alive) */
-	unsigned keepalive_ms;
+	unsigned keepalive_us;
 } FIX_ALIASING;
 #define G (*OFFSET_PTR_TO_GLOBALS)
 #define INIT_G() do { \
@@ -220,7 +220,7 @@ typedef struct http_conn {
 /* Progress was made: restart idle timer */
 static void refresh_deadline(http_conn_t *c)
 {
-	ioloop_set_timer(c, REQ, G.timeout_ms * 1000);
+	ioloop_set_timer(c, REQ, G.timeout_us);
 }
 
 /* Frees c */
@@ -311,9 +311,7 @@ static void start_response(http_conn_t *c, int status, const char *mime,
 	c->olen = p - c->obuf;
 	c->osent = 0;
 	c->state = CS_SEND_HDRS;
-	/* Not reading while responding: backpressure vs pipelining */
-	ioloop_want_read(c, REQ, 0);
-	ioloop_want_write(c, RESP, 1);
+	/* (Polling is set by http_write()) */
 }
 
 static void send_error(http_conn_t *c, int status)
@@ -461,7 +459,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	}
 	if (have_range < 0)
 		have_range = 0;
-	if (!G.keepalive_ms) /* -k 0 */
+	if (!G.keepalive_us) /* -k 0 */
 		c->keepalive = 0;
 
 	/* URL */
@@ -568,23 +566,26 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	send_error(c, status);
 }
 
-/* If rdbuf[] has a complete request, start responding to it */
-static void try_start_request(http_conn_t *c)
+/* If rdbuf[] has a complete request, start responding to it.
+ * Returns 0 if more request data is needed.
+ */
+static int try_start_request(http_conn_t *c)
 {
 	unsigned reqlen = find_end_of_headers(c->rdbuf, c->rdlen);
 
 	if (reqlen == 0) {
-		if (c->rdlen == REQ_BUFSIZE) {
-			c->keepalive = 0;
-			c->rdlen = 0;
-			send_error(c, ST_HDRS_TOO_LARGE);
-		}
-		return;
+		if (c->rdlen != REQ_BUFSIZE)
+			return 0;
+		c->keepalive = 0;
+		c->rdlen = 0;
+		send_error(c, ST_HDRS_TOO_LARGE);
+		return 1;
 	}
 	handle_request(c, reqlen);
 	/* Keep pipelined data (if any) */
 	c->rdlen -= reqlen;
 	memmove(c->rdbuf, c->rdbuf + reqlen, c->rdlen);
+	return 1;
 }
 
 /* Returns < 0 if c is freed */
@@ -598,13 +599,8 @@ static int response_done(http_conn_t *c)
 		return -1;
 	}
 	c->state = CS_READ_REQ;
-	ioloop_want_write(c, RESP, 0);
-	ioloop_want_read(c, REQ, 1);
 	/* Idle between requests: -k timeout (any progress switches back to -T) */
-	ioloop_set_timer(c, REQ, G.keepalive_ms * 1000);
-	/* A pipelined request may be already buffered
-	 * (if it's complete, this starts responding to it) */
-	try_start_request(c);
+	ioloop_set_timer(c, REQ, G.keepalive_us);
 	return 0;
 }
 
@@ -615,6 +611,90 @@ static int http_timeout(void *this)
 	/* Idle keep-alive conn: close gracefully, otherwise abort */
 	close_conn(c, c->state != CS_READ_REQ || c->rdlen != 0);
 	return -1;
+}
+
+/* Send as much of the response as possible without blocking.
+ * Returns 1: all sent, 0: wait until socket is writable, < 0: c is freed.
+ */
+static int send_response(http_conn_t *c)
+{
+	ssize_t n;
+
+	if (c->state == CS_SEND_HDRS) {
+		int more = (c->f21.read_fd >= 0 && c->file_end != c->file_ofs) ? MSG_MORE : 0;
+		/* MSG_MORE: headers and the start of the body in one segment */
+		n = send(c->f21.write_fd, c->obuf + c->osent, c->olen - c->osent, more | MSG_NOSIGNAL);
+		if (n < 0)
+			goto err;
+		refresh_deadline(c);
+		c->osent += n;
+		if (c->osent < c->olen)
+			return 0;
+		if (!more)
+			return 1;
+		c->state = CS_SEND_FILE;
+		/* Socket is likely still writable: try sendfile right away */
+	}
+
+	/* Not past file_end: with Range, it's not the end of the file.
+	 * At most 1M per call: fairness to other conns
+	 * (with a fast client, one call could send hundreds of megabytes).
+	 */
+	n = sendfile(c->f21.write_fd, c->f21.read_fd, &c->file_ofs,
+			MIN(c->file_end - c->file_ofs, (off_t)(1024 * 1024)));
+	if (n <= 0) {
+		if (n < 0)
+			goto err;
+		/* File shrank, can't fix Content-Length we sent */
+		goto abort;
+	}
+	refresh_deadline(c);
+	if (c->file_ofs >= c->file_end)
+		return 1;
+	return 0; /* more to send: let other conns run first */
+ err:
+	if (errno == EAGAIN)
+		return 0;
+ abort:
+	close_conn(c, 1);
+	return -1;
+}
+
+/* Respond to buffered request(s) as far as possible without blocking,
+ * then poll for what we need next. Returns < 0 if c is freed.
+ *
+ * Optimistic write: when a response is ready, the socket is very likely
+ * writable (its send buffer is usually empty): send right away instead
+ * of polling for writability first. In the common case (small response,
+ * keep-alive) we never stop polling for reading, and never poll
+ * for writing: no polling changes (no epoll_ctl() calls) per request.
+ */
+static int http_write(void *this)
+{
+	http_conn_t *c = this;
+
+	for (;;) {
+		int r;
+
+		if (c->state == CS_READ_REQ && !try_start_request(c)) {
+			/* Need more request data */
+			ioloop_want_write(c, RESP, 0);
+			ioloop_want_read(c, REQ, 1);
+			return 0;
+		}
+		r = send_response(c);
+		if (r <= 0) {
+			if (r == 0) {
+				/* Not reading while responding: backpressure vs pipelining */
+				ioloop_want_read(c, REQ, 0);
+				ioloop_want_write(c, RESP, 1);
+			}
+			return r;
+		}
+		if (response_done(c) < 0)
+			return -1;
+		/* Keep-alive: a pipelined request may be already buffered */
+	}
 }
 
 static int http_read(void *this)
@@ -635,53 +715,8 @@ static int http_read(void *this)
 	}
 	c->rdlen += n;
 	refresh_deadline(c);
-	try_start_request(c);
-	return n;
-}
-
-static int http_write(void *this)
-{
-	http_conn_t *c = this;
-	ssize_t n;
-
-	if (c->state == CS_SEND_HDRS) {
-		int more = (c->f21.read_fd >= 0 && c->file_end != c->file_ofs) ? MSG_MORE : 0;
-		/* MSG_MORE: headers and the start of the body in one segment */
-		n = send(c->f21.write_fd, c->obuf + c->osent, c->olen - c->osent, more | MSG_NOSIGNAL);
-		if (n < 0)
-			goto err;
-		refresh_deadline(c);
-		c->osent += n;
-		if (c->osent < c->olen)
-			return n;
-		if (!more)
-			return response_done(c);
-		c->state = CS_SEND_FILE;
-		/* Socket is likely still writable: try sendfile right away */
-	}
-
-	/* Not past file_end: with Range, it's not the end of the file.
-	 * At most 1M per call: fairness to other conns
-	 * (with a fast client, one call could send hundreds of megabytes).
-	 */
-	n = sendfile(c->f21.write_fd, c->f21.read_fd, &c->file_ofs,
-			MIN(c->file_end - c->file_ofs, (off_t)(1024 * 1024)));
-	if (n <= 0) {
-		if (n < 0)
-			goto err;
-		/* File shrank, can't fix Content-Length we sent */
-		goto abort;
-	}
-	refresh_deadline(c);
-	if (c->file_ofs >= c->file_end)
-		return response_done(c);
-	return n;
- err:
-	if (errno == EAGAIN)
-		return 0;
- abort:
-	close_conn(c, 1);
-	return -1;
+	/* Not just "write": responds to the request(s) we may now have */
+	return http_write(c);
 }
 
 /*
@@ -853,10 +888,10 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		timeout_sec = IOLOOP_TIMER_MAX_SEC;
 	if (timeout_sec == 0)
 		timeout_sec = 1;
-	G.timeout_ms = timeout_sec * 1000;
+	G.timeout_us = timeout_sec * 1000000;
 	if (keepalive_sec > IOLOOP_TIMER_MAX_SEC)
 		keepalive_sec = IOLOOP_TIMER_MAX_SEC;
-	G.keepalive_ms = keepalive_sec * 1000; /* 0: no keep-alive */
+	G.keepalive_us = keepalive_sec * 1000000; /* 0: no keep-alive */
 
 	/* Daemonize before opening the socket: on NOMMU, this re-execs us */
 	if (!(opt & OPT_FOREGROUND)) {
