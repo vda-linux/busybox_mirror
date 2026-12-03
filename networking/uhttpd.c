@@ -66,6 +66,7 @@
 
 //usage:#define uhttpd_trivial_usage
 //usage:       "[-fv[v]] [-p [IP:]PORT] [-h HOME] [-T SEC] [-k SEC] [-A SEC]"
+//usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
 //usage:     "\n	-f		Run in foreground"
@@ -75,6 +76,9 @@
 //usage:     "\n	-T SEC		Network timeout (default 30)"
 //usage:     "\n	-k SEC		Keep-alive timeout (default 20, 0: no keep-alive)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
+//usage:	IF_LONG_OPTS(
+//usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
+//usage:	)
 
 /* Version 0.0001: single-process event loop (libbb/ioloop.c).
  * Only "GET <url> HTTP/1.x", only static files under HOME.
@@ -809,8 +813,6 @@ static void set_applet_name_with_pid(void)
 	applet_name = xasprintf("uhttpd[%u]", (unsigned)getpid());
 }
 
-//TODO: add --workers=N option (and use it instead of CPU count if given)
-
 /* Master process: keeps nworkers workers running.
  * Returns only in a worker process.
  *
@@ -874,7 +876,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	unsigned timeout_sec = 30;
 	unsigned keepalive_sec = 20;
 	unsigned tcp_ka_sec = 0;
-	USE_FOR_MMU(unsigned nworkers;)
+	unsigned nworkers = 0; /* 0: auto */
 	int fd;
 
 	INIT_G();
@@ -884,14 +886,29 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	setlocale(LC_TIME, "C");
 #endif
 
-	opt = getopt32(argv, "^"
+	opt = getopt32long(argv, "^"
 			"fh:p:vT:+k:+A:+"
 			"\0"
-			/* -v counts */
-			"vv",
-			&home_httpd, &bind_addr_or_port, &timeout_sec, &keepalive_sec, &tcp_ka_sec
+			"vv" // -v counts
+			// We use long options for bbox-secific additions:
+			IF_LONG_OPTS(
+				":\xff+" // --workers N
+			),
+			"workers\0" Required_argument "\xff"
+//TODO: --workers-max N: "up to N workers": use min(N, auto count), where
+//auto count is approx. CPUs*2 maybe? Can allow scripts use
+//"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
+			, &home_httpd, &bind_addr_or_port, &timeout_sec, &keepalive_sec, &tcp_ka_sec
+			IF_LONG_OPTS(
+				, &nworkers
+			)
 			, &G.verbose
 	);
+#if 0 //option parsing debug
+	bb_error_msg("G.verbose:%d", G.verbose);
+	bb_error_msg("nworkers:%d", nworkers);
+	return 0;
+#endif
 	/* Timeouts have finite max range in ioloop: cap.
 	 * 0 would drop every connection at once: make it 1.
 	 */
@@ -931,6 +948,9 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read(..., 2)
 	 * uses EPOLLEXCLUSIVE: only one worker is woken up.
 	 */
+//TODO: backlog of 64 might need increasing (bursts of new conns, many workers?),
+//but only increase it *after* you have a real-world example where it matters
+//(TcpExtListenOverflows grows in nstat output). Describe the scenario here.
 	xlisten(fd, 64);
 	ndelay_on(fd);
 	close_on_exec_on(fd);
@@ -960,19 +980,21 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 #if BB_MMU
-	nworkers = count_allowed_cpus();
+	if (nworkers == 0) {
+		nworkers = count_allowed_cpus();
 # if !ENABLE_FEATURE_IOLOOP_EPOLL
-	/* With select(), all workers' select() wait on the shared listening
-	 * socket: every new connection wakes all of them (thundering herd),
-	 * and every select() call takes the listening socket's wait queue lock
-	 * (select() re-registers on every call). Both costs grow with the
-	 * number of workers. With 512 workers on a 512-CPU machine:
-	 * 28 times fewer conns/sec than epoll, with 300+ CPUs burnt in sys.
-	 * Cap it (epoll has neither problem: EPOLLEXCLUSIVE, registers once).
-	 */
-	if (nworkers > 8)
-		nworkers = 8;
+		/* With select(), all workers' select() wait on the shared listening
+		 * socket: every new connection wakes all of them (thundering herd),
+		 * and every select() call takes the listening socket's wait queue lock
+		 * (select() re-registers on every call). Both costs grow with the
+		 * number of workers. With 512 workers on a 512-CPU machine:
+		 * 28 times fewer conns/sec than epoll, with 300+ CPUs burnt in sys.
+		 * Cap it (epoll has neither problem: EPOLLEXCLUSIVE, registers once).
+		 */
+		if (nworkers > 8)
+			nworkers = 8; /* (explicit --workers N is not capped) */
 # endif
+	}
 	if (nworkers > 1)
 		run_master(nworkers); /* returns only in a worker */
 #else
