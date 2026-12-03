@@ -625,7 +625,7 @@ static void parse_url(const char *src_url, struct host_info *h)
 		// Standard wget and curl do this too.
 		*sp = '\0';
 		free(h->user);
-		h->user = xstrdup(percent_decode_in_place(h->host, /*strict:*/ 0));
+		h->user = xstrdup(percent_decode_in_place(h->host));
 		h->host = sp + 1;
 	}
 	/* else: h->user remains NULL, or as set by original request

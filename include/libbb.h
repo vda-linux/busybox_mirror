@@ -2362,13 +2362,10 @@ unsigned long long FAST_FUNC fast_strtoull_16(char **endptr);
 char* FAST_FUNC skip_fields(char *str, int count);
 
 
-/* Use strict=1 if you process input from untrusted source:
- * it will return NULL on invalid %xx (bad hex chars)
- * and str + 1 if decoded char is / or NUL.
- * In non-strict mode, it always succeeds (returns str),
- * and also it additionally decoded '+' to space.
+/* Decodes %xx, leaves invalid %xx as is, always succeeds (returns str).
+ * Does not decode '+' to space (form data needs it: do it before calling).
  */
-char *percent_decode_in_place(char *str, int strict) FAST_FUNC;
+char *percent_decode_in_place(char *str) FAST_FUNC;
 /* Always strict, for URL paths. Decodes up to the first '?' or NUL,
  * returns pointer to it (path may be unterminated there: do "*ret = '\0'").
  * Returns NULL on invalid %xx, and if decoded char is '/', DEL

@@ -26,20 +26,26 @@ t('0'-1); t('9'+1); t('A'-1); t('F'+1); t('a'-1); t('f'+1); return 0; }
 */
 }
 
-char* FAST_FUNC percent_decode_in_place(char *str, int strict)
+/* Decodes %xx. Invalid %xx are left as is. Always succeeds, returns str.
+ * ('+' is not decoded to space: do it before calling us if it's form data)
+ */
+char* FAST_FUNC percent_decode_in_place(char *str)
 {
-	/* note that decoded string is always shorter than original */
 	char *src = str;
-	char *dst = str;
+	char *dst;
 	char c;
 
+	/* Common case is "nothing to decode": skip to the first '%'
+	 * without copying every byte to itself */
+	while ((c = *src) != '%') {
+		if (c == '\0')
+			return str;
+		src++;
+	}
+	dst = src;
 	while ((c = *src++) != '\0') {
 		unsigned v;
 
-		if (!strict && c == '+') {
-			*dst++ = ' ';
-			continue;
-		}
 		if (c != '%') {
 			*dst++ = c;
 			continue;
@@ -47,19 +53,12 @@ char* FAST_FUNC percent_decode_in_place(char *str, int strict)
 		v = hex_to_bin(src[0]);
 		if (v > 15) {
  bad_hex:
-			if (strict)
-				return NULL;
 			*dst++ = '%';
 			continue;
 		}
 		v = (v * 16) | hex_to_bin(src[1]);
 		if (v > 255)
 			goto bad_hex;
-		if (strict && (v == '/' || v == '\0')) {
-			/* caller takes it as indication of invalid
-			 * (dangerous wrt exploits) chars */
-			return str + 1;
-		}
 		*dst++ = v;
 		src += 2;
 	}

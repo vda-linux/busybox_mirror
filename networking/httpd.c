@@ -3065,7 +3065,9 @@ int httpd_main(int argc UNUSED_PARAM, char **argv)
 			, &verbose
 		);
 	if (opt & OPT_DECODE_URL) {
-		fputs_stdout(percent_decode_in_place(url_for_decode, /*strict:*/ 0));
+		/* Form data: '+' is space. Before %xx decoding: "%2B" is '+' */
+		replace_char(url_for_decode, '+', ' ');
+		fputs_stdout(percent_decode_in_place(url_for_decode));
 		return 0;
 	}
 #if ENABLE_FEATURE_HTTPD_ENCODE_URL_STR
