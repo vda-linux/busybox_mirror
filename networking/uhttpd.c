@@ -102,8 +102,7 @@
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
  * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
- * for error responses, -I,
- * If-Modified-Since/Last-Modified, multiple -p, CGI, TLS.
+ * for error responses, -I, multiple -p, CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -122,8 +121,11 @@
 enum {
 	/* Max size of request line + headers */
 	REQ_BUFSIZE = 8 * 1024,
-	/* Response headers we generate */
+	/* Response headers we generate. Longest: 206 with Content-Type,
+	 * Last-Modified, ETag, Content-Range, "Connection: close" (~340 bytes) */
 	HDR_BUFSIZE = 384,
+	/* "Sun, 06 Nov 1994 08:49:37 GMT" + NUL */
+	HTTP_DATE_BUFSIZE = 30,
 	/* After accept() failed with EMFILE etc, don't retry for this long */
 	ACCEPT_BACKOFF_MS = 100,
 };
@@ -132,6 +134,7 @@ enum {
 	ST_OK,
 	ST_PARTIAL_CONTENT,
 	ST_MOVED_PERMANENTLY,
+	ST_NOT_MODIFIED,
 	ST_BAD_REQUEST,
 	ST_FORBIDDEN,
 	ST_NOT_FOUND,
@@ -144,6 +147,7 @@ static const uint16_t status_code[] ALIGN2 = {
 	200,
 	206,
 	301,
+	304,
 	400,
 	403,
 	404,
@@ -156,6 +160,7 @@ static const char status_text[] ALIGN1 =
 	"OK" "\0"
 	"Partial Content" "\0"
 	"Moved Permanently" "\0"
+	"Not Modified" "\0"
 	"Bad Request" "\0"
 	"Forbidden" "\0"
 	"Not Found" "\0"
@@ -287,33 +292,40 @@ static const char *get_mime_type(const char *path)
  * If c->f21.read_fd >= 0, body is sent from it after headers.
  * extra_hdr: more header lines (each ending in "\r\n"), or "" (not NULL).
  */
+/* The only date format HTTP lets us send (RFC 9110 "IMF-fixdate",
+ * inherited from 1982 e-mail): "Sun, 06 Nov 1994 08:49:37 GMT".
+ * (Day and month names are English: we set LC_TIME to "C")
+ */
+static void format_http_date(char *buf, time_t t)
+{
+	strftime(buf, HTTP_DATE_BUFSIZE, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&t));
+}
+
 static void start_response(http_conn_t *c, int status, const char *mime,
 		off_t len, const char *extra_hdr)
 {
-	char date[40];
-	time_t t;
+	char date[HTTP_DATE_BUFSIZE];
 	char *p;
 
-	t = time(NULL);
-	strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", gmtime(&t));
+	format_http_date(date, time(NULL));
 
 	p = c->obuf + sprintf(c->obuf,
 			"HTTP/1.1 %u %s\r\n"
+			/* Date: response time (caches compute ages from it) */
 			"Date: %s\r\n",
 			status_code[status], nth_string(status_text, status),
 			date
 	);
+	/* Content-Type: how to interpret the body (omitted if unknown) */
 	if (mime)
 		p += sprintf(p, "Content-Type: %s\r\n", mime);
-	p += sprintf(p,
-			"%s"
-			"Content-Length: %"OFF_FMT"d\r\n"
-			"%s"
-			"\r\n",
-			extra_hdr,
-			len,
-			c->keepalive ? "" : "Connection: close\r\n"
-	);
+	p = stpcpy(p, extra_hdr);
+	/* Content-Length: where the body ends (keep-alive needs it).
+	 * Not for 304: it would have to be the full file's length */
+	if (status != ST_NOT_MODIFIED)
+		p += sprintf(p, "Content-Length: %"OFF_FMT"d\r\n", len);
+	/* "Connection: close": we close after this response */
+	p = stpcpy(p, c->keepalive ? "\r\n" : "Connection: close\r\n" "\r\n");
 	if (G.verbose >= 3)
 		bb_error_msg("R:'%s'", c->obuf);
 	c->olen = p - c->obuf;
@@ -431,13 +443,20 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	char *p, *line, *url, *ver, *rel;
 	const char *mime;
 	struct stat st;
-	const char *extra;
 	off_t first, last;
 	int fd, status;
 	smallint have_range = 0;
 	smallint head = 0;
-	/* 3 numbers, each has less than 3 digits per byte */
-	char crange[sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
+	char *if_none_match = NULL;
+	char *if_mod_since = NULL;
+	char *if_range = NULL;
+	char lastmod[HTTP_DATE_BUFSIZE];
+	/* "mtime_sec-mtime_nsec-size", each in hex, quoted */
+	char etag[sizeof("\"--\"") + 2 * (sizeof(long long) * 2) + sizeof(long) * 2];
+	/* Last-Modified + ETag + (Accept-Ranges or Content-Range) headers.
+	 * Content-Range: 3 numbers, each has less than 3 digits per byte */
+	char xhdr[sizeof("Last-Modified: \r\n" "ETag: \r\n") + sizeof(lastmod) + sizeof(etag)
+		+ sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
 	/* (Fits into obuf[HDR_BUFSIZE] together with other 301 headers) */
 	char location[sizeof("Location: ") + 224];
 
@@ -484,18 +503,23 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			 * else the body would be parsed as the next request */
 			c->keepalive = 0;
 		} else
+		/* Range: "send only these bytes" (resume, seeking): 206 */
 		if (STRNCASECMP(line, "Range:") == 0) {
-			if (have_range == 0) /* not "If-Range" seen already */
-				have_range = parse_range(line + 6, &first, &last);
+			have_range = parse_range(line + 6, &first, &last);
 		} else
+		/* If-Range: "honor Range only if file is still this version" */
 		if (STRNCASECMP(line, "If-Range:") == 0) {
-			/* "Send range only if file is unchanged (ETag/date match)".
-			 * We have no ETag or Last-Modified to compare: send whole file */
-			have_range = -1;
+			if_range = skip_whitespace(line + sizeof("If-Range:")-1);
+		} else
+		/* If-None-Match: "my cached copy has this ETag": 304 if current */
+		if (STRNCASECMP(line, "If-None-Match:") == 0) {
+			if_none_match = skip_whitespace(line + sizeof("If-None-Match:")-1);
+		} else
+		/* If-Modified-Since: "my copy is from this date": 304 if current */
+		if (STRNCASECMP(line, "If-Modified-Since:") == 0) {
+			if_mod_since = skip_whitespace(line + sizeof("If-Modified-Since:")-1);
 		}
 	}
-	if (have_range < 0)
-		have_range = 0;
 	if (!G.keepalive_us) /* -k 0 */
 		c->keepalive = 0;
 
@@ -567,8 +591,42 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 //	posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 	c->file_ofs = 0;
 	c->file_end = st.st_size;
+
+	/* Validators: let clients check whether their cached copy is current.
+	 * ETag includes nanoseconds: a file changed twice within a second
+	 * still gets a new ETag (nginx's "sec-size" ETag doesn't).
+	 */
+	format_http_date(lastmod, st.st_mtime);
+	sprintf(etag, "\"%llx-%lx-%llx\"",
+			(unsigned long long)st.st_mtime, (long)st.st_mtim.tv_nsec,
+			(unsigned long long)st.st_size);
+	p = xhdr + sprintf(xhdr,
+			/* Last-Modified: mtime (also enables heuristic caching) */
+			"Last-Modified: %s\r\n"
+			/* ETag: file version tag (comes back in If-None-Match/If-Range) */
+			"ETag: %s\r\n",
+			lastmod, etag
+	);
+	/* If-None-Match takes precedence: If-Modified-Since is then ignored.
+	 * (Clients send our If-Modified-Since date back verbatim:
+	 * exact string match, no need to parse the date. A client which
+	 * reformats it just gets the whole file - always safe)
+	 */
+	if (if_none_match
+	 ? (if_none_match[0] == '*' || strstr(if_none_match, etag)) /* (tags are quoted: substring search is ok) */
+	 : (if_mod_since && strcmp(if_mod_since, lastmod) == 0)
+	) {
+		/* 304: "your copy is current", headers only */
+		ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
+		start_response(c, ST_NOT_MODIFIED, NULL, 0, xhdr);
+		return;
+	}
+	if (if_range && strcmp(if_range, etag) != 0 && strcmp(if_range, lastmod) != 0)
+		have_range = 0; /* file changed (or unknown validator): whole file */
+
 	status = ST_OK;
-	extra = "Accept-Ranges: bytes\r\n";
+	/* Accept-Ranges: "Range requests are supported" */
+	strcpy(p, "Accept-Ranges: bytes\r\n");
 	if (have_range && st.st_size != 0) { /* (for empty file, ignore Range) */
 		if (first < 0) {
 			/* "bytes=-SUFFIX": last SUFFIX bytes (SUFFIX == 0: unsatisfiable) */
@@ -585,19 +643,20 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		c->file_ofs = first;
 		c->file_end = last + 1;
 		status = ST_PARTIAL_CONTENT;
-		sprintf(crange, "Content-Range: bytes %"OFF_FMT"d-%"OFF_FMT"d/%"OFF_FMT"d\r\n",
+		/* Content-Range: which part of the file this body is */
+		sprintf(p, "Content-Range: bytes %"OFF_FMT"d-%"OFF_FMT"d/%"OFF_FMT"d\r\n",
 				first, last, st.st_size);
-		extra = crange;
 	}
 	if (head) /* No body: without a file to send, only headers are sent */
 		ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
-	start_response(c, status, mime, c->file_end - c->file_ofs, extra);
+	start_response(c, status, mime, c->file_end - c->file_ofs, xhdr);
 	return;
 
  unsatisfiable:
 	ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
-	sprintf(crange, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
-	start_response(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, crange);
+	/* Content-Range: for 416, the actual file size */
+	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
+	start_response(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
 	return;
 
  open_err:
