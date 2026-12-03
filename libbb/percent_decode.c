@@ -66,3 +66,51 @@ char* FAST_FUNC percent_decode_in_place(char *str, int strict)
 	*dst = '\0';
 	return str;
 }
+
+/* Strict decoding for URL paths: decodes up to the first '?' or NUL.
+ * Returns pointer to that '?' or NUL (the query string, if any, is left
+ * untouched after it). The decoded path is NUL-terminated, except
+ * if nothing needed decoding: then it ends at the returned pointer
+ * (we don't overwrite '?' with NUL: caller needs to see it).
+ * Thus caller can always do "*ret = '\0'" (after looking at *ret).
+ * Returns NULL on invalid %xx (bad hex chars),
+ * and on encoded '/', control chars (incl. NUL) and DEL:
+ * they are never legitimate in a path, only in path trickery
+ * (unencoded control chars are not checked here).
+ */
+char* FAST_FUNC path_decode_in_place(char *src)
+{
+	char *dst;
+	char c;
+
+	/* Common case is "nothing to decode": skip to the first '%'
+	 * without copying every byte to itself */
+	while ((c = *src) != '%') {
+		if (c == '\0' || c == '?')
+			return src;
+		src++;
+	}
+	dst = src;
+	while ((c = *src) != '\0' && c != '?') {
+		unsigned v;
+
+		src++;
+		if (c != '%') {
+			*dst++ = c;
+			continue;
+		}
+		v = hex_to_bin(src[0]);
+		if (v > 15)
+			return NULL;
+		v = (v * 16) | hex_to_bin(src[1]);
+		if (v > 255) /* (also catches "%X<NUL>") */
+			return NULL;
+		if (v < ' ' || v == '/' || v == 0x7f)
+			return NULL;
+		*dst++ = v;
+		src += 2;
+	}
+	/* At least one %xx was decoded: dst < src, '?' at src is not clobbered */
+	*dst = '\0';
+	return src;
+}

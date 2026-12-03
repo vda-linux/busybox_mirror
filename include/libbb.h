@@ -2369,6 +2369,12 @@ char* FAST_FUNC skip_fields(char *str, int count);
  * and also it additionally decoded '+' to space.
  */
 char *percent_decode_in_place(char *str, int strict) FAST_FUNC;
+/* Always strict, for URL paths. Decodes up to the first '?' or NUL,
+ * returns pointer to it (path may be unterminated there: do "*ret = '\0'").
+ * Returns NULL on invalid %xx, and if decoded char is '/', DEL
+ * or a control char (incl. NUL).
+ */
+char *path_decode_in_place(char *str) FAST_FUNC;
 
 
 extern const char bb_uuenc_tbl_base64[] ALIGN1;

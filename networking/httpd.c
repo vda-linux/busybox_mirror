@@ -2498,17 +2498,14 @@ static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
 	/* NB: urlcopy ptr is never changed after this */
 
 	/* Extract url args if present */
-	g_query = strchr(urlcopy, '?');
-	if (g_query)
-		*g_query++ = '\0';
-
-	/* Decode URL escape sequences */
-	tptr = percent_decode_in_place(urlcopy, /*strict:*/ 1);
-	if (tptr == NULL)
+	/* Decode URL escape sequences, find url args if present */
+	tptr = path_decode_in_place(urlcopy);
+	if (!tptr)
 		send_headers_and_exit(HTTP_BAD_REQUEST);
-	if (tptr == urlcopy + 1) {
-		/* '/' or NUL is encoded */
-		send_headers_and_exit(HTTP_NOT_FOUND);
+	g_query = NULL;
+	if (*tptr == '?') {
+		*tptr++ = '\0';
+		g_query = tptr;
 	}
 
 	/* Canonicalize path */

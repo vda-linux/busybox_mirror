@@ -92,7 +92,8 @@
  * - no request bodies are read: requests that have one
  *   (Content-Length/Transfer-Encoding) get the response and then the
  *   connection is closed, so the body is never parsed as a request;
- * - ".." path segments are rejected, "%2F" and "%00" in URL are rejected;
+ * - ".." path segments are rejected, encoded "/" and control chars
+ *   ("%2F", "%00".."%1F", "%7F") in URL are rejected;
  * - files are opened with O_NONBLOCK (opening a FIFO does not block us),
  *   only regular files are served;
  * - every connection has an idle timeout, aborted with RST on expiry
@@ -101,7 +102,7 @@
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
  * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
- * for error responses, 301 for directories without trailing slash, -I,
+ * for error responses, -I,
  * If-Modified-Since/Last-Modified, multiple -p, CGI, TLS.
  */
 #include "libbb.h"
@@ -130,6 +131,7 @@ enum {
 enum {
 	ST_OK,
 	ST_PARTIAL_CONTENT,
+	ST_MOVED_PERMANENTLY,
 	ST_BAD_REQUEST,
 	ST_FORBIDDEN,
 	ST_NOT_FOUND,
@@ -141,6 +143,7 @@ enum {
 static const uint16_t status_code[] ALIGN2 = {
 	200,
 	206,
+	301,
 	400,
 	403,
 	404,
@@ -152,6 +155,7 @@ static const uint16_t status_code[] ALIGN2 = {
 static const char status_text[] ALIGN1 =
 	"OK" "\0"
 	"Partial Content" "\0"
+	"Moved Permanently" "\0"
 	"Bad Request" "\0"
 	"Forbidden" "\0"
 	"Not Found" "\0"
@@ -324,6 +328,9 @@ static void send_error(http_conn_t *c, int status)
 	start_response(c, status, /*mime*/ NULL, /*len*/ 0, /*extra_hdr*/ "");
 }
 
+//TODO: reject raw (unencoded) control chars (other than CR, LF, TAB)
+//anywhere in request line + headers: path_decode_in_place() only checks
+//encoded ones. Could be done in the same scan which finds the end of headers.
 /* Returns length of request line + headers (incl. the empty line),
  * or 0 if not complete yet. Accepts both CRLF and bare LF.
  */
@@ -398,6 +405,24 @@ static int parse_range(const char *s, off_t *first, off_t *last)
 	return (*first <= *last);
 }
 
+/* Percent-encode decoded URL path (for Location:).
+ * Returns end of output, or NULL if it does not fit before end.
+ */
+static char *encode_path(char *d, char *end, const char *s)
+{
+	while (*s) {
+		unsigned char ch = *s++;
+		if (end - d < 3)
+			return NULL;
+		/* RFC 3986 "pchar" chars and '/' need no encoding */
+		if (isalnum(ch) || strchr("/-._~!$&'()*+,;=:@", ch))
+			*d++ = ch;
+		else
+			d += sprintf(d, "%%%02X", ch);
+	}
+	return d;
+}
+
 /* rdbuf[0..reqlen) is a complete request. Parse it, set up the response.
  * Modifies rdbuf[0..reqlen) (caller discards it afterwards).
  */
@@ -413,6 +438,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	smallint head = 0;
 	/* 3 numbers, each has less than 3 digits per byte */
 	char crange[sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
+	/* (Fits into obuf[HDR_BUFSIZE] together with other 301 headers) */
+	char location[sizeof("Location: ") + 224];
 
 	c->rdbuf[reqlen - 1] = '\0'; /* was the last '\n' */
 	p = c->rdbuf;
@@ -473,19 +500,13 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		c->keepalive = 0;
 
 	/* URL */
-	p = strchr(url, '?');
-	if (p)
-		*p = '\0'; /* no use for query string yet */
 	if (url[0] != '/')
 		goto bad;
-	p = percent_decode_in_place(url, /*strict:*/ 1);
+	/* (Bad hex, encoded '/', control chars: 400) */
+	p = path_decode_in_place(url);
 	if (!p)
 		goto bad;
-	if (p == url + 1) {
-		/* "%2F" or "%00" was encoded */
-		status = ST_NOT_FOUND;
-		goto err;
-	}
+	*p = '\0'; /* drop query string: no use for it yet */
 	/* Reject ".." path segments: no escaping from HOME */
 	for (p = url; (p = strstr(p, "/..")) != NULL; p += 3) {
 		if (p[3] == '/' || p[3] == '\0')
@@ -506,10 +527,21 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	if (S_ISDIR(st.st_mode)) {
 		int fd2;
 		if (!last_char_is(url, '/')) {
-			/* TODO: 301 redirect to "url/" */
+			/* Redirect to "url/", or relative links in index.html
+			 * would resolve against the parent directory.
+			 * (Query string, if any, is dropped: we ignore it anyway)
+			 */
 			close(fd);
-			status = ST_NOT_FOUND;
-			goto err;
+			p = encode_path(stpcpy(location, "Location: "),
+					location + sizeof(location) - sizeof("/\r\n"),
+					url);
+			if (!p) { /* absurdly long name: as before 301 existed */
+				status = ST_NOT_FOUND;
+				goto err;
+			}
+			strcpy(p, "/\r\n");
+			start_response(c, ST_MOVED_PERMANENTLY, NULL, 0, location);
+			return;
 		}
 		fd2 = openat(fd, "index.html", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 		if (fd2 < 0) {
