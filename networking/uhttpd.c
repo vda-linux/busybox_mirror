@@ -81,7 +81,7 @@
 //usage:	)
 
 /* Version 0.0001: single-process event loop (libbb/ioloop.c).
- * Only "GET <url> HTTP/1.x", only static files under HOME.
+ * Only "GET/HEAD <url> HTTP/1.x", only static files under HOME.
  * HTTP/1.1 keep-alive and pipelining; HTTP/1.0 always closes.
  * Body is sent with sendfile().
  *
@@ -102,7 +102,7 @@
  * TODO (in rough order): -N limit (evict idle keep-alive
  * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
  * for error responses, 301 for directories without trailing slash, -I,
- * HEAD, If-Modified-Since/Last-Modified, multiple -p, CGI, TLS.
+ * If-Modified-Since/Last-Modified, multiple -p, CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -410,6 +410,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	off_t first, last;
 	int fd, status;
 	smallint have_range = 0;
+	smallint head = 0;
 	/* 3 numbers, each has less than 3 digits per byte */
 	char crange[sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
 
@@ -419,12 +420,17 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 
 	/* Request line: "GET <url> HTTP/1.x" */
 	line = get_line(&p);
-	if (strncmp(line, "GET ", 4) != 0) {
-		/* Unknown method, may have a body we won't read: will close */
-		status = ST_NOT_IMPLEMENTED;
-		goto err;
-	}
 	url = line + 4;
+	if (strncmp(line, "GET ", 4) != 0) {
+		if (strncmp(line, "HEAD ", 5) != 0) {
+			/* Unknown method, may have a body we won't read: will close */
+			status = ST_NOT_IMPLEMENTED;
+			goto err;
+		}
+		/* HEAD: same response headers as GET would have, no body */
+		head = 1;
+		url++;
+	}
 	ver = strchr(url, ' ');
 	if (!ver)
 		goto bad;
@@ -486,7 +492,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			goto bad;
 	}
 	if (G.verbose)
-		bb_error_msg("GET %s", url);
+		bb_error_msg("%s %s", head ? "HEAD" : "GET", url);
 
 	/* Open relative to HOME (our cwd) */
 	rel = url;
@@ -551,6 +557,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				first, last, st.st_size);
 		extra = crange;
 	}
+	if (head) /* No body: without a file to send, only headers are sent */
+		ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
 	start_response(c, status, mime, c->file_end - c->file_ofs, extra);
 	return;
 
