@@ -137,6 +137,19 @@ config FEATURE_COPYBUF_KB
 	Bigger buffers will be allocated with mmap, with fallback to 4 kb
 	stack buffer if mmap fails.
 
+config FEATURE_IOLOOP_EPOLL
+	bool "Use epoll in event loop of servers (telnetd, uhttpd...)"
+	default n
+	help
+	The event loop of telnetd, telnet and uhttpd uses select()
+	by default. With this option, it uses epoll: work per iteration
+	depends on the number of ready fds, not on the number of
+	connections, and a listening socket shared by several worker
+	processes (uhttpd) wakes up only one of them (EPOLLEXCLUSIVE,
+	Linux 4.5+).
+	Limitation: epoll can't poll regular files and /dev/null:
+	"telnet HOST <FILE" or ">/dev/null" won't work.
+
 config MONOTONIC_SYSCALL
 	bool "Use clock_gettime(CLOCK_MONOTONIC) syscall"
 	default y

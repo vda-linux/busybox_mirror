@@ -695,7 +695,7 @@ typedef struct accept_conn {
 /* Timer: backoff after accept() failure ended */
 static int accept_timeout(void *this)
 {
-	ioloop_want_read(this, IOLOOP_FLOW12, 1);
+	ioloop_want_read(this, IOLOOP_FLOW12, 2); /* 2: see below */
 	return 0;
 }
 
@@ -867,6 +867,10 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		 */
 		openlog(applet_name, LOG_PID, LOG_DAEMON);
 		logmode = LOGMODE_SYSLOG;
+	} else {
+		/* Make sure the listening socket, accepted fds etc
+		 * can't become 0,1,2 ("uhttpd -f 0>&-" etc) */
+		bb_sanitize_stdio();
 	}
 
 	port = bb_strtou(bind_addr_or_port, NULL, 10);
@@ -876,10 +880,11 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		fd = create_and_bind_stream_or_die(bind_addr_or_port, 80);
 	/* One listening socket shared by all workers.
 	 * Nonblocking: workers that lose the accept() race get EAGAIN.
+	 * Thundering herd problem: with select(), every worker sleeping
+	 * in it wakes up on each new connection, all but one get EAGAIN
+	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read(..., 2)
+	 * uses EPOLLEXCLUSIVE: only one worker is woken up.
 	 */
-//TODO: thundering herd problem: every worker sleeping in select() wakes up
-//on each new connection, all but one get EAGAIN from accept().
-//Switch ioloop's internals to epoll (EPOLLEXCLUSIVE) to avoid.
 	xlisten(fd, 64);
 	ndelay_on(fd);
 	close_on_exec_on(fd);
@@ -923,7 +928,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	a->f12.timeout = accept_timeout;
 	a->f12.read_fd = fd;
 	ioloop_insert_conn(&G.io, (connection_t*)a);
-	ioloop_want_read(a, IOLOOP_FLOW12, 1);
+	ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
 
 	/* Never returns: the accept conn is never removed */
 	ioloop_run(&G.io);

@@ -1032,6 +1032,11 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 	G.conn.f21.read  = read_from_stdin;
 	G.conn.f21.write = write_to_net;
 	G.conn.f21.read_fd  = STDIN_FILENO;
+//TODO: with FEATURE_IOLOOP_EPOLL, stdin/stdout can't be a regular file
+//or /dev/null ("telnet HOST <FILE", "telnet HOST >/dev/null"):
+//epoll_ctl() fails with EPERM, ioloop dies. select() reports them
+//always ready. ioloop can emulate this: on EPERM, remember the fd
+//as "always ready", use zero timeout while such flows are polled.
 	G.conn.f21.write_fd = netfd;
 	if (TS_NORMAL != 0)
 		G.n2s.input_state = TS_NORMAL;

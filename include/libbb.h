@@ -727,12 +727,18 @@ typedef struct ioloop_state {
 	/* Set to < UINT_MAX if you want to exit the loop on inactivity N usec */
 	unsigned max_timeout;
 	unsigned flows_with_deadlines;
+#if ENABLE_FEATURE_IOLOOP_EPOLL
+	int epoll_fd;           /* 0: not created yet */
+	int batch_cnt;          /* events being dispatched by ioloop_run(): */
+	void *batch;            /* struct epoll_event[batch_cnt], or NULL */
+#else
 	/* select() fd sets, sized to fit the largest fd seen so far.
 	 * One allocation: [rdbits: N longs][wrbits: N longs]
 	 * NULL initially. (fdbytes = N * sizeof(long) = 0).
 	 */
 	unsigned fdbytes;
 	unsigned long *rdbits;
+#endif
 } ioloop_state_t;
 
 /* A conn has two flows of data: f12 and f21 ("from 1 to 2" and back).
@@ -792,11 +798,15 @@ static ALWAYS_INLINE ioloop_state_t *new_ioloop_state(void)
 	ioloop_state_t *io = xzalloc(sizeof(*io));
 	return io;
 }
+#if ENABLE_FEATURE_IOLOOP_EPOLL
+void FAST_FUNC free_ioloop_state(ioloop_state_t *io);
+#else
 static ALWAYS_INLINE void free_ioloop_state(ioloop_state_t *io)
 {
 	free(io->rdbits); /* frees wrbits too */
 	free(io);
 }
+#endif
 
 /* Allocate a conn (size: of user's struct starting with STRUCT_CONNECTION):
  * zero-filled, but all fds are -1 (0 is a valid fd!)
@@ -810,6 +820,11 @@ void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn);
 /* "conn" parameters are void*, like "this" in callbacks:
  * user conn types (which start with STRUCT_CONNECTION) need no casts.
  * flow is IOLOOP_FLOW12 or IOLOOP_FLOW21.
+ */
+/* on: 0 - stop polling, 1 - poll.
+ * want_read(on=2): poll, and if several processes poll this fd, wake only one
+ * (EPOLLEXCLUSIVE with FEATURE_IOLOOP_EPOLL, else same as 1). For listening
+ * sockets shared by worker processes. Such fd can't be polled for writing.
  */
 void FAST_FUNC ioloop_want_read(void *conn, int flow, int on);
 void FAST_FUNC ioloop_want_write(void *conn, int flow, int on);

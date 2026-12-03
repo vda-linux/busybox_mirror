@@ -10,6 +10,9 @@
 
 #include "libbb.h"
 
+#if !ENABLE_FEATURE_IOLOOP_EPOLL
+/* select() implementation of ioloop. See ioloop_epoll.c for epoll one */
+
 #define SANITY_CHECK 1
 
 #define DEBUG 0
@@ -44,8 +47,7 @@
 //  CGI relay: f12: socket -> CGI's stdin pipe, f21: CGI's stdout pipe -> socket
 //  inetd mode: socket can be read via fd 0 and written via fd 1.
 //  One-directional conns (e.g. accept): f21's fds are -1.
-// An fd may be used only by one conn: ioloop's per-fd state (and epoll)
-// can then be computed from this conn's flows alone.
+// An fd may be used only by one conn.
 //
 // The conn owns its fds. ioloop_flow_drop_read_fd() / _write_fd() say
 // "this flow is done with this fd": the fd is closed unless the other flow
@@ -123,7 +125,7 @@ static ALWAYS_INLINE ioloop_flow_t *get_flow(void *conn, int flow)
  * "endpoint 2": f21.read_fd == f12.write_fd.
  * A flow never reads and writes the same fd, two flows never both
  * read (or both write) the same fd.
- * If it holds, fd_is_used() and future epoll code can be simpler.
+ * If it holds, fd_is_used() can be simpler.
  */
 static void check_fd_sharing_rule(connection_t *c)
 {
@@ -496,3 +498,4 @@ int FAST_FUNC ioloop_run(ioloop_state_t *io)
 	}
 	goto again;
 }
+#endif
