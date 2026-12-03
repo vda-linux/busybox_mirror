@@ -961,6 +961,18 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 
 #if BB_MMU
 	nworkers = count_allowed_cpus();
+# if !ENABLE_FEATURE_IOLOOP_EPOLL
+	/* With select(), all workers' select() wait on the shared listening
+	 * socket: every new connection wakes all of them (thundering herd),
+	 * and every select() call takes the listening socket's wait queue lock
+	 * (select() re-registers on every call). Both costs grow with the
+	 * number of workers. With 512 workers on a 512-CPU machine:
+	 * 28 times fewer conns/sec than epoll, with 300+ CPUs burnt in sys.
+	 * Cap it (epoll has neither problem: EPOLLEXCLUSIVE, registers once).
+	 */
+	if (nworkers > 8)
+		nworkers = 8;
+# endif
 	if (nworkers > 1)
 		run_master(nworkers); /* returns only in a worker */
 #else
