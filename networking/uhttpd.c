@@ -707,8 +707,11 @@ static int http_read(void *this)
 	 * (and stop reading) */
 	n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
 	if (n <= 0) {
-		if (n < 0 && errno == EAGAIN)
+		if (n < 0 && errno == EAGAIN) {
+			/* (needed if called from accept_read(), else a NOP) */
+			ioloop_want_read(c, REQ, 1);
 			return 0;
+		}
 		/* EOF or error from client */
 		close_conn(c, 0);
 		return -1;
@@ -772,9 +775,17 @@ static int accept_read(void *this)
 	setsockopt_1(fd, IPPROTO_TCP, TCP_NODELAY);
 
 	ioloop_insert_conn(a->io, (connection_t*)c);
-	ioloop_want_read(c, REQ, 1);
 	refresh_deadline(c);
 	dbg("accepted fd:%d", fd);
+	/* Optimistic read: with TCP_DEFER_ACCEPT, the request is usually
+	 * already here. Don't poll for it first: with "Connection: close",
+	 * the whole conn may be served without any polling changes.
+	 * (If not, http_read() turns on polling for reading).
+	 * Freeing c (not "this") here is safe: ioloop_run() may have saved
+	 * a pointer to the next conn after "this", but c was just inserted
+	 * at the head of the list, it can't be that one.
+	 */
+	http_read(c);
 	return 0;
 
  backoff:
