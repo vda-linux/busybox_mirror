@@ -293,7 +293,8 @@ static void put_iac3_IAC_x_y_merged(unsigned wwdd_and_c)
 /* Keep refusals in wire order until the nonblocking writer has room. */
 static void queue_refusal(unsigned verb, byte option)
 {
-	G.refusals[G.refusal_count++] = (verb << 8) | option;
+	if (G.conn_stdin2net.write_fd >= 0)
+		G.refusals[G.refusal_count++] = (verb << 8) | option;
 }
 
 #if ENABLE_FEATURE_TELNET_TTYPE
@@ -470,9 +471,9 @@ static void handle_changes_in_options(stdin_to_net_t *conn)
 		}
 	}
 
-	// If any of the checks below are true, then we know we
-	// went through INITIAL_SENT code path above.
-	// Therefore we always send WILL X before SB X...
+	/* Retry after the writer drains: WILL must precede its SB. */
+	if (!(G.flags & INITIAL_SENT))
+		return;
 #if ENABLE_FEATURE_TELNET_WIDTH
 	if (remaining_free_bytes(conn->size) > MAX_NAWS_SIZE) {
 		if (G.changes_seen & CHANGED_NAWS) {
@@ -662,15 +663,27 @@ static int read_from_stdin(void *this)
 	return count;
 }
 
+static int remove_net_writer(stdin_to_net_t *conn)
+{
+	/* The same socket is still in use by the network reader. */
+	conn->write_fd = -1;
+	G.refusal_pos = G.refusal_count = 0;
+	ioloop_remove_conn(conn->io, (connection_t*)conn);
+	return -1;
+}
+
 static int should_poll_write_fd_net(void *this)
 {
 	stdin_to_net_t *conn = this;
 	if (conn->size == 0 && conn->read_fd < 0 && !G.refusal_count) {
+		if (G_changes_or_WINCH) {
+			handle_changes_in_options(conn);
+			if (conn->size)
+				return 1;
+		}
 		/* buffer drained and stdin EOF - signal EOF to server */
 		shutdown(conn->write_fd, SHUT_WR);
-		/* Remove this pipe */
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1;
+		return remove_net_writer(conn);
 	}
 	return conn->size > 0 || G_changes_or_WINCH != 0 || G.refusal_count != 0;
 }
@@ -680,6 +693,10 @@ static int write_to_net(void *this)
 	stdin_to_net_t *conn = this;
 	int count;
 
+	/* Give pending option changes room before draining more refusals. */
+	if (G_changes_or_WINCH)
+		handle_changes_in_options(conn);
+
 	while (G.refusal_pos < G.refusal_count
 	 && remaining_free_bytes(conn->size) >= 3
 	) {
@@ -687,10 +704,6 @@ static int write_to_net(void *this)
 	}
 	if (G.refusal_pos == G.refusal_count)
 		G.refusal_pos = G.refusal_count = 0;
-
-	/* Do we have option or NAWS changes to handle? */
-	if (G_changes_or_WINCH)
-		handle_changes_in_options(conn); /* yes */
 
 	count = MIN(BUFSIZE - conn->wridx, conn->size);
 	// can be zero due to handle_changes_in_options()
@@ -701,8 +714,7 @@ static int write_to_net(void *this)
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		full_write1_str("Error writing to foreign host\r\n");
-		ioloop_remove_conn(conn->io, (connection_t*)conn);
-		return -1; /* "I'm gone" */
+		return remove_net_writer(conn);
 	}
 
 	conn->wridx = (conn->wridx + count) & BUFMASK;
@@ -1064,3 +1076,89 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 
 	doexit(EXIT_SUCCESS);
 }
+
+#if ENABLE_UNIT_TEST
+BBUNIT_DEFINE_TEST(telnet_read_after_stdin_eof)
+{
+	struct globals state = { 0 };
+	stdin_to_net_t *writer = &state.conn_stdin2net;
+	int fd[2] = { -1, -1 };
+
+	SET_PTR_TO_GLOBALS(&state);
+	BBUNIT_ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+	writer->write_fd = fd[0];
+	writer->read_fd = -1;
+	ioloop_insert_conn(&G.io, (connection_t*)writer);
+	BBUNIT_ASSERT_EQ(-1, should_poll_write_fd_net(writer));
+
+	queue_refusal(WONT, TELOPT_ECHO);
+	BBUNIT_ASSERT_EQ(0, G.refusal_count);
+	BBUNIT_ASSERT_TRUE(should_poll_read_fd_net(&G.conn_net2stdout));
+	BBUNIT_ENDTEST;
+	if (fd[0] >= 0) {
+		close(fd[0]);
+		close(fd[1]);
+	}
+	SET_PTR_TO_GLOBALS(NULL);
+}
+
+BBUNIT_DEFINE_TEST(telnet_read_after_write_error)
+{
+	struct globals state = { 0 };
+	stdin_to_net_t *writer = &state.conn_stdin2net;
+	int fd;
+
+	SET_PTR_TO_GLOBALS(&state);
+	fd = open("/dev/null", O_RDONLY);
+	BBUNIT_ASSERT_TRUE(fd >= 0);
+	writer->write_fd = fd;
+	writer->size = BUFSIZE;
+	ioloop_insert_conn(&G.io, (connection_t*)writer);
+	queue_refusal(WONT, TELOPT_ECHO);
+	BBUNIT_ASSERT_EQ(-1, write_to_net(writer));
+	queue_refusal(WONT, TELOPT_ECHO);
+	BBUNIT_ASSERT_EQ(0, G.refusal_count);
+	BBUNIT_ASSERT_TRUE(should_poll_read_fd_net(&G.conn_net2stdout));
+	BBUNIT_ENDTEST;
+	if (fd >= 0)
+		close(fd);
+	SET_PTR_TO_GLOBALS(NULL);
+}
+
+#if ENABLE_FEATURE_TELNET_TTYPE
+BBUNIT_DEFINE_TEST(telnet_will_before_subnegotiation)
+{
+	static const byte expected[] = {
+#if ENABLE_FEATURE_TELNET_WIDTH
+		IAC, WILL, TELOPT_NAWS,
+#endif
+		IAC, WILL, TELOPT_TTYPE,
+		IAC, SB, TELOPT_TTYPE, 0, 'x', IAC, SE
+	};
+	struct globals state = { 0 };
+	stdin_to_net_t *writer = &state.conn_stdin2net;
+	int used;
+
+	SET_PTR_TO_GLOBALS(&state);
+	G.ttype = "x";
+	G.changes_seen = CHANGED_TTYPE;
+	G.echo_sga_response_size = 3 * (3 + ENABLE_FEATURE_TELNET_WIDTH);
+	used = BUFSIZE - G.echo_sga_response_size + 1;
+	writer->size = writer->rdidx = used;
+	handle_changes_in_options(writer);
+	BBUNIT_ASSERT_EQ(used, writer->size);
+	BBUNIT_ASSERT_TRUE(G.changes_seen & CHANGED_TTYPE);
+	BBUNIT_ASSERT_FALSE(G.flags & INITIAL_SENT);
+
+	/* A subsequent write has drained the buffer, and stdin is at EOF. */
+	writer->size = writer->rdidx = 0;
+	writer->read_fd = writer->write_fd = -1;
+	ioloop_insert_conn(&G.io, (connection_t*)writer);
+	BBUNIT_ASSERT_EQ(1, should_poll_write_fd_net(writer));
+	BBUNIT_ASSERT_EQ((int)sizeof(expected), writer->size);
+	BBUNIT_ASSERT_EQ(0, memcmp(BUF_TTY2NET, expected, sizeof(expected)));
+	BBUNIT_ENDTEST;
+	SET_PTR_TO_GLOBALS(NULL);
+}
+#endif
+#endif
