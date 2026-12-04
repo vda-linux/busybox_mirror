@@ -65,16 +65,15 @@
 //">": busybox httpd compatible, "+": implemented in our clone
 
 //usage:#define uhttpd_trivial_usage
-//usage:       "[-fv[v]] [-p [IP:]PORT] [-h HOME] [-I INDEX]... [-T SEC] [-k SEC] [-A SEC]"
+//usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-T SEC] [-k SEC] [-A SEC]"
 //usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
 //usage:     "\n	-f		Run in foreground"
 //usage:     "\n	-v[v]		Verbose"
-//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default *:80)"
+//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default 80)"
 //usage:     "\n	-h HOME		Home directory (default .)"
-//usage:     "\n	-I INDEX	Index file for directories, can be repeated"
-//usage:     "\n			(default: index.html)"
+//usage:     "\n	-I INDEX	Index file for directories (default index.html)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
 //usage:     "\n	-k SEC		Keep-alive timeout (default 20, 0: no keep-alive)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
@@ -104,7 +103,7 @@
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
  * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
- * for error responses, multiple -p, CGI, TLS.
+ * for error responses, CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -979,19 +978,70 @@ static void run_master(unsigned nworkers)
 }
 #endif
 
+/* Create a listening socket and its accept conn (not polled yet:
+ * polling creates the epoll fd, which must happen after fork(),
+ * every worker needs its own).
+ */
+static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsigned tcp_ka_sec)
+{
+	accept_conn_t *a;
+	unsigned port;
+	int fd;
+
+	port = bb_strtou(bind_addr_or_port, NULL, 10);
+	if (!errno && port && port <= 0xffff)
+		fd = create_and_bind_stream_or_die(NULL, port);
+	else
+		fd = create_and_bind_stream_or_die(bind_addr_or_port, 80);
+
+	/* One listening socket shared by all workers.
+	 * Nonblocking: workers that lose the accept() race get EAGAIN.
+	 * Thundering herd problem: with select(), every worker sleeping
+	 * in it wakes up on each new connection, all but one get EAGAIN
+	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read(..., 2)
+	 * uses EPOLLEXCLUSIVE: only one worker is woken up.
+	 */
+//TODO: backlog of 64 might need increasing (bursts of new conns, many workers?),
+//but only increase it *after* you have a real-world example where it matters
+//(TcpExtListenOverflows grows in nstat output). Describe the scenario here.
+	xlisten(fd, 64);
+	ndelay_on(fd);
+	close_on_exec_on(fd);
+	/* Don't wake us up until the client sent some data (the request).
+	 * Connections that never send anything are still passed to accept()
+	 * eventually, and then are subject to our idle timeout.
+	 */
+	setsockopt_int(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, timeout_sec);
+	if (tcp_ka_sec) {
+		/* -A: TCP keepalive, same parameters as OpenWRT uhttpd:
+		 * first probe after 1 sec idle, then every SEC, 3 probes.
+		 * Accepted sockets inherit these from the listening socket.
+		 * (Mostly redundant with our -T/-k timeouts, for compat)
+		 */
+		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, 1);
+		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, tcp_ka_sec);
+		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
+		setsockopt_keepalive(fd);
+	}
+
+	a = new_ioloop_connection(sizeof(*a)); /* fds are -1 */
+	a->f12.read    = accept_read;
+	a->f12.timeout = accept_timeout;
+	a->f12.read_fd = fd;
+	ioloop_insert_conn(&G.io, (connection_t*)a);
+}
+
 int uhttpd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 {
 	const char *home_httpd = ".";
-	const char *bind_addr_or_port = "80";
-	accept_conn_t *a;
+	llist_t *bind_list = NULL;
+	connection_t *a;
 	unsigned opt;
-	unsigned port;
 	unsigned timeout_sec = 30;
 	unsigned keepalive_sec = 20;
 	unsigned tcp_ka_sec = 0;
 	unsigned nworkers = 0; /* 0: auto */
-	int fd;
 
 	INIT_G();
 
@@ -1001,7 +1051,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 #endif
 
 	opt = getopt32long(argv, "^"
-			"fh:p:vT:+k:+A:+I:*"
+			"fh:p:*vT:+k:+A:+I:*"
 			"\0"
 			"vv" // -v counts
 			// We use long options for bbox-specific additions:
@@ -1012,7 +1062,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //TODO: --workers-max N: "up to N workers": use min(N, auto count), where
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
-			, &home_httpd, &bind_addr_or_port, &timeout_sec, &keepalive_sec, &tcp_ka_sec
+			, &home_httpd, &bind_list, &timeout_sec, &keepalive_sec, &tcp_ka_sec
 			, &G.index_files
 			IF_LONG_OPTS(
 				, &nworkers
@@ -1056,42 +1106,13 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		bb_sanitize_stdio();
 	}
 
-	port = bb_strtou(bind_addr_or_port, NULL, 10);
-	if (!errno && port && port <= 0xffff)
-		fd = create_and_bind_stream_or_die(NULL, port);
-	else
-		fd = create_and_bind_stream_or_die(bind_addr_or_port, 80);
-	/* One listening socket shared by all workers.
-	 * Nonblocking: workers that lose the accept() race get EAGAIN.
-	 * Thundering herd problem: with select(), every worker sleeping
-	 * in it wakes up on each new connection, all but one get EAGAIN
-	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read(..., 2)
-	 * uses EPOLLEXCLUSIVE: only one worker is woken up.
-	 */
-//TODO: backlog of 64 might need increasing (bursts of new conns, many workers?),
-//but only increase it *after* you have a real-world example where it matters
-//(TcpExtListenOverflows grows in nstat output). Describe the scenario here.
-	xlisten(fd, 64);
-	ndelay_on(fd);
-	close_on_exec_on(fd);
-	/* Don't wake us up until the client sent some data (the request).
-	 * Connections that never send anything are still passed to accept()
-	 * eventually, and then are subject to our idle timeout.
-	 */
-	setsockopt_int(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, timeout_sec);
-	if (tcp_ka_sec) {
-		/* -A: TCP keepalive, same parameters as OpenWRT uhttpd:
-		 * first probe after 1 sec idle, then every SEC, 3 probes.
-		 * Accepted sockets inherit these from the listening socket.
-		 * (Mostly redundant with our -T/-k timeouts, for compat)
-		 */
-		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, 1);
-		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, tcp_ka_sec);
-		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
-		setsockopt_keepalive(fd);
-	}
+	if (!bind_list)
+		llist_add_to_end(&bind_list, (char*)"80");
+	do
+		listen_on(llist_pop(&bind_list), timeout_sec, tcp_ka_sec);
+	while (bind_list);
 
-	/* After creating the socket: relative "local:PATH" is relative to our cwd */
+	/* After creating sockets: relative "local:PATH" is relative to our cwd */
 	xchdir(home_httpd);
 
 	/* Writes to closed sockets should give EPIPE, not kill us.
@@ -1123,14 +1144,11 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	/* (with 1 worker, no master process: we run the loop ourselves) */
 	dbg("worker pid:%d", (int)getpid());
 
-	a = new_ioloop_connection(sizeof(*a)); /* fds are -1 */
-	a->f12.read    = accept_read;
-	a->f12.timeout = accept_timeout;
-	a->f12.read_fd = fd;
-	ioloop_insert_conn(&G.io, (connection_t*)a);
-	ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
+	/* Only accept conns exist yet: start polling their listening sockets */
+	for (a = G.io.conns; a; a = a->next)
+		ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
 
-	/* Never returns: the accept conn is never removed */
+	/* Never returns: accept conns are never removed */
 	ioloop_run(&G.io);
 
 	return EXIT_SUCCESS;

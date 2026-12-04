@@ -279,7 +279,7 @@
 //usage:     "\n	-i		Inetd mode"
 //usage:     "\n	-f		Run in foreground"
 //usage:     "\n	-v[v]		Verbose"
-//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default *:"STR(CONFIG_FEATURE_HTTPD_PORT_DEFAULT)")"
+//usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default "STR(CONFIG_FEATURE_HTTPD_PORT_DEFAULT)")"
 //usage:     "\n	-M NUM		Pause if NUM connections are open (default 256)"
 //usage:	IF_FEATURE_HTTPD_CGI(
 //usage:     "\n	-K NUM		Kill CGIs after NUM seconds")
