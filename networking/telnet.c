@@ -163,6 +163,8 @@ struct globals {
 // Seen telnet protocol from server and sent our WILLs:
 #define INITIAL_SENT    (1 << 2)
 #define DO_TERMIOS      (1 << 3)
+#define TTYPE_SENT      (1 << 4)
+#define NEW_ENVIRON_SENT (1 << 5)
 
 	byte                word_aligned_bytes[2];
 #define changes_seen        word_aligned_bytes[0]
@@ -203,6 +205,9 @@ struct globals {
 // Note: can't just increase BUFSIZE arbitrarily: common bufsiz1 is not guaranteed to be >1k!
 #define BUFMASK         (BUFSIZE - 1)
 	byte            buf2[BUFSIZE];
+	/* At most one 3-byte request can straddle the start of a read. */
+	uint16_t refusals[(BUFSIZE + 2) / 3];
+	unsigned refusal_count, refusal_pos;
 } FIX_ALIASING;
 #define G (*ptr_to_globals)
 #define INIT_G() do { \
@@ -284,6 +289,12 @@ static void put_iac3_IAC_x_y_merged(unsigned wwdd_and_c)
 }
 #define put_iac3_IAC_x_y(wwdd,c) \
 	put_iac3_IAC_x_y_merged(((wwdd)<<8) + (c))
+
+/* Keep refusals in wire order until the nonblocking writer has room. */
+static void queue_refusal(unsigned verb, byte option)
+{
+	G.refusals[G.refusal_count++] = (verb << 8) | option;
+}
 
 #if ENABLE_FEATURE_TELNET_TTYPE
 static void put_iac_subopt_TTYPE(const char *p)
@@ -372,9 +383,7 @@ static void put_iac_naws(void)
 // - If server says DO NEW_ENVIRON: send "IAC SB NEW_ENVIRON IS VAR 'USER' VALUE 'name' IAC SE"
 //
 // Unknown options:
-// Response: NONE - just ignore them
-// By protocol definition, an option is not in effect until BOTH sides agree.
-// We don't respond to unknown options - they simply won't be in effect.
+// Refuse DO with WONT and WILL with DONT. Do not acknowledge a refusal.
 //
 // Testing at discworld.atuin.net:23 reveal servers often do NOT negotiate ECHO/SGA
 // in initial handshake while supporting NAWS and TTYPE:
@@ -489,7 +498,7 @@ static void handle_changes_in_options(stdin_to_net_t *conn)
 	) {
 		log1("C:SB %s '%s'", "TTYPE", G.ttype);
 		put_iac_subopt_TTYPE(G.ttype);
-		G.ttype = NULL; // remember we did it
+		G.flags |= TTYPE_SENT;
 		G.changes_seen -= CHANGED_TTYPE;
 	}
 #endif
@@ -499,7 +508,7 @@ static void handle_changes_in_options(stdin_to_net_t *conn)
 	) {
 		log1("C:SB %s '%s'", "NEW_ENVIRON", G.autologin);
 		put_iac_subopt_NEW_ENVIRON(G.autologin);
-		G.autologin = NULL; // remember we did it
+		G.flags |= NEW_ENVIRON_SENT;
 		G.changes_seen -= CHANGED_NEW_ENVIRON;
 	}
 #endif
@@ -656,20 +665,28 @@ static int read_from_stdin(void *this)
 static int should_poll_write_fd_net(void *this)
 {
 	stdin_to_net_t *conn = this;
-	if (conn->size == 0 && conn->read_fd < 0) {
+	if (conn->size == 0 && conn->read_fd < 0 && !G.refusal_count) {
 		/* buffer drained and stdin EOF - signal EOF to server */
 		shutdown(conn->write_fd, SHUT_WR);
 		/* Remove this pipe */
 		ioloop_remove_conn(conn->io, (connection_t*)conn);
 		return -1;
 	}
-	return conn->size > 0 || G_changes_or_WINCH != 0;
+	return conn->size > 0 || G_changes_or_WINCH != 0 || G.refusal_count != 0;
 }
 
 static int write_to_net(void *this)
 {
 	stdin_to_net_t *conn = this;
 	int count;
+
+	while (G.refusal_pos < G.refusal_count
+	 && remaining_free_bytes(conn->size) >= 3
+	) {
+		put_iac3_IAC_x_y_merged(G.refusals[G.refusal_pos++]);
+	}
+	if (G.refusal_pos == G.refusal_count)
+		G.refusal_pos = G.refusal_count = 0;
 
 	/* Do we have option or NAWS changes to handle? */
 	if (G_changes_or_WINCH)
@@ -702,7 +719,8 @@ static int should_poll_read_fd_net(void *this)
 	net_to_stdout_t *conn = this;
 	if (conn->read_fd < 0)
 		return 0;
-	return conn->size < BUFSIZE;
+	/* Drain this read's refusals before accepting another batch. */
+	return conn->size < BUFSIZE && !G.refusal_count;
 }
 
 static int read_from_net(void *this)
@@ -819,19 +837,27 @@ static int read_from_net(void *this)
 					if (will && !(G.flags & FLAGS_SGA_SEEN))
 						G.changes_seen |= CHANGED_SGA;
 					break;
+				default:
+					if (will)
+						queue_refusal(DONT, c);
+					break;
 				}
 			} else if (conn->negotiation_verb == DO) {
 				switch (c) {
 #if ENABLE_FEATURE_TELNET_TTYPE
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
 					log1("TTYPE:'%s' %ssetting CHANGED_TTYPE", G.ttype, G.ttype ? "" : "not ");
-					if (G.ttype)
+					if (!G.ttype)
+						queue_refusal(WONT, c);
+					else if (!(G.flags & TTYPE_SENT))
 						G.changes_seen |= CHANGED_TTYPE;
 					break;
 #endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 				case TELOPT_NEW_ENVIRON: /* Local option: we send username */
-					if (G.autologin)
+					if (!G.autologin)
+						queue_refusal(WONT, c);
+					else if (!(G.flags & NEW_ENVIRON_SENT))
 						G.changes_seen |= CHANGED_NEW_ENVIRON;
 					break;
 #endif
@@ -841,6 +867,9 @@ static int read_from_net(void *this)
 						G.changes_seen |= CHANGED_NAWS;
 					break;
 #endif
+				default:
+					queue_refusal(WONT, c);
+					break;
 				}
 			}
 			/* else: "DONT <something>": ignore */
