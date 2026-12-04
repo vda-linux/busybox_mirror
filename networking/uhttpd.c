@@ -36,7 +36,7 @@
 //>+  -h directory    Specify the document root, default is '.'
 //    -E string       Use given virtual URL as 404 error handler
 //    -b string       Use given charset for directory listings, default to UTF-8
-//    -I string       Use given filename as index for directories, multiple allowed
+//+   -I string       Use given filename as index for directories, multiple allowed
 //    -S              Do not follow symbolic links outside of the docroot
 //    -D              Do not allow directory listings, send 403 instead
 //    -R              Enable RFC1918 filter
@@ -65,7 +65,7 @@
 //">": busybox httpd compatible, "+": implemented in our clone
 
 //usage:#define uhttpd_trivial_usage
-//usage:       "[-fv[v]] [-p [IP:]PORT] [-h HOME] [-T SEC] [-k SEC] [-A SEC]"
+//usage:       "[-fv[v]] [-p [IP:]PORT] [-h HOME] [-I INDEX]... [-T SEC] [-k SEC] [-A SEC]"
 //usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
@@ -73,6 +73,8 @@
 //usage:     "\n	-v[v]		Verbose"
 //usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default *:80)"
 //usage:     "\n	-h HOME		Home directory (default .)"
+//usage:     "\n	-I INDEX	Index file for directories, can be repeated"
+//usage:     "\n			(default: index.html)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
 //usage:     "\n	-k SEC		Keep-alive timeout (default 20, 0: no keep-alive)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
@@ -102,7 +104,7 @@
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
  * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
- * for error responses, -I, multiple -p, CGI, TLS.
+ * for error responses, multiple -p, CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -177,6 +179,8 @@ struct globals {
 	unsigned timeout_us;
 	/* -k: waiting for the next request on a keep-alive conn (0: no keep-alive) */
 	unsigned keepalive_us;
+	/* -I: index file names to try for directories, in this order */
+	llist_t *index_files;
 } FIX_ALIASING;
 #define G (*OFFSET_PTR_TO_GLOBALS)
 #define INIT_G() do { \
@@ -549,7 +553,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	fstat(fd, &st);
 	mime = NULL;
 	if (S_ISDIR(st.st_mode)) {
-		int fd2;
+		llist_t *l;
+		int fd2 = -1;
 		if (!last_char_is(url, '/')) {
 			/* Redirect to "url/", or relative links in index.html
 			 * would resolve against the parent directory.
@@ -567,16 +572,26 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			start_response(c, ST_MOVED_PERMANENTLY, NULL, 0, location);
 			return;
 		}
-		fd2 = openat(fd, "index.html", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
-		if (fd2 < 0) {
-			status = (errno == EACCES) ? ST_FORBIDDEN : ST_NOT_FOUND;
-			close(fd); /* after errno check: close() may change errno */
-			goto err;
+		/* Try index files in order, use the first regular file found */
+		status = ST_NOT_FOUND;
+		for (l = G.index_files; l; l = l->link) {
+			fd2 = openat(fd, l->data, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+			if (fd2 < 0) {
+				if (errno == EACCES) /* 403 if no other one is usable */
+					status = ST_FORBIDDEN;
+				continue;
+			}
+			fstat(fd2, &st);
+			if (S_ISREG(st.st_mode))
+				break;
+			close(fd2);
+			fd2 = -1;
 		}
 		close(fd);
+		if (fd2 < 0)
+			goto err;
 		fd = fd2;
-		fstat(fd, &st);
-		mime = "text/html";
+		mime = get_mime_type(l->data);
 	}
 	if (!S_ISREG(st.st_mode)) {
 		close(fd);
@@ -986,10 +1001,10 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 #endif
 
 	opt = getopt32long(argv, "^"
-			"fh:p:vT:+k:+A:+"
+			"fh:p:vT:+k:+A:+I:*"
 			"\0"
 			"vv" // -v counts
-			// We use long options for bbox-secific additions:
+			// We use long options for bbox-specific additions:
 			IF_LONG_OPTS(
 				":\xff+" // --workers N
 			),
@@ -998,11 +1013,17 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
 			, &home_httpd, &bind_addr_or_port, &timeout_sec, &keepalive_sec, &tcp_ka_sec
+			, &G.index_files
 			IF_LONG_OPTS(
 				, &nworkers
 			)
 			, &G.verbose
 	);
+	if (!G.index_files) {
+		/* OpenWrt's uhttpd also tries index.htm, default.html, default.htm.
+		 * Add them if someone actually needs them */
+		llist_add_to_end(&G.index_files, (char*)"index.html");
+	}
 #if 0 //option parsing debug
 	bb_error_msg("G.verbose:%d", G.verbose);
 	bb_error_msg("nworkers:%d", nworkers);
