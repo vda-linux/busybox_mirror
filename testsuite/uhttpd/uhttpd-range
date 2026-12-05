@@ -1,0 +1,83 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# (On failure, die: the EXIT trap kills uhttpd)
+# Range requests (pipelined on one connection):
+# 1. bytes=2-4: middle of file
+# 2. bytes=7-: to the end
+# 3. bytes=-4: last 4 bytes
+# 4. bytes=5-100: end past EOF is clamped
+# 5. bytes=10-: start at EOF: 416, Content-Range: bytes */SIZE
+# 6. bytes=0-1,5-6: multiple ranges are not supported: whole file, 200
+# 7. Range + If-Range: we can't validate If-Range: whole file, 200
+printf '0123456789' >http/digits.txt
+printf 'GET /digits.txt HTTP/1.1\r\nRange: bytes=2-4\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=7-\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=-4\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=5-100\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=10-\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=0-1,5-6\r\n\r\n''GET /digits.txt HTTP/1.1\r\nRange: bytes=2-4\r\nIf-Range: "xyz"\r\nConnection: close\r\n\r\n' \
+| nc local:uhttpd.socket >RESPONSE.log
+# Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+{
+printf 'HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 2-4/10\r\nContent-Length: 3\r\n\r\n234'
+printf 'HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 7-9/10\r\nContent-Length: 3\r\n\r\n789'
+printf 'HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\n\r\n6789'
+printf 'HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\n\r\n56789'
+printf 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 10\r\n\r\n0123456789'
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789'
+} >EXPECTED.cmp
+if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.cmp
+	die "FAIL: response differs"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

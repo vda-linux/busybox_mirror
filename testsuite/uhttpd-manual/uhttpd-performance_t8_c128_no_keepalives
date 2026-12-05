@@ -1,0 +1,76 @@
+#!/bin/sh
+# Manual test, not run by "runtest": needs wrk, loads the whole machine
+# for a few seconds, uses TCP port 8080 (don't run several at once).
+# Run from busybox tree root: sh testsuite/uhttpd-manual/THIS_TEST
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/uhttpd-manual/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nmeter --help >/dev/null || die "No nmeter applet"
+command -v wrk >/dev/null || die "wrk tool needed"
+# Optional: kernel TCP counters (iproute2's nstat)
+have_nstat=false; command -v nstat >/dev/null && have_nstat=true
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+ln -s -- "$bb" bin/nmeter
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+#strace -tt -s99 -ff -o ustrace.log -D \
+#uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -h http -p 127.0.0.1:8080 >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+#test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# (On failure, die: the EXIT trap kills uhttpd)
+dd bs=2k count=1 </dev/zero >http/2k_file 2>/dev/null
+# nstat keeps its "previous values" in a history file: use our own,
+# don't disturb the user's (or another script's) nstat history
+export NSTAT_HISTORY="$PWD/nstat.history"
+$have_nstat && nstat -n # remember current values, print nothing
+# CPU bar: one char per CPU, but not wider than 64 (on big machines
+# a 512-char line is unreadable; nmeter scales the bar to fit)
+ncpu=`nproc`; w=$ncpu; test $w -gt 64 && w=64
+nmeter "%${w}c int:%i ctx:%x" &
+NMPID=$!
+trap 'kill $UHPID $NMPID 2>/dev/null' EXIT
+#SAD NOISES, grumbling "why there is no standard for representing unix-socket-as-network-address?" # wrk ... http://local:uhttpd.socket/2k_file
+wrk -t8 -c128 -d5 -H "Connection: close" http://127.0.0.1:8080/2k_file || die "wrk failed"
+kill $NMPID
+if $have_nstat; then
+	# Changes during the run (system-wide, but our traffic dominates).
+	# Non-zero drops/retransmits explain latency spikes (min RTO is 200 ms)
+	echo "Kernel TCP counters (delta):"
+	nstat | grep -E 'ListenOverflows|ListenDrops|ReqQFullDrop|RetransSegs|TCPTimeouts|SynRetrans|AbortOnClose|TcpExtTW ' || true
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

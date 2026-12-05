@@ -1,0 +1,82 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# (On failure, die: the EXIT trap kills uhttpd)
+# Directory without trailing slash: 301 to "dir/". Pipelined on one conn:
+# 1. GET /dir?q=1: 301, Location: /dir/ (query dropped), conn stays open
+# 2. GET of a dir with chars needing encoding: Location is re-encoded
+# 3. HEAD /dir: 301 too
+# 4. GET of a dir with a very long name: Location: wouldn't fit, 404
+# 5. GET /dir/ with "Connection: close": index.html
+mkdir http/dir "http/a b%c"
+long=`printf '%0230d' 0`
+mkdir "http/$long"
+printf 'index\n' >http/dir/index.html
+printf 'GET /dir?q=1 HTTP/1.1\r\n\r\n''GET /a%%20b%%25c HTTP/1.1\r\n\r\n''HEAD /dir HTTP/1.1\r\n\r\n''GET /'$long' HTTP/1.1\r\n\r\n''GET /dir/ HTTP/1.1\r\nConnection: close\r\n\r\n' \
+| nc local:uhttpd.socket >RESPONSE.log
+# Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+{
+printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /a%%20b%%25c/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nindex\n'
+} >EXPECTED.cmp
+if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.cmp
+	die "FAIL: response differs"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

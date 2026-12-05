@@ -1,0 +1,78 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket -T 3 >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# (On failure, die: the EXIT trap kills uhttpd)
+# A client connects and sends nothing, ever. The server must drop it
+# reasonably soon (we run uhttpd with -T 3: 3 sec idle timeout).
+# nc's stdin: an open pipe
+LIMIT=5
+start=`date +%s`
+secs=$((LIMIT+5))
+# Silent stdin for nc: this loop writes nothing to stdout.
+# Stops when nc is done (or after LIMIT+5 sec: then nc gets EOF,
+# does shutdown(SHUT_WR), the server closes, and we FAIL below)
+while test ! -e NC_DONE && test $secs != 0; do
+	secs=$((secs-1))
+	echo "$secs" >&2 # for user
+	sleep 1
+done | {
+	nc -w$((LIMIT+5)) local:uhttpd.socket >RESPONSE.log
+	date +%s >NC_DONE
+}
+elapsed=$((`cat NC_DONE` - start))
+# Nothing was requested: expect no response at all (silent close)
+test -s RESPONSE.log && { od -c RESPONSE.log; die "FAIL: got unexpected response"; }
+if test $elapsed -gt $LIMIT; then
+	die "FAIL: idle connection still open after $elapsed seconds"
+fi
+echo "PASS: ${0##*/} (connection dropped after ~$elapsed seconds)"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
