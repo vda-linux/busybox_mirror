@@ -355,7 +355,7 @@ static int run_flow_timer(ioloop_state_t *io, connection_t *conn, ioloop_flow_t 
 	if (!f->has_deadline)
 		return 0;
 	n = f->deadline_us - now;
-	if ((int)n < 0) {
+	if ((int)n <= 0) { /* deadline reached (<=: makes "timer = 0" fire on the next iteration) */
 		f->has_deadline = 0;
 		io->flows_with_deadlines--;
 		if (f->timeout(conn) < 0)
