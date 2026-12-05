@@ -75,7 +75,7 @@
 //usage:     "\n	-h HOME		Home directory (default .)"
 //usage:     "\n	-I INDEX	Index file for directories (default index.html)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
-//usage:     "\n	-k SEC		Keep-alive timeout (default 20, 0: no keep-alive)"
+//usage:     "\n	-k SEC		Timeout between requests (default 20, 0: close after response)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
 //usage:	IF_LONG_OPTS(
 //usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
@@ -83,7 +83,7 @@
 
 /* Version 0.0001: single-process event loop (libbb/ioloop.c).
  * Only "GET/HEAD <url> HTTP/1.x", only static files under HOME.
- * HTTP/1.1 keep-alive and pipelining; HTTP/1.0 always closes.
+ * HTTP/1.1 persistent connections and pipelining; HTTP/1.0 always closes.
  * Body is sent with sendfile().
  *
  * Robustness
@@ -98,14 +98,14 @@
  * - files are opened with O_NONBLOCK (opening a FIFO does not block us),
  *   only regular files are served;
  * - every connection has an idle timeout, aborted with RST on expiry
- *   (unless it is an idle keep-alive conn);
+ *   (unless it is an idle conn);
  * - TCP_USER_TIMEOUT (= -T): the kernel gives up on unacknowledged data
  *   (also of closed, orphan sockets) instead of retrying for ~15 minutes;
  * - TCP_NOTSENT_LOWAT: a slow or non-reading client can't make
  *   the kernel queue megabytes of unsent response data;
  * - accept() failing with EMFILE etc does not cause a busy loop.
  *
- * TODO (in rough order): -N limit (evict idle keep-alive
+ * TODO (in rough order): -N limit (evict idle
  * conns when full), lingering close
  * for error responses, CGI, TLS.
  */
@@ -180,8 +180,8 @@ struct globals {
 	int verbose;            /* must be int (used by getopt32) */
 	/* -T: idle timeout, no progress in either direction for this long */
 	unsigned timeout_us;
-	/* -k: waiting for the next request on a keep-alive conn (0: no keep-alive) */
-	unsigned keepalive_us;
+	/* -k: idle conn, waiting for the next request (0: close after response) */
+	unsigned idle_us;
 	/* -I: index file names to try for directories, in this order */
 	llist_t *index_files;
 } FIX_ALIASING;
@@ -228,7 +228,7 @@ enum {
 typedef struct http_conn {
 	STRUCT_CONNECTION
 	smallint state;
-	smallint keepalive;
+	smallint persistent;     /* conn continues after this response */
 	smallint linger;        /* we stopped reading early: drain input before close */
 	off_t file_ofs;
 	off_t file_end;
@@ -328,12 +328,12 @@ static void start_response(http_conn_t *c, int status, const char *mime,
 	if (mime)
 		p += sprintf(p, "Content-Type: %s\r\n", mime);
 	p = stpcpy(p, extra_hdr);
-	/* Content-Length: where the body ends (keep-alive needs it).
+	/* Content-Length: where the body ends (persistent conns need it).
 	 * Not for 304: it would have to be the full file's length */
 	if (status != ST_NOT_MODIFIED)
 		p += sprintf(p, "Content-Length: %"OFF_FMT"d\r\n", len);
 	/* "Connection: close": we close after this response */
-	p = stpcpy(p, c->keepalive ? "\r\n" : "Connection: close\r\n" "\r\n");
+	p = stpcpy(p, c->persistent ? "\r\n" : "Connection: close\r\n" "\r\n");
 	if (G.verbose >= 3)
 		bb_error_msg("R:'%s'", c->obuf);
 	c->olen = p - c->obuf;
@@ -470,7 +470,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 
 	c->rdbuf[reqlen - 1] = '\0'; /* was the last '\n' */
 	p = c->rdbuf;
-	c->keepalive = 0;
+	c->persistent = 0;
 
 	/* Request line: "GET <url> HTTP/1.x" */
 	line = get_line(&p);
@@ -491,7 +491,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		goto bad;
 	*ver++ = '\0';
 	if (strcmp(ver, "HTTP/1.1") == 0)
-		c->keepalive = 1;
+		c->persistent = 1;
 	else if (strcmp(ver, "HTTP/1.0") != 0) {
 		status = ST_VERSION_NOT_SUPPORTED;
 		goto err;
@@ -503,14 +503,14 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			/* (lists like "Connection: foo, close" aren't recognized) */
 			line = skip_whitespace(line + sizeof("Connection:")-1);
 			if (strcasecmp(line, "close") == 0)
-				c->keepalive = 0;
+				c->persistent = 0;
 		} else
 		if (STRNCASECMP(line, "Content-Length:") == 0
 		 || STRNCASECMP(line, "Transfer-Encoding:") == 0
 		) {
 			/* We don't read bodies: close after responding,
 			 * else the body would be parsed as the next request */
-			c->keepalive = 0;
+			c->persistent = 0;
 			c->linger = 1;
 		} else
 		/* Range: "send only these bytes" (resume, seeking): 206 */
@@ -530,8 +530,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			if_mod_since = skip_whitespace(line + sizeof("If-Modified-Since:")-1);
 		}
 	}
-	if (!G.keepalive_us) /* -k 0 */
-		c->keepalive = 0;
+	if (!G.idle_us) /* -k 0 */
+		c->persistent = 0;
 
 	/* URL */
 	if (url[0] != '/')
@@ -685,7 +685,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	goto err;
  bad:
 	status = ST_BAD_REQUEST;
-	c->keepalive = 0;
+	c->persistent = 0;
 	c->linger = 1; /* garbage may continue */
  err:
 	send_error(c, status);
@@ -701,7 +701,7 @@ static int try_start_request(http_conn_t *c)
 	if (reqlen == 0) {
 		if (c->rdlen != REQ_BUFSIZE)
 			return 0;
-		c->keepalive = 0;
+		c->persistent = 0;
 		c->linger = 1; /* client may still be sending headers */
 		c->rdlen = 0;
 		send_error(c, ST_HDRS_TOO_LARGE);
@@ -718,7 +718,7 @@ static int try_start_request(http_conn_t *c)
 static int response_done(http_conn_t *c)
 {
 	ioloop_flow_drop_read_fd(c, RESP); /* closes the file (NOP if none) */
-	if (!c->keepalive) {
+	if (!c->persistent) {
 		// On some errors, we stop reading pipelined requests, but they might be already buffered.
 		// Must drain the data already received, or else close() will send a RST, not FIN.
 		// (We can have more complex code with timers which also drains in-flight data,
@@ -737,15 +737,15 @@ static int response_done(http_conn_t *c)
 	}
 	c->state = CS_READ_REQ;
 	/* Idle between requests: -k timeout (any progress switches back to -T) */
-	ioloop_set_timer(c, REQ, G.keepalive_us);
+	ioloop_set_timer(c, REQ, G.idle_us);
 	return 0;
 }
 
-/* Timer: no progress for -T seconds (-k for idle keep-alive conns) */
+/* Timer: no progress for -T seconds (-k for idle conns) */
 static int http_timeout(void *this)
 {
 	http_conn_t *c = this;
-	/* Idle keep-alive conn: close gracefully, otherwise abort */
+	/* Idle conn: close gracefully, otherwise abort */
 	close_conn(c, c->state != CS_READ_REQ || c->rdlen != 0);
 	return -1;
 }
@@ -803,7 +803,7 @@ static int send_response(http_conn_t *c)
  * Optimistic write: when a response is ready, the socket is very likely
  * writable (its send buffer is usually empty): send right away instead
  * of polling for writability first. In the common case (small response,
- * keep-alive) we never stop polling for reading, and never poll
+ * persistent conn) we never stop polling for reading, and never poll
  * for writing: no polling changes (no epoll_ctl() calls) per request.
  */
 static int http_write(void *this)
@@ -830,7 +830,7 @@ static int http_write(void *this)
 		}
 		if (response_done(c) < 0)
 			return -1;
-		/* Keep-alive: a pipelined request may be already buffered */
+		/* Persistent conn: a pipelined request may be already buffered */
 	}
 }
 
@@ -1110,7 +1110,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	connection_t *a;
 	unsigned opt;
 	unsigned timeout_sec = 30;
-	unsigned keepalive_sec = 20;
+	unsigned idle_sec = 20;
 	unsigned tcp_ka_sec = 0;
 	unsigned nworkers = 0; /* 0: auto */
 
@@ -1133,7 +1133,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //TODO: --workers-max N: "up to N workers": use min(N, auto count), where
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
-			, &home_httpd, &bind_list, &timeout_sec, &keepalive_sec, &tcp_ka_sec
+			, &home_httpd, &bind_list, &timeout_sec, &idle_sec, &tcp_ka_sec
 			, &G.index_files
 			IF_LONG_OPTS(
 				, &nworkers
@@ -1158,9 +1158,9 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	if (timeout_sec == 0)
 		timeout_sec = 1;
 	G.timeout_us = timeout_sec * 1000000;
-	if (keepalive_sec > IOLOOP_TIMER_MAX_SEC)
-		keepalive_sec = IOLOOP_TIMER_MAX_SEC;
-	G.keepalive_us = keepalive_sec * 1000000; /* 0: no keep-alive */
+	if (idle_sec > IOLOOP_TIMER_MAX_SEC)
+		idle_sec = IOLOOP_TIMER_MAX_SEC;
+	G.idle_us = idle_sec * 1000000; /* 0: close after response */
 
 	/* Daemonize before opening the socket: on NOMMU, this re-execs us */
 	if (!(opt & OPT_FOREGROUND)) {
