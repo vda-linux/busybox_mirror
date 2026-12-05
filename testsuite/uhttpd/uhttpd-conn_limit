@@ -1,0 +1,116 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA CONFIG_LONG_OPTS
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+#strace -tt -s99 -ff -o ustrace.log -D \
+# One worker, -N 2: two conns fill it
+uhttpd -f -v -h http -p local:uhttpd.socket --workers 1 -N 2 >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# (On failure, die: the EXIT trap kills uhttpd)
+printf 'Hello\n' >http/hello.txt
+ok='HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
+printf "$ok" >EXPECTED.cmp
+check_response() { # FILE
+	sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' "$1" >RESPONSE.cmp
+	if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+		echo "--- expected:"; od -c EXPECTED.cmp
+		echo "--- got ($1):"; od -c RESPONSE.cmp
+		die "FAIL: response $1 differs"
+	fi
+}
+close_req='GET /hello.txt HTTP/1.1\r\nConnection: close\r\n\r\n'
+
+# A: two idle persistent conns fill the limit. A third conn must be served
+# at once: one idle conn gets evicted (idle conns cost nothing to close)
+{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; sleep 30; } | nc local:uhttpd.socket >A1.log &
+A1=$!
+{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; sleep 30; } | nc local:uhttpd.socket >A2.log &
+A2=$!
+sleep 0.3
+printf "$close_req" | nc local:uhttpd.socket >A3.log
+check_response A3.log
+grep -q "full, evicting idle conn" uhttpd.log || die "FAIL: no idle conn eviction"
+kill $A1 $A2 2>/dev/null || true
+sleep 0.3
+
+# B: two conns stuck in the middle of headers for more than 2 seconds
+# (slowloris). A third conn must be served: the oldest stuck one is evicted
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >B1.log &
+B1=$!
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >B2.log &
+B2=$!
+sleep 2.5
+printf "$close_req" | nc local:uhttpd.socket >B3.log
+check_response B3.log
+grep -q "full, evicting slow conn" uhttpd.log || die "FAIL: no slow conn eviction"
+kill $B1 $B2 2>/dev/null || true
+sleep 0.3
+
+# C: two conns stuck in headers, but young: no victim yet.
+# A third conn must wait, and be served once one of them is 2+ seconds old
+# (uhttpd retries every second when full)
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >C1.log &
+C1=$!
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >C2.log &
+C2=$!
+sleep 0.3
+printf "$close_req" | nc local:uhttpd.socket >C3.log &
+C3=$!
+sleep 0.5
+test -s C3.log && die "FAIL: conn served while full with no evictable conns"
+grep -q "full, not accepting" uhttpd.log || die "FAIL: no 'not accepting' message"
+i=0
+while ! test -s C3.log; do
+	test $i -lt 50 || die "FAIL: waiting conn not served in 5 seconds"
+	i=$((i+1)); sleep 0.1
+done
+wait $C3 || true
+check_response C3.log
+kill $C1 $C2 2>/dev/null || true
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

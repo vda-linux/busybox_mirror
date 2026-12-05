@@ -41,7 +41,7 @@
 //    -D              Do not allow directory listings, send 403 instead
 //    -R              Enable RFC1918 filter
 //    -n count        Maximum allowed number of concurrent script requests
-//    -N count        Maximum allowed number of concurrent connections
+//+   -N count        Maximum allowed number of concurrent connections
 //    -l string       URL prefix for Lua handler
 //    -L file         Path to Lua handler script, -l and -L may be repeated in pairs
 //    -o string       URL prefix for ucode handler
@@ -65,7 +65,7 @@
 //">": busybox httpd compatible, "+": implemented in our clone
 
 //usage:#define uhttpd_trivial_usage
-//usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-T SEC] [-k SEC] [-A SEC]"
+//usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-N MAX] [-T SEC] [-k SEC] [-A SEC]"
 //usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
@@ -74,6 +74,7 @@
 //usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default 80)"
 //usage:     "\n	-h HOME		Home directory (default .)"
 //usage:     "\n	-I INDEX	Index file for directories (default index.html)"
+//usage:     "\n	-N MAX		Max connections (default: as many as fd limit allows)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
 //usage:     "\n	-k SEC		Timeout between requests (default 20, 0: close after response)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
@@ -103,11 +104,14 @@
  *   (also of closed, orphan sockets) instead of retrying for ~15 minutes;
  * - TCP_NOTSENT_LOWAT: a slow or non-reading client can't make
  *   the kernel queue megabytes of unsent response data;
+ * - connection limit (-N, also running out of fds): instead of refusing
+ *   newcomers, evict idle conns, then conns slow at sending headers;
+ *   absolute limits (e.g. on total header time) are not needed: an attack
+ *   which doesn't exhaust the limit does not prevent serving others;
  * - accept() failing with EMFILE etc does not cause a busy loop.
  *
- * TODO (in rough order): -N limit (evict idle
- * conns when full), lingering close
- * for error responses, CGI, TLS.
+ * TODO (in rough order): when full, also evict the slowest
+ * downloads (below a minimum rate), CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -133,6 +137,12 @@ enum {
 	HTTP_DATE_BUFSIZE = 30,
 	/* After accept() failed with EMFILE etc, don't retry for this long */
 	ACCEPT_BACKOFF_MS = 100,
+	/* Connection limit reached and no victim to evict: retry this often
+	 * (a conn still sending headers may become old enough to evict) */
+	ACCEPT_FULL_RETRY_MS = 1000,
+	/* Conn still sending headers is evictable if it's been doing it this long
+	 * (legitimate clients send headers in one go, in ~one round trip) */
+	EVICT_HDRS_MIN_AGE_MS = 2 * 1000,
 };
 
 enum {
@@ -184,6 +194,11 @@ struct globals {
 	unsigned idle_us;
 	/* -I: index file names to try for directories, in this order */
 	llist_t *index_files;
+	/* -N: this worker's share of the connection limit */
+	unsigned max_conns;
+	unsigned nconns;
+	smallint accepting_paused; /* full, not polling listening sockets */
+	struct accept_conn *accept_conns; /* listening sockets */
 } FIX_ALIASING;
 #define G (*OFFSET_PTR_TO_GLOBALS)
 #define INIT_G() do { \
@@ -230,6 +245,8 @@ typedef struct http_conn {
 	smallint state;
 	smallint persistent;     /* conn continues after this response */
 	smallint linger;        /* we stopped reading early: drain input before close */
+	smallint evicted;       /* chosen as eviction victim, closes on its timer */
+	unsigned request_start_us; /* when the first bytes of current request arrived */
 	off_t file_ofs;
 	off_t file_end;
 	unsigned rdlen;         /* bytes in rdbuf[] */
@@ -244,6 +261,8 @@ static void refresh_deadline(http_conn_t *c)
 	ioloop_set_timer(c, REQ, G.timeout_us);
 }
 
+static void resume_accepting(void);
+
 /* Frees c */
 static void close_conn(http_conn_t *c, int abort)
 {
@@ -257,6 +276,9 @@ static void close_conn(http_conn_t *c, int abort)
 	}
 	dbg("close fd:%d abort:%d", c->f12.read_fd, abort);
 	conn_close_fds_remove_and_free((connection_t*)c); /* closes socket and file */
+	G.nconns--;
+	if (G.accepting_paused) /* we were full: not anymore, accept again */
+		resume_accepting();
 }
 
 static const char *get_mime_type(const char *path)
@@ -845,7 +867,7 @@ static int http_read(void *this)
 	n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
 	if (n <= 0) {
 		if (n < 0 && errno == EAGAIN) {
-			/* (needed if called from accept_read(), else a NOP) */
+			/* (needed if called from accept_new_client(), else a NOP) */
 			ioloop_want_read(c, REQ, 1);
 			return 0;
 		}
@@ -853,6 +875,8 @@ static int http_read(void *this)
 		close_conn(c, 0);
 		return -1;
 	}
+	if (c->rdlen == 0) /* first bytes of a request (for eviction choice) */
+		c->request_start_us = monotonic_us();
 	c->rdlen += n;
 	refresh_deadline(c);
 	/* Not just "write": responds to the request(s) we may now have */
@@ -865,20 +889,103 @@ static int http_read(void *this)
 /* Uses only flow 12, only for reading */
 typedef struct accept_conn {
 	STRUCT_CONNECTION
+	struct accept_conn *next_accept_conn; /* G.accept_conns list */
 } accept_conn_t;
 
-/* Timer: backoff after accept() failure ended */
-static int accept_timeout(void *this)
+/* Timer: backoff after accept() failure ended, or periodic retry while full.
+ * Poll this listening socket again (if we are still full,
+ * accept_new_client() tries to evict, or pauses again)
+ */
+static int retry_accepting(void *this)
 {
-	ioloop_want_read(this, IOLOOP_FLOW12, 2); /* 2: see below */
+	ioloop_want_read(this, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
 	return 0;
 }
 
-static int accept_read(void *this)
+/* Full: pick a victim and make it close itself, by setting its timer
+ * to "now" (we must not free other conns: the "free only yourself" rule).
+ * Its timeout handler closes it on the next ioloop iteration
+ * (gracefully if idle, with RST if it was sending headers),
+ * then the waiting connection gets accepted.
+ * Returns 0 if there is no suitable victim.
+ */
+static int evict_one(void)
+{
+	connection_t *cc;
+	http_conn_t *victim = NULL, *slow = NULL;
+	unsigned now = monotonic_us();
+
+	for (cc = G.io.conns; cc; cc = cc->next) {
+		http_conn_t *c = (void*)cc;
+		if (c->f12.read != http_read) /* accept conn */
+			continue;
+		if (c->evicted) /* one eviction is already pending: wait for it */
+			return 1;
+		if (c->state != CS_READ_REQ) /* sending a response */
+			continue;
+		if (c->rdlen == 0) {
+			/* Idle: closing it costs the client nothing, it reconnects.
+			 * Pick the one closest to its timeout */
+			if (!victim || (int)(c->f12.deadline_us - victim->f12.deadline_us) < 0)
+				victim = c;
+		} else
+		if (now - c->request_start_us >= EVICT_HDRS_MIN_AGE_MS * 1000) {
+			/* Still sending headers after seconds: likely slowloris.
+			 * Pick the oldest.
+			 * (For pipelined leftover, request_start_us is that of
+			 * the previous request: looks older than it is. Fine) */
+			if (!slow || (int)(c->request_start_us - slow->request_start_us) < 0)
+				slow = c;
+		}
+	}
+	if (!victim)
+		victim = slow;
+	if (!victim)
+		return 0;
+	if (G.verbose)
+		bb_error_msg("full, evicting %s conn", victim->rdlen ? "slow" : "idle");
+	victim->evicted = 1;
+	ioloop_set_timer(victim, REQ, 0);
+	return 1;
+}
+
+/* Full and nothing to evict: stop polling listening sockets
+ * (other workers, if not full, get the connections). Resume when a conn
+ * closes, or retry periodically (some conn may become evictable) */
+static void pause_accepting(void)
+{
+	accept_conn_t *a;
+
+	if (G.verbose && !G.accepting_paused)
+		bb_simple_error_msg("full, not accepting");
+	G.accepting_paused = 1;
+	for (a = G.accept_conns; a; a = a->next_accept_conn) {
+		ioloop_want_read(a, IOLOOP_FLOW12, 0);
+		ioloop_set_timer(a, IOLOOP_FLOW12, ACCEPT_FULL_RETRY_MS * 1000);
+	}
+}
+
+static void resume_accepting(void)
+{
+	accept_conn_t *a;
+
+	G.accepting_paused = 0;
+	for (a = G.accept_conns; a; a = a->next_accept_conn)
+		ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
+}
+
+static int accept_new_client(void *this)
 {
 	accept_conn_t *a = this;
 	http_conn_t *c;
 	int fd;
+
+	if (G.nconns >= G.max_conns) {
+		if (!evict_one())
+			pause_accepting();
+		/* else: the victim closes on next ioloop iteration, then we accept */
+		return 0;
+	}
 
 	fd = accept4(a->f12.read_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
@@ -909,8 +1016,12 @@ static int accept_read(void *this)
 		/* EMFILE, ENFILE, ENOBUFS, ENOMEM, anything unexpected:
 		 * the connection stays in the backlog and the listening
 		 * socket stays readable: don't spin, retry a bit later */
+		fd = errno;
 		if (G.verbose)
 			bb_simple_perror_msg("accept");
+		/* Out of fds is "full" too: try to make room */
+		if ((fd == EMFILE || fd == ENFILE) && evict_one())
+			return 0;
 		goto backoff;
 	}
 
@@ -934,6 +1045,7 @@ static int accept_read(void *this)
 	setsockopt_1(fd, IPPROTO_TCP, TCP_NODELAY);
 
 	ioloop_insert_conn(a->io, (connection_t*)c);
+	G.nconns++;
 	refresh_deadline(c);
 	dbg("accepted fd:%d", fd);
 	/* Optimistic read: with TCP_DEFER_ACCEPT, the request is usually
@@ -1096,10 +1208,12 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	}
 
 	a = new_ioloop_connection(sizeof(*a)); /* fds are -1 */
-	a->f12.read    = accept_read;
-	a->f12.timeout = accept_timeout;
+	a->f12.read    = accept_new_client;
+	a->f12.timeout = retry_accepting;
 	a->f12.read_fd = fd;
 	ioloop_insert_conn(&G.io, (connection_t*)a);
+	a->next_accept_conn = G.accept_conns;
+	G.accept_conns = a;
 }
 
 int uhttpd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
@@ -1107,7 +1221,8 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 {
 	const char *home_httpd = ".";
 	llist_t *bind_list = NULL;
-	connection_t *a;
+	accept_conn_t *a;
+	unsigned max_conns = 0; /* 0: auto */
 	unsigned opt;
 	unsigned timeout_sec = 30;
 	unsigned idle_sec = 20;
@@ -1122,7 +1237,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 #endif
 
 	opt = getopt32long(argv, "^"
-			"fh:p:*vT:+k:+A:+I:*"
+			"fh:p:*vT:+k:+A:+I:*N:+"
 			"\0"
 			"vv" // -v counts
 			// We use long options for bbox-specific additions:
@@ -1134,7 +1249,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
 			, &home_httpd, &bind_list, &timeout_sec, &idle_sec, &tcp_ka_sec
-			, &G.index_files
+			, &G.index_files, &max_conns
 			IF_LONG_OPTS(
 				, &nworkers
 			)
@@ -1207,6 +1322,28 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 			nworkers = 8; /* (explicit --workers N is not capped) */
 # endif
 	}
+#else
+	nworkers = 1; /* (no workers on NOMMU yet, see TODO below) */
+#endif
+	/* Connection limit (per worker) */
+	if (max_conns) {
+		/* -N MAX is for all workers together: each gets its share,
+		 * rounded up (the total can be a bit more than MAX) */
+		G.max_conns = (max_conns + nworkers - 1) / nworkers;
+	} else {
+		/* As many as our fd limit allows: up to 2 fds per conn
+		 * (socket + file being sent), reserve some for stdio,
+		 * listening sockets, epoll, syslog... Every worker has
+		 * its own fd table: no need to divide by nworkers */
+		struct rlimit rl;
+		unsigned long cur = 1024;
+		if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
+			cur = MIN(rl.rlim_cur, (rlim_t)INT_MAX);
+		G.max_conns = cur > 16 + 2 ? (cur - 16) / 2 : 1;
+	}
+	if (G.verbose >= 2)
+		bb_error_msg("max conns per worker: %u", G.max_conns);
+#if BB_MMU
 	if (nworkers > 1)
 		run_master(nworkers); /* returns only in a worker */
 #else
@@ -1216,7 +1353,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	dbg("worker pid:%d", (int)getpid());
 
 	/* Only accept conns exist yet: start polling their listening sockets */
-	for (a = G.io.conns; a; a = a->next)
+	for (a = G.accept_conns; a; a = a->next_accept_conn)
 		ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
 
 	/* Never returns: accept conns are never removed */
