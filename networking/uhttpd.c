@@ -229,6 +229,7 @@ typedef struct http_conn {
 	STRUCT_CONNECTION
 	smallint state;
 	smallint keepalive;
+	smallint linger;        /* we stopped reading early: drain input before close */
 	off_t file_ofs;
 	off_t file_end;
 	unsigned rdlen;         /* bytes in rdbuf[] */
@@ -478,6 +479,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		if (strncmp(line, "HEAD ", 5) != 0) {
 			/* Unknown method, may have a body we won't read: will close */
 			status = ST_NOT_IMPLEMENTED;
+			c->linger = 1;
 			goto err;
 		}
 		/* HEAD: same response headers as GET would have, no body */
@@ -509,6 +511,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			/* We don't read bodies: close after responding,
 			 * else the body would be parsed as the next request */
 			c->keepalive = 0;
+			c->linger = 1;
 		} else
 		/* Range: "send only these bytes" (resume, seeking): 206 */
 		if (STRNCASECMP(line, "Range:") == 0) {
@@ -683,6 +686,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
  bad:
 	status = ST_BAD_REQUEST;
 	c->keepalive = 0;
+	c->linger = 1; /* garbage may continue */
  err:
 	send_error(c, status);
 }
@@ -698,6 +702,7 @@ static int try_start_request(http_conn_t *c)
 		if (c->rdlen != REQ_BUFSIZE)
 			return 0;
 		c->keepalive = 0;
+		c->linger = 1; /* client may still be sending headers */
 		c->rdlen = 0;
 		send_error(c, ST_HDRS_TOO_LARGE);
 		return 1;
@@ -714,8 +719,19 @@ static int response_done(http_conn_t *c)
 {
 	ioloop_flow_drop_read_fd(c, RESP); /* closes the file (NOP if none) */
 	if (!c->keepalive) {
-//TODO: lingering close: if there is unread data, close() sends RST,
-//which may destroy the response before the client reads it.
+		// On some errors, we stop reading pipelined requests, but they might be already buffered.
+		// Must drain the data already received, or else close() will send a RST, not FIN.
+		// (We can have more complex code with timers which also drains in-flight data,
+		// but it's deemed not necessary: we only do this for clients to have clean error
+		// responses instead of RSTs, 100% reliability here is not important)
+		/* (Only if we stopped reading early, or the client sent more
+		 * pipelined requests: no useless read() for plain "Connection: close") */
+		if (c->linger || c->rdlen != 0) {
+			int cnt = 15;
+			/* (Short read: nothing more is buffered now) */
+			while (safe_read(c->f12.read_fd, c->rdbuf, REQ_BUFSIZE) == REQ_BUFSIZE && --cnt != 0)
+				continue;
+		}
 		close_conn(c, 0);
 		return -1;
 	}
