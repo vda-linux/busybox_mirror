@@ -99,10 +99,12 @@
  *   only regular files are served;
  * - every connection has an idle timeout, aborted with RST on expiry
  *   (unless it is an idle keep-alive conn);
+ * - TCP_USER_TIMEOUT (= -T): the kernel gives up on unacknowledged data
+ *   (also of closed, orphan sockets) instead of retrying for ~15 minutes;
  * - accept() failing with EMFILE etc does not cause a busy loop.
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
- * conns when full), SO_SNDBUF cap, TCP_USER_TIMEOUT, lingering close
+ * conns when full), TCP_NOTSENT_LOWAT (benchmark first), lingering close
  * for error responses, CGI, TLS.
  */
 #include "libbb.h"
@@ -862,14 +864,36 @@ static int accept_read(void *this)
 
 	fd = accept4(a->f12.read_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
-		if (errno == EMFILE || errno == ENFILE
-		 || errno == ENOBUFS || errno == ENOMEM
-		) {
-			/* The connection stays in the backlog and the listening
-			 * socket stays readable: don't spin, retry a bit later */
-			goto backoff;
+		switch (errno) {
+		/* No backoff if known type of transient error. These must
+		 * not stop us from accepting: e.g. (on BSD at least) anyone
+		 * can cause ECONNABORTED by resetting a connection before
+		 * we accept it. accept(2) says Linux also reports network
+		 * errors of the new connection via accept() ("treat them like
+		 * EAGAIN"), but current kernels don't seem to: they are
+		 * commented out below.
+		 */
+		case EAGAIN: /* lost the accept() race to another worker */
+		case EINTR:
+		case ECONNABORTED: /* (not seen yet, but at least BSD is said to do this) */
+		// enable if seen IRL, explain the scenario:
+		//case EPERM: /* (not seen yet) firewall rules forbid this connection */
+		//case EPROTO:
+		//case ENOPROTOOPT:
+		//case ENETDOWN:
+		//case ENETUNREACH:
+		//case EHOSTDOWN:
+		//case EHOSTUNREACH:
+		//case ENONET:
+		//case EOPNOTSUPP:
+			return 0;
 		}
-		return 0; /* EAGAIN, ECONNABORTED etc */
+		/* EMFILE, ENFILE, ENOBUFS, ENOMEM, anything unexpected:
+		 * the connection stays in the backlog and the listening
+		 * socket stays readable: don't spin, retry a bit later */
+		if (G.verbose)
+			bb_simple_perror_msg("accept");
+		goto backoff;
 	}
 
 	/* Not xmalloc: running out of memory should not kill the server */
@@ -1012,6 +1036,14 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	 * eventually, and then are subject to our idle timeout.
 	 */
 	setsockopt_int(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, timeout_sec);
+	/* Kill the connection if data we sent stays unacknowledged for -T SEC
+	 * (kernel default: ~15 minutes of retransmits). Our -T timer covers
+	 * the time we own the connection; this also covers orphan sockets:
+	 * after close(), the kernel keeps trying to deliver the rest of the
+	 * response (up to sndbuf size) to a client which may never read it.
+	 * (Accepted sockets inherit it. Also overrides -A keepalive timing)
+	 */
+	setsockopt_int(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, timeout_sec * 1000);
 	if (tcp_ka_sec) {
 		/* -A: TCP keepalive, same parameters as OpenWRT uhttpd:
 		 * first probe after 1 sec idle, then every SEC, 3 probes.
