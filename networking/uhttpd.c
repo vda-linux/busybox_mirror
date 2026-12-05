@@ -94,8 +94,9 @@
  * - no request bodies are read: requests that have one
  *   (Content-Length/Transfer-Encoding) get the response and then the
  *   connection is closed, so the body is never parsed as a request;
- * - ".." path segments are rejected, encoded "/" and control chars
- *   ("%2F", "%00".."%1F", "%7F") in URL are rejected;
+ * - URL path is canonicalized ("//", "/./", "/../" resolved, also when
+ *   encoded as "%2e"), ".." above the root, encoded "/" and control chars
+ *   ("%2F", "%00".."%1F", "%7F") are rejected;
  * - files are opened with O_NONBLOCK (opening a FIFO does not block us),
  *   only regular files are served;
  * - every connection has an idle timeout, aborted with RST on expiry
@@ -556,18 +557,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		c->persistent = 0;
 
 	/* URL */
-	if (url[0] != '/')
-		goto bad;
-	/* (Bad hex, encoded '/', control chars: 400) */
+	/* Decode and canonicalize ("//", "/./", "/../" resolved).
+	 * Bad hex, encoded '/', control chars, ".." above root: 400 */
 	p = path_decode_in_place(url);
 	if (!p)
 		goto bad;
 	*p = '\0'; /* drop query string: no use for it yet */
-	/* Reject ".." path segments: no escaping from HOME */
-	for (p = url; (p = strstr(p, "/..")) != NULL; p += 3) {
-		if (p[3] == '/' || p[3] == '\0')
-			goto bad;
-	}
 	if (G.verbose)
 		bb_error_msg("%s %s", head ? "HEAD" : "GET", url);
 

@@ -2468,10 +2468,6 @@ static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
 		cgi_io_loop_and_exit(proxy_fd, proxy_fd);
 	}
 #endif
-	/* We don't support http2 "*" URI, enforce "/URI" form */
-	if (urlp[0] != '/')
-		send_headers_and_exit(HTTP_BAD_REQUEST);
-
 	/* Determine METHOD of request (GET/POST/...). Case-sensitive (rfc7230,rfc9110) */
 	prequest = request_GET;
 	if (strcmp(iobuf, prequest) == 0)
@@ -2508,40 +2504,8 @@ static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
 		g_query = tptr;
 	}
 
-	/* Canonicalize path */
-	/* Algorithm stolen from libbb bb_simplify_path(),
-	 * but don't strdup, retain trailing slash, protect root */
-	urlp = tptr = urlcopy;
-	while (1) {
-		if (*urlp == '/') {
-			/* skip duplicate (or initial) slash */
-			if (*tptr == '/') {
-				goto next_char;
-			}
-			if (*tptr == '.') {
-				if (tptr[1] == '.' && (tptr[2] == '/' || tptr[2] == '\0')) {
-					/* "..": be careful */
-					/* protect root */
-					if (urlp == urlcopy)
-						send_headers_and_exit(HTTP_BAD_REQUEST);
-					/* omit previous dir */
-					while (*--urlp != '/')
-						continue;
-					/* skip to "./" or ".<NUL>" */
-					tptr++;
-				}
-				if (tptr[1] == '/' || tptr[1] == '\0') {
-					/* skip extra "/./" */
-					goto next_char;
-				}
-			}
-		}
-		*++urlp = *tptr;
-		if (*tptr == '\0')
-			break;
- next_char:
-		tptr++;
-	}
+	/* (path_decode_in_place() also canonicalized it: no "//", "/./", "/../") */
+	urlp = urlcopy + strlen(urlcopy); /* end of path */
 
 	/* Log it */
 	if (VERBOSE_2)

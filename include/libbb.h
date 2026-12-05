@@ -2367,9 +2367,10 @@ char* FAST_FUNC skip_fields(char *str, int count);
  */
 char *percent_decode_in_place(char *str) FAST_FUNC;
 /* Always strict, for URL paths. Decodes up to the first '?' or NUL,
- * returns pointer to it (path may be unterminated there: do "*ret = '\0'").
- * Returns NULL on invalid %xx, and if decoded char is '/', DEL
- * or a control char (incl. NUL).
+ * collapses "//" and "/./", resolves "/../"; returns pointer
+ * to the '?' or NUL (path may be unterminated there: do "*ret = '\0'").
+ * Returns NULL if str[0] is not '/', on invalid %xx, if decoded char
+ * is '/', DEL or a control char (incl. NUL), or if ".." goes above root.
  */
 char *path_decode_in_place(char *str) FAST_FUNC;
 
