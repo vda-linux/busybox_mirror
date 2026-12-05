@@ -101,10 +101,12 @@
  *   (unless it is an idle keep-alive conn);
  * - TCP_USER_TIMEOUT (= -T): the kernel gives up on unacknowledged data
  *   (also of closed, orphan sockets) instead of retrying for ~15 minutes;
+ * - TCP_NOTSENT_LOWAT: a slow or non-reading client can't make
+ *   the kernel queue megabytes of unsent response data;
  * - accept() failing with EMFILE etc does not cause a busy loop.
  *
  * TODO (in rough order): -N limit (evict idle keep-alive
- * conns when full), TCP_NOTSENT_LOWAT (benchmark first), lingering close
+ * conns when full), lingering close
  * for error responses, CGI, TLS.
  */
 #include "libbb.h"
@@ -1044,6 +1046,27 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	 * (Accepted sockets inherit it. Also overrides -A keepalive timing)
 	 */
 	setsockopt_int(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, timeout_sec * 1000);
+#ifdef TCP_NOTSENT_LOWAT
+	/* Limit *unsent* data queued in the socket. Without it, the send buffer
+	 * of a slow (or non-reading) client grows to the autotuned maximum
+	 * (tcp_wmem[2], typically 4 MB) of kernel memory, mostly data waiting
+	 * to be sent. Why not just cap SO_SNDBUF? It also limits data in flight
+	 * (sent, not yet acked), so it caps throughput at SNDBUF/RTT for far,
+	 * fast clients, and it disables autotuning. TCP_NOTSENT_LOWAT leaves
+	 * in-flight data alone: the socket is writable only while unsent data
+	 * is below the limit. Cost: more wakeups (write a little, wait again).
+	 * (Accepted sockets inherit it)
+	 */
+	/* Loopback testing (2 MB file, wrk -c128) did *not* detect a slowdown
+	 * even with tiny values (1k), where the cost of extra wakeups should be
+	 * most visible. It was even ~6% faster than without the limit
+	 * (fewer spurious tail loss probe retransmits, and maybe it performs
+	 * better if less than L2 size (512k per core on the test CPU):
+	 * 4k..256k: 20.4 GB/s, 512k: 20.0, 1M: 19.7, no limit: 19.2).
+	 * 128k: modest, and fewer refills on real (high RTT) links.
+	 */
+	setsockopt_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 128 * 1024);
+#endif
 	if (tcp_ka_sec) {
 		/* -A: TCP keepalive, same parameters as OpenWRT uhttpd:
 		 * first probe after 1 sec idle, then every SEC, 3 probes.
