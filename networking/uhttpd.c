@@ -9,16 +9,6 @@
 //config:	default y
 //config:	help
 //config:	HTTP server.
-//config:
-//config:config FEATURE_UHTTPD_SETUID
-//config:	bool "Enable -???? <user> option"
-//config:	default y
-//config:	depends on UHTTPD
-//config:	help
-//config:	This option allows the server to run as a specific user
-//config:	rather than defaulting to the user that starts the server.
-//config:	Use of this option requires special privileges to change to a
-//config:	different user.
 
 //applet:IF_UHTTPD(APPLET(uhttpd, BB_DIR_USR_SBIN, BB_SUID_DROP))
 
@@ -82,7 +72,7 @@
 //usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
 //usage:	)
 
-/* Version 0.0001: single-process event loop (libbb/ioloop.c).
+/* Event loop (libbb/ioloop.c).
  * Only "GET/HEAD <url> HTTP/1.x", only static files under HOME.
  * HTTP/1.1 persistent connections and pipelining; HTTP/1.0 always closes.
  * Body is sent with sendfile().
@@ -95,7 +85,7 @@
  *   (Content-Length/Transfer-Encoding) get the response and then the
  *   connection is closed, so the body is never parsed as a request;
  * - URL path is canonicalized ("//", "/./", "/../" resolved, also when
- *   encoded as "%2e"), ".." above the root, encoded "/" and control chars
+ *   encoded as "%2e"). ".." above the root, encoded "/" and control chars
  *   ("%2F", "%00".."%1F", "%7F") are rejected;
  * - files are opened with O_NONBLOCK (opening a FIFO does not block us),
  *   only regular files are served;
@@ -106,16 +96,17 @@
  * - TCP_NOTSENT_LOWAT: a slow or non-reading client can't make
  *   the kernel queue megabytes of unsent response data;
  * - connection limit (-N, also running out of fds): instead of refusing
- *   newcomers, evict idle conns, then conns slow at sending headers;
- *   absolute limits (e.g. on total header time) are not needed: an attack
+ *   newcomers, evict idle conns, then conns slow at sending headers,
+ *   then downloads slower than a minimum rate;
+ * - absolute limits (e.g. on total header time) are not needed: an attack
  *   which doesn't exhaust the limit does not prevent serving others;
  * - accept() failing with ENFILE etc does not cause a busy loop.
  *
- * TODO (in rough order): when full, also evict the slowest
- * downloads (below a minimum rate), CGI, TLS.
+ * TODO (in rough order): CGI, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
+#include <linux/sockios.h> /* SIOCOUTQ */
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <syslog.h>
@@ -144,6 +135,11 @@ enum {
 	/* Conn still sending headers is evictable if it's been doing it this long
 	 * (legitimate clients send headers in one go, in ~one round trip) */
 	EVICT_HDRS_MIN_AGE_MS = 2 * 1000,
+	/* Download is evictable if it is older than this, and its average rate
+	 * is below EVICT_MIN_RATE (only when full: no need for such policing
+	 * if we are not short of conns) */
+	EVICT_SEND_MIN_AGE_SEC = 10,
+	EVICT_MIN_RATE = 1024, /* bytes/s */
 
 	DEFAULT_MAX_CONNS_PER_WORKER = 4 * 1024,
 	// ^^^ runtime check usually lowers the above to ~330 (if "ulimit -n 1024")
@@ -253,6 +249,8 @@ typedef struct http_conn {
 	smallint linger;        /* we stopped reading early: drain input before close */
 	smallint evicted;       /* chosen as eviction victim, closes on its timer */
 	unsigned request_start_us; /* when the first bytes of current request arrived */
+	unsigned response_start_sec; /* (sec: slow downloads can take hours) */
+	off_t response_sent;    /* bytes of current response written to socket */
 	off_t file_ofs;
 	off_t file_end;
 	unsigned rdlen;         /* bytes in rdbuf[] */
@@ -367,6 +365,8 @@ static void start_response(http_conn_t *c, int status, const char *mime,
 	c->olen = p - c->obuf;
 	c->osent = 0;
 	c->state = CS_SEND_HDRS;
+	c->response_start_sec = monotonic_sec();
+	c->response_sent = 0;
 	/* (Polling is set by http_write()) */
 }
 
@@ -786,6 +786,7 @@ static int send_response(http_conn_t *c)
 		if (n < 0)
 			goto err;
 		refresh_deadline(c);
+		c->response_sent += n;
 		c->osent += n;
 		if (c->osent < c->olen)
 			return 0;
@@ -808,6 +809,7 @@ static int send_response(http_conn_t *c)
 		goto abort;
 	}
 	refresh_deadline(c);
+	c->response_sent += n;
 	if (c->file_ofs >= c->file_end)
 		return 1;
 	return 0; /* more to send: let other conns run first */
@@ -912,8 +914,11 @@ static int retry_accepting(void *this)
 static int evict_one(void)
 {
 	connection_t *cc;
-	http_conn_t *victim = NULL, *slow = NULL;
-	unsigned now = monotonic_us();
+	http_conn_t *victim = NULL, *slow = NULL, *slow_dl = NULL;
+	unsigned slow_dl_rate = 0; // does not need to be off_t (capped by EVICT_MIN_RATE)
+	unsigned long long m = monotonic_us();
+	unsigned now = m;
+	unsigned now_sec = m / (1000*1000);
 
 	for (cc = G.io.conns; cc; cc = cc->next) {
 		http_conn_t *c = (void*)cc;
@@ -921,8 +926,30 @@ static int evict_one(void)
 			continue;
 		if (c->evicted) /* one eviction is already pending: wait for it */
 			return 1;
-		if (c->state != CS_READ_REQ) /* sending a response */
+		if (c->state != CS_READ_REQ) {
+			/* Sending a response: evictable if too slow.
+			 * Not by bytes we wrote: at first, socket accepts
+			 * hundreds of kbytes even if client reads nothing.
+			 * SIOCOUTQ: bytes not yet acked by (TCP) / not yet
+			 * read by (unix socket) the client */
+			unsigned age = now_sec - c->response_start_sec;
+			if (age >= EVICT_SEND_MIN_AGE_SEC) {
+				int outq = 0;
+				off_t rate;
+				ioctl(c->f21.write_fd, SIOCOUTQ, &outq);
+				rate = c->response_sent - outq;
+				// the above can be negative only if we have a bug somewhere.
+				// use unsigned (cheaper) division:
+				rate = (uoff_t)rate / age;
+				if (rate < EVICT_MIN_RATE
+				 && (!slow_dl || rate < slow_dl_rate)
+				) {
+					slow_dl = c;
+					slow_dl_rate = rate;
+				}
+			}
 			continue;
+		}
 		if (c->rdlen == 0) {
 			/* Idle: closing it costs the client nothing, it reconnects.
 			 * Pick the one closest to its timeout */
@@ -941,9 +968,14 @@ static int evict_one(void)
 	if (!victim)
 		victim = slow;
 	if (!victim)
+		victim = slow_dl;
+	if (!victim)
 		return 0;
 	if (G.verbose)
-		bb_error_msg("full, evicting %s conn", victim->rdlen ? "slow" : "idle");
+		bb_error_msg("full, evicting %s conn",
+			victim->state != CS_READ_REQ ? "slow download"
+			: victim->rdlen ? "slow" : "idle"
+		);
 	victim->evicted = 1;
 	ioloop_set_timer(victim, REQ, 0);
 	return 1;
