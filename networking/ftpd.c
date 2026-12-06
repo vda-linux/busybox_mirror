@@ -1240,7 +1240,7 @@ int ftpd_main(int argc UNUSED_PARAM, char **argv)
 	setsockopt_keepalive(STDIN_FILENO);
 	/* Telnet protocol over command link may send "urgent" data,
 	 * we prefer it to be received in the "normal" data stream: */
-	setsockopt_1(STDIN_FILENO, SOL_SOCKET, SO_OOBINLINE);
+	setsockopt_SOL_SOCKET_1(STDIN_FILENO, SO_OOBINLINE);
 
 	WRITE_OK(FTP_GREET);
 	signal(SIGALRM, timeout_handler);

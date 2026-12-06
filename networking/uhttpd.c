@@ -39,10 +39,10 @@
 //    -u string       URL prefix for UBUS via JSON-RPC handler
 //    -U file         Override ubus socket path
 //    -a              Do not authenticate JSON-RPC requests against UBUS session api
-//    -X          Enable CORS HTTP headers on JSON-RPC api
-//    -e          Events subscription reconnection time (retry value)
+//    -X              Enable CORS HTTP headers on JSON-RPC api
+//    -e              Events subscription reconnection time (retry value)
 //    -x string       URL prefix for CGI handler, default is '/cgi-bin'
-//    -y alias[=path]     URL alias handle
+//    -y alias[=path] URL alias handle
 //    -i .ext=path    Use interpreter at path for files with the given extension
 //    -t seconds      CGI, Lua and UBUS script timeout in seconds, default is 60
 //+   -T seconds      Network timeout in seconds, default is 30
@@ -245,7 +245,7 @@ enum {
 typedef struct http_conn {
 	STRUCT_CONNECTION
 	smallint state;
-	smallint persistent;     /* conn continues after this response */
+	smallint persistent;    /* conn continues after this response */
 	smallint linger;        /* we stopped reading early: drain input before close */
 	smallint evicted;       /* chosen as eviction victim, closes on its timer */
 	unsigned request_start_us; /* when the first bytes of current request arrived */
@@ -1246,7 +1246,7 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 		 * Accepted sockets inherit these from the listening socket.
 		 * (Mostly redundant with our -T/-k timeouts, for compat)
 		 */
-		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, 1);
+		setsockopt_1(fd, IPPROTO_TCP, TCP_KEEPIDLE);
 		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPINTVL, tcp_ka_sec);
 		setsockopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
 		setsockopt_keepalive(fd);
