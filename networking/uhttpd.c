@@ -109,7 +109,6 @@
 #include <linux/sockios.h> /* SIOCOUTQ */
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
-#include <syslog.h>
 
 #define DEBUG 0
 
@@ -1363,13 +1362,11 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 
 	/* Daemonize before opening the socket: on NOMMU, this re-execs us */
 	if (!(opt & OPT_FOREGROUND)) {
-		bb_daemonize_or_rexec(0, argv); /* don't change current directory */
-		/* stderr is /dev/null now: log to syslog.
-		 * (OpenWRT's uhttpd has no syslog: it just loses messages
-		 * when daemonized; under procd it runs with -f, stderr goes to logd)
-		 */
-		openlog(applet_name, LOG_PID, LOG_DAEMON);
-		logmode = LOGMODE_SYSLOG;
+		bb_daemonize_or_rexec(0, argv); // don't change current directory
+		// OpenWRT's uhttpd does not do this:
+		//// stderr is /dev/null now: log to syslog
+		//openlog(applet_name, LOG_PID, LOG_DAEMON);
+		//logmode = LOGMODE_SYSLOG;
 	} else {
 		/* Make sure the listening socket, accepted fds etc
 		 * can't become 0,1,2 ("uhttpd -f 0>&-" etc) */
