@@ -1117,12 +1117,10 @@ static int accept_new_client(void *this)
 #if BB_MMU
 /* Workers log as "uhttpd[PID]: ...", master as "uhttpd: ...",
  * so master's messages are easy to spot.
- * Syslog is unaffected: openlog() was given the original name,
- * and LOG_PID adds the PID there.
  */
 static void set_applet_name_with_pid(void)
 {
-	applet_name = xasprintf("uhttpd[%u]", (unsigned)getpid());
+	applet_name = xasprintf("%s[%u]", applet_name, (unsigned)getpid());
 }
 
 /* Master process: keeps nworkers workers running.
