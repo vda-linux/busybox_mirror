@@ -109,7 +109,7 @@
  *   newcomers, evict idle conns, then conns slow at sending headers;
  *   absolute limits (e.g. on total header time) are not needed: an attack
  *   which doesn't exhaust the limit does not prevent serving others;
- * - accept() failing with EMFILE etc does not cause a busy loop.
+ * - accept() failing with ENFILE etc does not cause a busy loop.
  *
  * TODO (in rough order): when full, also evict the slowest
  * downloads (below a minimum rate), CGI, TLS.
@@ -136,7 +136,7 @@ enum {
 	HDR_BUFSIZE = 384,
 	/* "Sun, 06 Nov 1994 08:49:37 GMT" + NUL */
 	HTTP_DATE_BUFSIZE = 30,
-	/* After accept() failed with EMFILE etc, don't retry for this long */
+	/* After accept() failed with ENFILE etc, don't retry for this long */
 	ACCEPT_BACKOFF_MS = 100,
 	/* Connection limit reached and no victim to evict: retry this often
 	 * (a conn still sending headers may become old enough to evict) */
@@ -144,6 +144,11 @@ enum {
 	/* Conn still sending headers is evictable if it's been doing it this long
 	 * (legitimate clients send headers in one go, in ~one round trip) */
 	EVICT_HDRS_MIN_AGE_MS = 2 * 1000,
+
+	DEFAULT_MAX_CONNS_PER_WORKER = 4 * 1024,
+	// ^^^ runtime check usually lowers the above to ~330 (if "ulimit -n 1024")
+	SANITY_LIMIT_CONNS = 0x100000,       // 1048576
+	SANITY_LIMIT_WORKERS = 0x100000 / 4, // 262144
 };
 
 enum {
@@ -984,7 +989,8 @@ static int accept_new_client(void *this)
 
 	fd = accept4(a->f12.read_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
-		switch (errno) {
+		int err = errno;
+		switch (err) {
 		/* No backoff if known type of transient error. These must
 		 * not stop us from accepting: e.g. (on BSD at least) anyone
 		 * can cause ECONNABORTED by resetting a connection before
@@ -1008,15 +1014,18 @@ static int accept_new_client(void *this)
 		//case EOPNOTSUPP:
 			return 0;
 		}
-		/* EMFILE, ENFILE, ENOBUFS, ENOMEM, anything unexpected:
-		 * the connection stays in the backlog and the listening
-		 * socket stays readable: don't spin, retry a bit later */
-		fd = errno;
+		// EMFILE, ENFILE, ENOBUFS, ENOMEM, anything unexpected:
+		// the connection stays in the backlog and the listening
+		// socket likely stays readable: don't spin on it - retry a bit later
 		if (G.verbose)
 			bb_simple_perror_msg("accept");
-		/* Out of fds is "full" too: try to make room */
-		if ((fd == EMFILE || fd == ENFILE) && evict_one())
-			return 0;
+		if ( // err == EMFILE // per-process limit: shouldn't happen, we scale back MAXCONNS to make it impossible
+		 err == ENFILE // systemwide open fd limit exceeded
+		) {
+			// Out of fds is "full" too: try to make room
+			if (evict_one())
+				return 0;
+		}
 		goto backoff;
 	}
 
@@ -1211,6 +1220,44 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	G.accept_conns = a;
 }
 
+static unsigned measure_max_conns(unsigned max_conns)
+{
+	int *fds;
+	unsigned i;
+
+	// To safely open max_conns,
+	// will need (a bit less than) this number of free fds:
+	max_conns = (max_conns * 3) + 6;
+
+	// Try opening them all
+	fds = xmalloc(max_conns * sizeof(fds[0]));
+	for (i = 0; i < max_conns; i++) {
+		fds[i] = dup(STDIN_FILENO);
+		if (fds[i] < 0)
+			break;
+	}
+	max_conns = i;
+	while (i != 0)
+		close(fds[--i]);
+	free(fds);
+
+	// Now max_conns is approx. number of fds we can open
+	// before fd exhaustion.
+	// We can support about three times fewer clients
+	// (in case each of them would use a CGI).
+	max_conns -= 6;
+	max_conns /= 3;
+	// Why is there this +-6 dance, you ask?
+	// We will transiently need a few more open fds, account for that
+	// (probably can be 3 instead of 6, but what if I can't count?)
+
+	if ((int)max_conns < 1)
+		bb_error_msg_and_die("max conns per worker: %d", max_conns);
+	if (G.verbose >= 2)
+		bb_error_msg("max conns per worker: %d", max_conns);
+	return max_conns;
+}
+
 int uhttpd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 {
@@ -1302,8 +1349,11 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 #if BB_MMU
-	if (nworkers == 0) {
-		nworkers = count_allowed_cpus();
+	if (nworkers <= 0 // no --worker option given
+	 || nworkers > SANITY_LIMIT_WORKERS
+	// someone has "uhttpd --workers $((BUGGY MATH))" scripted? Avert a disaster
+	) {
+		nworkers = count_allowed_cpus(); // never zero
 # if !ENABLE_FEATURE_IOLOOP_EPOLL
 		/* With select(), all workers' select() wait on the shared listening
 		 * socket: every new connection wakes all of them (thundering herd),
@@ -1321,23 +1371,19 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	nworkers = 1; /* (no workers on NOMMU yet, see TODO below) */
 #endif
 	/* Connection limit (per worker) */
-	if (max_conns) {
+	if (max_conns != 0) {
 		/* -N MAX is for all workers together: each gets its share,
 		 * rounded up (the total can be a bit more than MAX) */
-		G.max_conns = (max_conns + nworkers - 1) / nworkers;
+		max_conns = (max_conns - 1) / nworkers + 1;
+		if (max_conns > SANITY_LIMIT_CONNS)
+			max_conns = SANITY_LIMIT_CONNS;
 	} else {
-		/* As many as our fd limit allows: up to 2 fds per conn
-		 * (socket + file being sent), reserve some for stdio,
-		 * listening sockets, epoll, syslog... Every worker has
-		 * its own fd table: no need to divide by nworkers */
-		struct rlimit rl;
-		unsigned long cur = 1024;
-		if (getrlimit(RLIMIT_NOFILE, &rl) == 0)
-			cur = MIN(rl.rlim_cur, (rlim_t)INT_MAX);
-		G.max_conns = cur > 16 + 2 ? (cur - 16) / 2 : 1;
+		max_conns = DEFAULT_MAX_CONNS_PER_WORKER;
 	}
-	if (G.verbose >= 2)
-		bb_error_msg("max conns per worker: %u", G.max_conns);
+	// Instead of clumsily handling EMFILE later by trying to evict a client,
+	// measure when it triggers, choose "safe" max_conns so that we never see EMFILE
+	G.max_conns = measure_max_conns(max_conns);
+
 #if BB_MMU
 	if (nworkers > 1)
 		run_master(nworkers); /* returns only in a worker */

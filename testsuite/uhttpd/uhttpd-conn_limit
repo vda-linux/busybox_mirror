@@ -34,8 +34,8 @@ export PATH="$PWD/bin:$PATH"
 
 # Startup
 mkdir http
-#strace -tt -s99 -ff -o ustrace.log -D \
 # One worker, -N 2: two conns fill it
+#strace -tt -s99 -ff -o ustrace.log -D \
 uhttpd -f -v -h http -p local:uhttpd.socket --workers 1 -N 2 >uhttpd.log 2>&1 &
 UHPID=$!
 trap 'kill $UHPID 2>/dev/null' EXIT
@@ -59,9 +59,9 @@ close_req='GET /hello.txt HTTP/1.1\r\nConnection: close\r\n\r\n'
 
 # A: two idle persistent conns fill the limit. A third conn must be served
 # at once: one idle conn gets evicted (idle conns cost nothing to close)
-{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; sleep 30; } | nc local:uhttpd.socket >A1.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; exec sleep 5; } | nc local:uhttpd.socket >A1.log &
 A1=$!
-{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; sleep 30; } | nc local:uhttpd.socket >A2.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n\r\n'; exec sleep 5; } | nc local:uhttpd.socket >A2.log &
 A2=$!
 sleep 0.3
 printf "$close_req" | nc local:uhttpd.socket >A3.log
@@ -69,12 +69,13 @@ check_response A3.log
 grep -q "full, evicting idle conn" uhttpd.log || die "FAIL: no idle conn eviction"
 kill $A1 $A2 2>/dev/null || true
 sleep 0.3
+echo "PASS: ${0##*/} two idle"
 
 # B: two conns stuck in the middle of headers for more than 2 seconds
 # (slowloris). A third conn must be served: the oldest stuck one is evicted
-{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >B1.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; exec sleep 5; } | nc local:uhttpd.socket >B1.log &
 B1=$!
-{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >B2.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; exec sleep 5; } | nc local:uhttpd.socket >B2.log &
 B2=$!
 sleep 2.5
 printf "$close_req" | nc local:uhttpd.socket >B3.log
@@ -82,13 +83,14 @@ check_response B3.log
 grep -q "full, evicting slow conn" uhttpd.log || die "FAIL: no slow conn eviction"
 kill $B1 $B2 2>/dev/null || true
 sleep 0.3
+echo "PASS: ${0##*/} slow headers 1"
 
 # C: two conns stuck in headers, but young: no victim yet.
 # A third conn must wait, and be served once one of them is 2+ seconds old
 # (uhttpd retries every second when full)
-{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >C1.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; exec sleep 5; } | nc local:uhttpd.socket >C1.log &
 C1=$!
-{ printf 'GET /hello.txt HTTP/1.1\r\n'; sleep 30; } | nc local:uhttpd.socket >C2.log &
+{ printf 'GET /hello.txt HTTP/1.1\r\n'; exec sleep 5; } | nc local:uhttpd.socket >C2.log &
 C2=$!
 sleep 0.3
 printf "$close_req" | nc local:uhttpd.socket >C3.log &
@@ -104,7 +106,7 @@ done
 wait $C3 || true
 check_response C3.log
 kill $C1 $C2 2>/dev/null || true
-echo "PASS: ${0##*/}"
+echo "PASS: ${0##*/} slow headers 2"
 
 # Cleanup
 kill "$UHPID"
