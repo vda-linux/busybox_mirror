@@ -136,8 +136,7 @@ enum {
 	 * (legitimate clients send headers in one go, in ~one round trip) */
 	EVICT_HDRS_MIN_AGE_MS = 2 * 1000,
 	/* Download is evictable if it is older than this, and its average rate
-	 * is below EVICT_MIN_RATE (only when full: no need for such policing
-	 * if we are not short of conns) */
+	 * is below EVICT_MIN_RATE */
 	EVICT_SEND_MIN_AGE_SEC = 10,
 	EVICT_MIN_RATE = 1024, /* bytes/s */
 
@@ -1010,6 +1009,7 @@ static int accept_new_client(void *this)
 {
 	accept_conn_t *a = this;
 	http_conn_t *c;
+	len_and_sockaddr_large peer;
 	int fd;
 
 	if (G.nconns >= G.max_conns) {
@@ -1019,7 +1019,14 @@ static int accept_new_client(void *this)
 		return 0;
 	}
 
-	fd = accept4(a->f12.read_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+	// len_and_sockaddr is big enough for IPv4/6. For the usual unnamed
+	// AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
+	// 16-bit sa_family + zero-byte empty peer's name.
+	// But _named_ AF_UNIX sockets exist: client can bind its socket
+	// before connecting to us (!!). Guard against this
+	// by using len_and_sockaddr_large type for "peer" variable.
+	peer.len = sizeof(peer.u);
+	fd = accept4(a->f12.read_fd, &peer.u.sa, &peer.len, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
 		int err = errno;
 		switch (err) {
@@ -1060,21 +1067,22 @@ static int accept_new_client(void *this)
 		}
 		goto backoff;
 	}
-
-	/* Not xmalloc: running out of memory should not kill the server */
-	c = malloc(sizeof(*c));
-	if (!c) {
-		close(fd);
-		goto backoff;
-	}
+	c = xmalloc(sizeof(*c));
 	/* Only the header part needs initializing, not the buffers */
 	memset(c, 0, offsetof(http_conn_t, obuf));
+//TODO: memset should be inside ioloop_init_connection()?
 	ioloop_init_connection(c); /* all fds = -1 */
 	c->f12.read    = http_read;
 	c->f12.timeout = http_timeout;
 	c->f21.write   = http_write;
 	c->f12.read_fd  = fd; /* REQ: read requests from socket */
 	c->f21.write_fd = fd; /* RESP: write responses to socket */
+	//c->peer = peer;
+	if (G.verbose) {
+		char *s = xmalloc_sockaddr2dotted(&peer.u.sa);
+		bb_simple_error_msg(s);
+		free(s);
+	}
 	/* state = CS_READ_REQ, rdlen = 0: done by memset */
 
 	/* We cork with MSG_MORE ourselves; avoid Nagle delays at response end */

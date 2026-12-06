@@ -43,6 +43,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -920,6 +921,20 @@ typedef struct len_and_sockaddr {
 #endif
 	} u;
 } len_and_sockaddr;
+/* Rarely used larger type which can also hold a full AF_UNIX sockaddr */
+typedef struct len_and_sockaddr_large {
+	socklen_t len;
+	union {
+		struct sockaddr sa;
+		struct sockaddr_in sin;
+#if ENABLE_FEATURE_IPV6
+		struct sockaddr_in6 sin6;
+#endif
+#if ENABLE_FEATURE_UNIX_LOCAL
+		struct sockaddr_un sun;
+#endif
+	} u;
+} len_and_sockaddr_large;
 enum {
 	LSA_LEN_SIZE = offsetof(len_and_sockaddr, u),
 	LSA_SIZEOF_SA = sizeof(

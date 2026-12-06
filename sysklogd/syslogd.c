@@ -171,7 +171,6 @@
 #define _PATH_LOG	"/dev/log"
 #endif
 
-#include <sys/un.h>
 #include <sys/uio.h>
 
 #if ENABLE_FEATURE_REMOTE_LOG

@@ -236,9 +236,6 @@
 //usage:     "\n	Default CONFFILE is /etc/inetd.conf"
 
 #include <syslog.h>
-#include <sys/resource.h> /* setrlimit */
-#include <sys/socket.h> /* un.h may need this */
-#include <sys/un.h>
 
 #include "libbb.h"
 #include "common_bufsiz.h"

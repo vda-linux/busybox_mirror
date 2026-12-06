@@ -129,7 +129,6 @@
 #include "xregex.h"
 #include <syslog.h>
 
-#include <sys/un.h>
 #include <sys/sysmacros.h>
 
 /* Various defines taken from linux/major.h */

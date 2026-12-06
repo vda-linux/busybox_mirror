@@ -2335,8 +2335,8 @@ static void prepare_write_timeout(void)
 /*
  * Handle an incoming http request and exit.
  */
-static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr) NORETURN;
-static void handle_incoming_and_exit(const len_and_sockaddr *fromAddr)
+static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr) NORETURN;
+static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 {
 	struct stat sb;
 	char *urlcopy;
@@ -2835,13 +2835,19 @@ static void mini_httpd(int server_socket)
 	countdown = G.conn_limit;
 	while (1) {
 		int n;
-		len_and_sockaddr fromAddr;
+		len_and_sockaddr_large fromAddr;
 
 		if (G.children_fd > 0 && --countdown < 0)
 			countdown = throttle_if_conn_limit();
 
 		/* Wait for connections... */
-		fromAddr.len = LSA_SIZEOF_SA;
+// len_and_sockaddr is big enough for IPv4/6. For the usual unnamed
+// AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
+// 16-bit sa_family + zero-byte empty peer's name.
+// But _named_ AF_UNIX sockets exist: client can bind its socket
+// before connecting to us (!!). Guard against this
+// by using len_and_sockaddr_large type for "peer" variable.
+		fromAddr.len = sizeof(fromAddr.u);
 		n = accept(0, &fromAddr.u.sa, &fromAddr.len);
 		if (n < 0)
 			continue;
@@ -2932,12 +2938,12 @@ static void mini_httpd_nommu(int server_socket, int argc, char **argv)
 static void mini_httpd_inetd(void) NORETURN;
 static void mini_httpd_inetd(void)
 {
-	len_and_sockaddr fromAddr;
+	len_and_sockaddr_large fromAddr;
 
 	signal(SIGALRM, sigalrm_handler);
 
 	memset(&fromAddr, 0, sizeof(fromAddr));
-	fromAddr.len = LSA_SIZEOF_SA;
+	fromAddr.len = sizeof(fromAddr.u);
 	/* NB: can fail if user runs it by hand and types in http cmds */
 	getpeername(0, &fromAddr.u.sa, &fromAddr.len);
 	handle_incoming_and_exit(&fromAddr);
