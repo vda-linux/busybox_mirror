@@ -142,8 +142,10 @@ enum {
 
 	DEFAULT_MAX_CONNS_PER_WORKER = 4 * 1024,
 	// ^^^ runtime check usually lowers the above to ~330 (if "ulimit -n 1024")
-	SANITY_LIMIT_CONNS = 0x100000,       // 1048576
-	SANITY_LIMIT_WORKERS = 0x100000 / 4, // 262144
+	// try insanity like "uhttpd -fvv -N999999999" or "uhttpd -fvv --workers 99999"
+	// to see how these limits prevent disasters:
+	SANITY_LIMIT_CONNS   = 0x40000, // 262144
+	SANITY_LIMIT_WORKERS = 0x10000, // 65536
 };
 
 enum {
