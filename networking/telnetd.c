@@ -224,14 +224,14 @@ static NOINLINE void fabricate_ctrl_D_on_pty(int fd)
 	STRUCT_CONNECTION \
 	pid_t shell_pid;
 
-enum { TO_PTY_BUFSIZE = 2 * 1024 };
-enum { TO_PTY_BUFMASK = TO_PTY_BUFSIZE - 1 };
-#define BUF2PTY_INC(n, inc) ((n) = ((n) + (inc)) & TO_PTY_BUFMASK)
-#define BUF2PTY_DEC(n, dec) ((n) = ((n) - (dec)) & TO_PTY_BUFMASK)
+enum { BUFSIZE_NET2PTY = 2 * 1024 };
+enum { BUFMASK_NET2PTY = BUFSIZE_NET2PTY - 1 };
+#define BUF_NET2PTY_INC(n, inc) ((n) = ((n) + (inc)) & BUFMASK_NET2PTY)
+#define BUF_NET2PTY_DEC(n, dec) ((n) = ((n) - (dec)) & BUFMASK_NET2PTY)
 
-enum { TO_NET_BUFSIZE = 2 * 1024 };
-enum { TO_NET_BUFMASK = TO_NET_BUFSIZE - 1 };
-#define BUF2NET_INC(n, inc) ((n) = ((n) + (inc)) & TO_NET_BUFMASK)
+enum { BUFSIZE_PTY2NET = 2 * 1024 };
+enum { BUFMASK_PTY2NET = BUFSIZE_PTY2NET - 1 };
+#define BUF_PTY2NET_INC(n, inc) ((n) = ((n) + (inc)) & BUFMASK_PTY2NET)
 
 /* A telnet session is one bidirectional conn with two flows:
  * NET2PTY: f12.read_fd = netfd, f12.write_fd = ptyfd
@@ -246,18 +246,18 @@ typedef struct telnet_conn {
 	struct {
 		int rdidx, wridx, size;
 		smallint skip_LF_or_NUL;
-		unsigned char buf[TO_PTY_BUFSIZE];
+		unsigned char buf[BUFSIZE_NET2PTY];
 	} n2p;
 	struct {
 		int rdidx, wridx, size;
 		unsigned eio_count;
 		smallint respond_to_AYT;
 		char extra_byte_to_write;
-		unsigned char buf[TO_NET_BUFSIZE];
+		unsigned char buf[BUFSIZE_PTY2NET];
 	} p2n;
 } telnet_conn_t;
-#define BUF2PTY(ts) ((ts)->n2p.buf)
-#define BUF2NET(ts) ((ts)->p2n.buf)
+#define BUF_NET2PTY(ts) ((ts)->n2p.buf)
+#define BUF_PTY2NET(ts) ((ts)->p2n.buf)
 
 // Theory of operation
 // (AKA "when should I close fds? when should I end the session?").
@@ -317,7 +317,7 @@ static unsigned char read_byte_unescaping_IAC(int *iac_cnt, unsigned char **pp)
 /* Process (consume) IAC commands and CR+LF/CR+NUL at the head of n2p buffer.
  * Return > 0 if there is data to write to pty.
  */
-static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
+static int net2pty_process_special_sequences(telnet_conn_t *ts)
 {
 	unsigned char *buf;
 	int size, increment;
@@ -327,7 +327,7 @@ static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
 	if (size == 0)
 		return 0;
 
-	buf = BUF2PTY(ts) + ts->n2p.wridx;
+	buf = BUF_NET2PTY(ts) + ts->n2p.wridx;
 	if (ts->n2p.skip_LF_or_NUL) {
 		/* last char we wrote was '\r' */
 		ts->n2p.skip_LF_or_NUL = 0;
@@ -335,7 +335,7 @@ static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
 		if (buf[0] == '\n' || buf[0] == '\0') {
 			increment = 1; /* drop it now */
  inc:
-			BUF2PTY_INC(ts->n2p.wridx, increment);
+			BUF_NET2PTY_INC(ts->n2p.wridx, increment);
 			ts->n2p.size -= increment;
 			goto again;
 		}
@@ -356,7 +356,7 @@ static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
 
 	/* Cannot process IACs which wrap around buffer's end.
 	 * Worst case: IAC SB NAWS with all bytes IAC-escaped = 13 bytes */
-	while (ts->n2p.wridx > TO_PTY_BUFSIZE - 14) {
+	while (ts->n2p.wridx > BUFSIZE_NET2PTY - 14) {
 		uint64_t v64;
 		if (ts->n2p.wridx < ts->n2p.rdidx) {
 			/* |.......WRxRD.| */
@@ -367,12 +367,12 @@ static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
 		/* |xRD.......WRx| wrapped */
 		/* |xxxxxxxxRDWRx| wrapped and full! rdidx = wridx */
 		/* Rotate entire buffer 8 bytes back */
-		v64 = *(uint64_t*)BUF2PTY(ts);
-		memmove(BUF2PTY(ts), BUF2PTY(ts) + 8, TO_PTY_BUFSIZE - 8);
-		*(uint64_t*)(BUF2PTY(ts) + TO_PTY_BUFSIZE - 8) = v64;
+		v64 = *(uint64_t*)BUF_NET2PTY(ts);
+		memmove(BUF_NET2PTY(ts), BUF_NET2PTY(ts) + 8, BUFSIZE_NET2PTY - 8);
+		*(uint64_t*)(BUF_NET2PTY(ts) + BUFSIZE_NET2PTY - 8) = v64;
 		ts->n2p.wridx -= 8; /* can't underflow */
 		buf -= 8;
-		BUF2PTY_DEC(ts->n2p.rdidx, 8); /* can underflow, use DEC() */
+		BUF_NET2PTY_DEC(ts->n2p.rdidx, 8); /* can underflow, use DEC() */
 	}
 
 	if (buf[1] == IAC) /* IAC-IAC: we have something to write */
@@ -461,7 +461,7 @@ static int net_to_pty__process_special_sequences(telnet_conn_t *ts)
 /* EOF on netfd was seen and n2p buffer is written out.
  * Fabricate ^D, and end the session after 20 ms pause.
  */
-static void net_to_pty__start_hangup(telnet_conn_t *ts)
+static void net2pty_start_hangup(telnet_conn_t *ts)
 {
 	dbg_close("EOF on netfd was seen, n2p.size:%d", ts->n2p.size);
 	/* pty has a design problem: close(master_ptyfd)
@@ -480,21 +480,21 @@ static void net_to_pty__start_hangup(telnet_conn_t *ts)
  * If buffer drained and netfd EOF was seen: start hangup.
  * In all cases, change read/write polling status if necessary.
  */
-static int net_to_pty__write(void *this)
+static int net2pty_write(void *this)
 {
 	telnet_conn_t *ts = this;
 	int count;
 	unsigned char *buf;
 	unsigned char *found;
 
-	buf = BUF2PTY(ts) + ts->n2p.wridx;
-	count = MIN(TO_PTY_BUFSIZE - ts->n2p.wridx, ts->n2p.size);
+	buf = BUF_NET2PTY(ts) + ts->n2p.wridx;
+	count = MIN(BUFSIZE_NET2PTY - ts->n2p.wridx, ts->n2p.size);
 	/* count is at least 1 here */
 
 	found = memchr(buf, IAC, count);
 	if (found == buf) {
 		/* The first char is IAC.
-		 * net_to_pty__process_special_sequences() ensures
+		 * net2pty_process_special_sequences() ensures
 		 * we are only called this way if there are two IAC.
 		 * (If there is only one IAC, we don't poll for writing.
 		 * If there was IAC+nonIAC(s), it was handled and "eaten").
@@ -534,9 +534,9 @@ static int net_to_pty__write(void *this)
 	if (buf[count - 1] == '\r') /* last written byte was CR? */
 		ts->n2p.skip_LF_or_NUL = 1;
  adjust_buf:
-	BUF2PTY_INC(ts->n2p.wridx, count);
-	if (ts->n2p.size == TO_PTY_BUFSIZE) { /* buffer transitioning from full to not-full? */
-		dbg_poll("net_to_pty__write size:TO_PTY_BUFSIZE count:%d", count);
+	BUF_NET2PTY_INC(ts->n2p.wridx, count);
+	if (ts->n2p.size == BUFSIZE_NET2PTY) { /* buffer transitioning from full to not-full? */
+		dbg_poll("net2pty_write size:BUFSIZE_NET2PTY count:%d", count);
 		if (ts->f12.read_fd >= 0) /* netfd EOF not seen yet? */
 			ioloop_want_read12(ts, 1);
 	}
@@ -547,12 +547,12 @@ static int net_to_pty__write(void *this)
 		ts->n2p.wridx = 0;
 	}
 	/* Is there anything (complete) left to write? */
-	if (net_to_pty__process_special_sequences(ts) <= 0) {
+	if (net2pty_process_special_sequences(ts) <= 0) {
 		/* No: buffer is empty or only has incomplete IAC seq */
-		dbg_poll("net_to_pty__write nothing to write, n2p.size:%d", ts->n2p.size);
+		dbg_poll("net2pty_write nothing to write, n2p.size:%d", ts->n2p.size);
 		ioloop_want_write12(ts, 0); //NET2PTY
 		if (ts->f12.read_fd < 0) /* netfd EOF was seen: we are done */
-			net_to_pty__start_hangup(ts);
+			net2pty_start_hangup(ts);
 	}
 	return 0; // "I did not remove myself"
 
@@ -576,23 +576,23 @@ static int net_to_pty__write(void *this)
  * (and fabricate_ctrl_D_on_pty() does nothing in non-canonical mode).
  * Unsent p2n data (if any) is dropped.
  */
-static int net_to_pty__timeout(void *this)
+static int net2pty_timeout(void *this)
 {
 	return end_session(this);
 }
 
 /* Read from socket to n2p buffer */
-static int net_to_pty__read(void *this)
+static int net2pty_read(void *this)
 {
 	telnet_conn_t *ts = this;
 	int count;
 
 	/* Calculate available space and contiguous segment */
 	/* we ensure we never poll for read if buffer has 0 free bytes */
-	count = TO_PTY_BUFSIZE - ts->n2p.size; /* > 0 */
-	count = MIN(TO_PTY_BUFSIZE - ts->n2p.rdidx, count);
+	count = BUFSIZE_NET2PTY - ts->n2p.size; /* > 0 */
+	count = MIN(BUFSIZE_NET2PTY - ts->n2p.rdidx, count);
 	/* Read into contiguous segment from rdidx */
-	count = safe_read(ts->f12.read_fd, BUF2PTY(ts) + ts->n2p.rdidx, count);
+	count = safe_read(ts->f12.read_fd, BUF_NET2PTY(ts) + ts->n2p.rdidx, count);
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0; // "didn't read anything"
@@ -607,31 +607,31 @@ static int net_to_pty__read(void *this)
 			/* The write side is drained already,
 			 * we can't depend on it wrapping things up.
 			 */
-			net_to_pty__start_hangup(ts);
+			net2pty_start_hangup(ts);
 		}
 		return 0; /* "didn't read anything" */
 	}
-	BUF2PTY_INC(ts->n2p.rdidx, count);
+	BUF_NET2PTY_INC(ts->n2p.rdidx, count);
 	ts->n2p.size += count;
 
 	/* Must preprocess buffer, write function requires this */
-	count = net_to_pty__process_special_sequences(ts);
+	count = net2pty_process_special_sequences(ts);
 	if (count > 0) { /* Is there writable data? */
 		/* Start polling ptyfd for writing (NOP if we already do) */
-		dbg_poll("net_to_pty count:%d want_write fd:%d", count, ts->f12.write_fd);
+		dbg_poll("net2pty count:%d want_write fd:%d", count, ts->f12.write_fd);
 		ioloop_want_write12(ts, 1); //NET2PTY
 	}
 	/* else: the entire received buffer contains no user data (e.g. IAC NOP) */
 
-	if (ts->n2p.size == TO_PTY_BUFSIZE) { /* buffer transitioned from not-full to full? */
-		dbg_poll("net_to_pty__read size:TO_PTY_BUFSIZE");
+	if (ts->n2p.size == BUFSIZE_NET2PTY) { /* buffer transitioned from not-full to full? */
+		dbg_poll("net2pty_read size:BUFSIZE_NET2PTY");
 		ioloop_want_read12(ts, 0); /* stop polling netfd for reading */
 	}
 
 	return count; /* "did read something" */
 }
 
-static int pty_to_net__timeout(void *this)
+static int pty2net_timeout(void *this)
 {
 	/* 1ms passed since EIO, try reading again */
 	ioloop_want_read21(this, 1);
@@ -643,7 +643,7 @@ static int pty_to_net__timeout(void *this)
  * as well: nobody would read what it writes to pty).
  * Returns -1 if conn is gone.
  */
-static int pty_to_net__pty_is_dead(telnet_conn_t *ts)
+static int pty2net_pty_is_dead(telnet_conn_t *ts)
 {
 	dbg_close("pty is dead, ptyfd:%d p2n.size:%d", ts->f21.read_fd, ts->p2n.size);
 	ioloop_flow21_drop_read_fd(ts);
@@ -653,20 +653,20 @@ static int pty_to_net__pty_is_dead(telnet_conn_t *ts)
 }
 
 /* Read from pty to p2n buffer, handling vhangup() EIO retries */
-static int pty_to_net__read(void *this)
+static int pty2net_read(void *this)
 {
 	telnet_conn_t *ts = this;
 	int count;
 
 	if (ts->shell_pid == -1) // -K and the process exited. Treat it as if ptyfd had an error
-		return pty_to_net__pty_is_dead(ts);
+		return pty2net_pty_is_dead(ts);
 
 	/* Calculate available space and contiguous segment */
-	count = TO_NET_BUFSIZE - ts->p2n.size;
+	count = BUFSIZE_PTY2NET - ts->p2n.size;
 	// not zero: we are not polled for reading if buffer is full
 	/* Read into contiguous segment from rdidx */
-	count = MIN(TO_NET_BUFSIZE - ts->p2n.rdidx, count);
-	count = safe_read(ts->f21.read_fd, BUF2NET(ts) + ts->p2n.rdidx, count);
+	count = MIN(BUFSIZE_PTY2NET - ts->p2n.rdidx, count);
+	count = safe_read(ts->f21.read_fd, BUF_PTY2NET(ts) + ts->p2n.rdidx, count);
 	if (count <= 0) {
 		if (count < 0) {
 			if (errno == EAGAIN)
@@ -693,17 +693,17 @@ static int pty_to_net__read(void *this)
 			}
 		}
 		/* else: EOF (doesn't happen with master ptys on Linux when slave closes - always EIO instead?) */
-		return pty_to_net__pty_is_dead(ts);
+		return pty2net_pty_is_dead(ts);
 	}
 	ts->p2n.eio_count = 0;
 
-	BUF2NET_INC(ts->p2n.rdidx, count);
+	BUF_PTY2NET_INC(ts->p2n.rdidx, count);
 	if (ts->p2n.size == 0) {
-		dbg_poll("pty_to_net buf z->nz want_write fd:%d", ts->f21.write_fd);
+		dbg_poll("pty2net buf z->nz want_write fd:%d", ts->f21.write_fd);
 		ioloop_want_write21(ts, 1); //PTY2NET
 	}
 	ts->p2n.size += count;
-	if (ts->p2n.size == TO_NET_BUFSIZE)
+	if (ts->p2n.size == BUFSIZE_PTY2NET)
 		ioloop_want_read21(ts, 0);
 	return count;
 }
@@ -715,7 +715,7 @@ static int pty_to_net__read(void *this)
  * If buffer drained, stop polling to write; if pty is dead too, end the session.
  * If buffer transitioned from full to not-full, start polling for read.
  */
-static int pty_to_net__write(void *this)
+static int pty2net_write(void *this)
 {
 	telnet_conn_t *ts = this;
 	int count;
@@ -751,9 +751,9 @@ static int pty_to_net__write(void *this)
 		goto drained;
 	}
 
-	buf = BUF2NET(ts) + ts->p2n.wridx;
-	count = MIN(TO_NET_BUFSIZE - ts->p2n.wridx, ts->p2n.size);
-	dbg("rem:%d sz:%d ch:0x%02x", TO_NET_BUFSIZE - ts->p2n.wridx, ts->p2n.size, *buf);
+	buf = BUF_PTY2NET(ts) + ts->p2n.wridx;
+	count = MIN(BUFSIZE_PTY2NET - ts->p2n.wridx, ts->p2n.size);
+	dbg("rem:%d sz:%d ch:0x%02x", BUFSIZE_PTY2NET - ts->p2n.wridx, ts->p2n.size, *buf);
 
 	if (*buf == IAC) {
 		static const char IACIAC[2] ALIGN1 = { IAC, IAC };
@@ -778,11 +778,11 @@ static int pty_to_net__write(void *this)
 
 	/* count >= 1 now, and we did write _from the buffer_ */
 	ts->p2n.respond_to_AYT = 0; // the peer now knows we are indeed here
-	if (ts->p2n.size == TO_NET_BUFSIZE) { /* are we currently not polling for read? */
+	if (ts->p2n.size == BUFSIZE_PTY2NET) { /* are we currently not polling for read? */
 		if (ts->f21.read_fd >= 0) /* ptyfd did not error out? */
 			ioloop_want_read21(ts, 1);
 	}
-	BUF2NET_INC(ts->p2n.wridx, count);
+	BUF_PTY2NET_INC(ts->p2n.wridx, count);
 	ts->p2n.size -= count;
 	if (ts->p2n.size != 0 || ts->p2n.extra_byte_to_write)
 		return 0; // "I'm still alive"
@@ -810,12 +810,12 @@ static int pty_to_net__write(void *this)
 static telnet_conn_t *new_telnet_conn(void)
 {
 	telnet_conn_t *ts = new_ioloop_connection(sizeof(*ts)); /* fds are -1 */
-	ts->f12.read    = net_to_pty__read;
-	ts->f12.write   = net_to_pty__write;
-	ts->f12.timeout = net_to_pty__timeout;
-	ts->f21.read    = pty_to_net__read;
-	ts->f21.write   = pty_to_net__write;
-	ts->f21.timeout = pty_to_net__timeout;
+	ts->f12.read    = net2pty_read;
+	ts->f12.write   = net2pty_write;
+	ts->f12.timeout = net2pty_timeout;
+	ts->f21.read    = pty2net_read;
+	ts->f21.write   = pty2net_write;
+	ts->f21.timeout = pty2net_timeout;
 	/* indexes and sizes are all 0 */
 	return ts;
 }
@@ -1146,7 +1146,7 @@ static int test_vhangup(void)
 	bb_simple_error_msg("vhangup test completed");
 	return 0;
 }
-static int test_net_to_pty_data_integrity(void)
+static int test_net2pty_data_integrity(void)
 {
 	unsigned char *input_data;
 	unsigned char *expected_data;
@@ -1162,7 +1162,7 @@ static int test_net_to_pty_data_integrity(void)
 	int i;
 	int waitstatus, exitcode;
 
-	bb_simple_info_msg("selftest: net_to_pty");
+	bb_simple_info_msg("selftest: net2pty");
 
 	/* Allocate buffer with paranoia space */
 	input_data = xzalloc(TESTDATA_SIZE + 64);
@@ -1220,7 +1220,7 @@ static int test_net_to_pty_data_integrity(void)
 	/* Allocate expected output buffer */
 	expected_data = xmalloc(TESTDATA_SIZE);
 
-	/* Process input_data simulating net_to_pty transformations:
+	/* Process input_data simulating net2pty transformations:
 	 * - IAC IAC -> single IAC
 	 * - IAC SB TELOPT_NAWS [4 bytes] IAC SE -> stripped
 	 * - Other IAC sequences -> stripped
@@ -1278,7 +1278,7 @@ static int test_net_to_pty_data_integrity(void)
 		expected_data[expected_size++] = input_data[i++];
 	}
 	sha256_block(expected_data, expected_size, expected_hash32);
-	bb_error_msg("expected %d bytes after net_to_pty processing. hash:%s", expected_size, bin_to_hex(expected_hash32, 32));
+	bb_error_msg("expected %d bytes after net2pty processing. hash:%s", expected_size, bin_to_hex(expected_hash32, 32));
 #if SAVE_NET2PTY_EXPECTED
 	{
 		int fd = xopen("expected.bin", O_WRONLY | O_CREAT | O_TRUNC);
@@ -1394,7 +1394,7 @@ static int test_net_to_pty_data_integrity(void)
 		_exit(!!n);
 	}
 
-	/* Parent: run the net_to_pty logic */
+	/* Parent: run the net2pty logic */
 	{
 		telnet_conn_t *conn;
 		ioloop_state_t *io;
@@ -1431,11 +1431,11 @@ static int test_net_to_pty_data_integrity(void)
 	while (safe_waitpid(-1, &waitstatus, 0) > 0)
 		exitcode |= (waitstatus != 0);
 
-	bb_error_msg("net_to_pty test completed: %d", exitcode);
+	bb_error_msg("net2pty test completed: %d", exitcode);
 	return exitcode;
 }
 
-static int test_pty_to_net_data_integrity(void)
+static int test_pty2net_data_integrity(void)
 {
 	unsigned char *input_data;
 	unsigned char *expected_data;
@@ -1450,7 +1450,7 @@ static int test_pty_to_net_data_integrity(void)
 	int i;
 	int waitstatus, exitcode;
 
-	bb_simple_info_msg("selftest: pty_to_net");
+	bb_simple_info_msg("selftest: pty2net");
 
 	/* Allocate buffer */
 	input_data = xzalloc(TESTDATA_SIZE);
@@ -1488,7 +1488,7 @@ static int test_pty_to_net_data_integrity(void)
 	/* Allocate expected output buffer (worst case: all IACs doubled) */
 	expected_data = xmalloc(TESTDATA_SIZE * 2);
 
-	/* Process input_data simulating pty_to_net transformations:
+	/* Process input_data simulating pty2net transformations:
 	 * - IAC (0xFF) -> IAC IAC (doubled)
 	 * - All other bytes pass through unchanged
 	 */
@@ -1503,7 +1503,7 @@ static int test_pty_to_net_data_integrity(void)
 	}
 
 	sha256_block(expected_data, expected_size, expected_hash32);
-	bb_error_msg("expected %d bytes after pty_to_net processing. hash:%s",
+	bb_error_msg("expected %d bytes after pty2net processing. hash:%s",
 		expected_size, bin_to_hex(expected_hash32, 32));
 
 #if SAVE_PTY2NET_EXPECTED
@@ -1606,7 +1606,7 @@ static int test_pty_to_net_data_integrity(void)
 
 	close(sock_pair[0]); /* close read end */
 
-	/* Parent: run the pty_to_net logic */
+	/* Parent: run the pty2net logic */
 	{
 		telnet_conn_t *conn;
 		ioloop_state_t *io;
@@ -1638,7 +1638,7 @@ static int test_pty_to_net_data_integrity(void)
 	while (safe_waitpid(-1, &waitstatus, 0) > 0)
 		exitcode |= (waitstatus != 0);
 
-	bb_error_msg("pty_to_net test completed: %d", exitcode);
+	bb_error_msg("pty2net test completed: %d", exitcode);
 	return exitcode;
 }
 
@@ -1647,8 +1647,8 @@ static void selftest(void)
 	int exitcode = 0;
 	srandom(12345);
 	if (SELFTEST_VHANGUP) exitcode |= test_vhangup();
-	if (SELFTEST_NET2PTY) exitcode |= test_net_to_pty_data_integrity();
-	if (SELFTEST_PTY2NET) exitcode |= test_pty_to_net_data_integrity();
+	if (SELFTEST_NET2PTY) exitcode |= test_net2pty_data_integrity();
+	if (SELFTEST_PTY2NET) exitcode |= test_pty2net_data_integrity();
 	bb_error_msg("selftest completed: %d", exitcode);
 	_exit(exitcode);
 }
