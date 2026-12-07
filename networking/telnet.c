@@ -139,10 +139,6 @@ typedef unsigned char byte;
  * it polls the fd. The fd fields are still checked (< 0: this side is done).
  * Flows' state is in G.n2s and G.s2n.
  */
-enum {
-	NET2OUT = IOLOOP_FLOW12,
-	IN2NET  = IOLOOP_FLOW21,
-};
 typedef struct stdin_to_net {
 	int rdidx, wridx, size;
 	//byte buf[BUFSIZE];
@@ -608,15 +604,15 @@ static void in2net_update(void)
 	if (c->f21.write_fd < 0) /* this flow is finished */
 		return;
 	if (c->f21.read_fd >= 0)
-		ioloop_want_read(c, IN2NET, G.s2n.size < BUFSIZE);
+		ioloop_want_read21(c, G.s2n.size < BUFSIZE);
 	else if (G.s2n.size == 0) {
 		/* buffer drained and stdin EOF - signal EOF to server */
 		shutdown(netfd, SHUT_WR); /* (== c->f21.write_fd) */
-		exit_if_no_fds(ioloop_flow_drop_write_fd(c, IN2NET));
+		exit_if_no_fds(ioloop_flow21_drop_write_fd(c)); //IN2NET
 		return;
 	}
 	/* Write if we have data, or option or NAWS changes to send */
-	ioloop_want_write(c, IN2NET, G.s2n.size > 0 || G_changes_or_WINCH != 0);
+	ioloop_want_write21(c, G.s2n.size > 0 || G_changes_or_WINCH != 0);
 }
 
 /* Set polling status of NET2OUT flow (netfd -> stdout) according to its state.
@@ -630,12 +626,12 @@ static void net2out_update(void)
 	if (c->f12.write_fd < 0) /* this flow is finished */
 		return;
 	if (c->f12.read_fd >= 0)
-		ioloop_want_read(c, NET2OUT, G.n2s.size < BUFSIZE);
+		ioloop_want_read12(c, G.n2s.size < BUFSIZE);
 	else if (G.n2s.size == 0) { /* buffer drained and network read EOF */
-		exit_if_no_fds(ioloop_flow_forget_write_fd(c, NET2OUT));
+		exit_if_no_fds(ioloop_flow12_forget_write_fd(c)); //NET2OUT
 		return;
 	}
-	ioloop_want_write(c, NET2OUT, G.n2s.size > 0);
+	ioloop_want_write12(c, G.n2s.size > 0);
 }
 
 static int read_from_stdin(void *this UNUSED_PARAM)
@@ -657,7 +653,7 @@ static int read_from_stdin(void *this UNUSED_PARAM)
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		/* Error or EOF - stop reading stdin (it's not ours, don't close) */
-		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
+		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
 		in2net_update();
 		return 0;
 	}
@@ -732,8 +728,8 @@ static int write_to_net(void *this UNUSED_PARAM)
 			return 0;
 		full_write1_str("Error writing to foreign host\r\n");
 		/* Stop this flow (NET2OUT continues until netfd EOF) */
-		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
-		exit_if_no_fds(ioloop_flow_drop_write_fd(&G.conn, IN2NET));
+		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
+		exit_if_no_fds(ioloop_flow21_drop_write_fd(&G.conn)); //IN2NET
 		return 0;
 	}
 
@@ -772,7 +768,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 			return 0;
 		full_write1_str("EOF on read from foreign host\r\n");
 		/* Stop reading netfd (it's closed when IN2NET is done with it too) */
-		ioloop_flow_drop_read_fd(&G.conn, NET2OUT);
+		ioloop_flow12_drop_read_fd(&G.conn); // NET2OUT
 		/* Imagine scenario: "cat" is running in the server.
 		 * We connect and press ^D. Byte 0x04 is transmitted to "cat",
 		 * it sees that as EOF and exits.
@@ -784,7 +780,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 		 */
 //FIXME: send a few IAC NOPs to see whether the peer can still receive?
 		/* This is a workaround: pretend that our stdin is also closed: */
-		ioloop_flow_forget_read_fd(&G.conn, IN2NET);
+		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
 		/* Unlike just exiting, this will try to send any buffered data */
 		goto update;
 	}
@@ -954,8 +950,8 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 			return 0;
 		//full_write1_str("Error writing to stdout\r\n");
 		/* Stop this flow (IN2NET continues until stdin EOF) */
-		ioloop_flow_drop_read_fd(&G.conn, NET2OUT);
-		exit_if_no_fds(ioloop_flow_forget_write_fd(&G.conn, NET2OUT));
+		ioloop_flow12_drop_read_fd(&G.conn); // NET2OUT
+		exit_if_no_fds(ioloop_flow12_forget_write_fd(&G.conn)); //NET2OUT
 		return 0;
 	}
 
@@ -1043,8 +1039,8 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 
 	ioloop_insert_conn(&G.io, &G.conn);
 	/* Buffers are empty: read both stdin and netfd */
-	ioloop_want_read(&G.conn, NET2OUT, 1);
-	ioloop_want_read(&G.conn, IN2NET, 1);
+	ioloop_want_read12(&G.conn, 1);
+	ioloop_want_read21(&G.conn, 1);
 
 	G.echo_sga_response_size = 3 * (2
 		IF_FEATURE_TELNET_WIDTH( + 1)

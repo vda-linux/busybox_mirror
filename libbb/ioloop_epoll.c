@@ -51,7 +51,7 @@
 // An fd may be used only by one conn: its epoll state
 // can then be computed from this conn's flows alone.
 //
-// The conn owns its fds. ioloop_flow_drop_read_fd() / _write_fd() say
+// The conn owns its fds. ioloop_flowNM_drop_read_fd() / _write_fd() say
 // "this flow is done with this fd": the fd is closed unless the other flow
 // (or the other side of the same flow) still uses it. Thus flows never need
 // to know whether the fd is shared, and no "set fd to -1 so that it's not
@@ -74,7 +74,7 @@
 // (e.g. another callback of the same conn may turn its polling off,
 // or drop its fd, in this iteration).
 //
-// Polling: ioloop_want_read/write(conn, flow, 1/0). Redundant calls are
+// Polling: ioloop_want_read/writeNM(conn, flow, 1/0). Redundant calls are
 // cheap NOPs, callers don't need to track polling status themselves.
 // Turn off polling before changing a flow's fd (ioloop_flow_drop_*()
 // do it for you).
@@ -90,12 +90,6 @@
 // write() flushes remaining data to write_fd and then signals EOF to it:
 // shutdown(SHUT_WR) for sockets, close() for pipes (how to do this for ptys!?)
 // or simply drops it.
-
-static ALWAYS_INLINE ioloop_flow_t *get_flow(void *conn, int flow)
-{
-	connection_t *c = conn;
-	return flow == IOLOOP_FLOW12 ? &c->f12 : &c->f21;
-}
 
 #if SANITY_CHECK
 /* fds can be shared only as
@@ -271,10 +265,8 @@ static void update_epoll(connection_t *conn, int fd, unsigned slot,
 	}
 }
 
-void FAST_FUNC ioloop_want_read(void *this, int flow, int on)
+static void ioloop_want_read_f(connection_t *conn, int on, ioloop_flow_t *f)
 {
-	connection_t *conn = this;
-	ioloop_flow_t *f = get_flow(conn, flow);
 	ioloop_flow_t *other;
 	unsigned excl, shared_ev;
 	int fd;
@@ -289,11 +281,11 @@ void FAST_FUNC ioloop_want_read(void *this, int flow, int on)
 	/* Polling status changes: fd must be valid
 	 * (turn off polling *before* setting read_fd to -1) */
 	if (fd < 0)
-		bb_error_msg_and_die("BUG want read(flow:%d,fd:%d,%d)", flow, fd, on);
+		bb_error_msg_and_die("BUG want read(flow:%d,fd:%d,%d)", f == &conn->f21, fd, on);
 	if (on)
 		check_fd_sharing_rule(conn);
 #endif
-	dbg_wantrd("read %s: flow:%d fd:%d", on ? "on" : "off", flow, fd);
+	dbg_wantrd("read %s: flow:%d fd:%d", on ? "on" : "off", f == &conn->f21, fd);
 	/* The other flow may write to the same fd ("endpoint" fd) */
 	other = (f == &conn->f12) ? &conn->f21 : &conn->f12;
 	shared_ev = (other->write_fd == fd && other->polling_for_write) ? EPOLLOUT : 0;
@@ -304,11 +296,20 @@ void FAST_FUNC ioloop_want_read(void *this, int flow, int on)
 		shared_ev, excl
 	);
 }
-
-void FAST_FUNC ioloop_want_write(void *this, int flow, int on)
+void FAST_FUNC ioloop_want_read12(void *this, int on)
 {
 	connection_t *conn = this;
-	ioloop_flow_t *f = get_flow(conn, flow);
+	ioloop_want_read_f(conn, on, &conn->f12);
+}
+void FAST_FUNC ioloop_want_read21(void *this, int on)
+{
+	connection_t *conn = this;
+	ioloop_want_read_f(conn, on, &conn->f21);
+}
+
+static void ioloop_want_write_f(void *this, int on, ioloop_flow_t *f)
+{
+	connection_t *conn = this;
 	ioloop_flow_t *other;
 	unsigned slot, shared_ev;
 	int fd;
@@ -322,11 +323,11 @@ void FAST_FUNC ioloop_want_write(void *this, int flow, int on)
 	/* Polling status changes: fd must be valid
 	 * (turn off polling *before* setting write_fd to -1) */
 	if (fd < 0)
-		bb_error_msg_and_die("BUG want write(flow:%d,fd:%d,%d)", flow, fd, on);
+		bb_error_msg_and_die("BUG want write(flow:%d,fd:%d,%d)", f == &conn->f21, fd, on);
 	if (on)
 		check_fd_sharing_rule(conn);
 #endif
-	dbg_wantwr("write %s: flow:%d fd:%d", on ? "on" : "off", flow, fd);
+	dbg_wantwr("write %s: flow:%d fd:%d", on ? "on" : "off", f == &conn->f21, fd);
 	/* The other flow may read the same fd ("endpoint" fd).
 	 * Then the event is tagged with the other flow's read slot */
 	other = (f == &conn->f12) ? &conn->f21 : &conn->f12;
@@ -342,6 +343,16 @@ void FAST_FUNC ioloop_want_write(void *this, int flow, int on)
 		on ? EPOLLOUT : 0, /* new */
 		shared_ev, 0
 	);
+}
+void FAST_FUNC ioloop_want_write12(void *this, int on)
+{
+	connection_t *conn = this;
+	ioloop_want_write_f(this, on, &conn->f12);
+}
+void FAST_FUNC ioloop_want_write21(void *this, int on)
+{
+	connection_t *conn = this;
+	ioloop_want_write_f(this, on, &conn->f21);
 }
 
 /* conn is being removed (and freed): drop its events in the current batch */
@@ -403,16 +414,24 @@ static void dispatch_event(struct epoll_event *ev)
 	}
 }
 
-
-void FAST_FUNC ioloop_set_timer(void *conn, int flow, unsigned usec)
+static void ioloop_set_timer_f(void *this, unsigned usec, ioloop_flow_t *f)
 {
-	ioloop_flow_t *f = get_flow(conn, flow);
-
+	connection_t *conn = this;
 	f->deadline_us = monotonic_us() + usec;
 	if (!f->has_deadline) {
 		f->has_deadline = 1;
-		((connection_t*)conn)->io->flows_with_deadlines++;
+		conn->io->flows_with_deadlines++;
 	}
+}
+void FAST_FUNC ioloop_set_timer12(void *this, unsigned usec)
+{
+	connection_t *conn = this;
+	ioloop_set_timer_f(this, usec, &conn->f12);
+}
+void FAST_FUNC ioloop_set_timer21(void *this, unsigned usec)
+{
+	connection_t *conn = this;
+	ioloop_set_timer_f(this, usec, &conn->f21);
 }
 
 /* Is fd still used by any of conn's flows? */
@@ -429,13 +448,12 @@ static int conn_has_no_fds(connection_t *conn)
 	return (conn->f12.read_fd & conn->f12.write_fd & conn->f21.read_fd & conn->f21.write_fd) < 0;
 }
 
-static int release_read_fd(void *conn, int flow, int do_close)
+static int release_read_fd(connection_t *conn, ioloop_flow_t *f, int do_close)
 {
-	ioloop_flow_t *f = get_flow(conn, flow);
 	int fd = f->read_fd;
 
 	if (fd >= 0) {
-		ioloop_want_read(conn, flow, 0); /* before changing fd */
+		ioloop_want_read_f(conn, 0, f); /* before changing fd */
 		f->read_fd = -1;
 		if (do_close && !fd_is_used(conn, fd))
 			close(fd);
@@ -443,13 +461,12 @@ static int release_read_fd(void *conn, int flow, int do_close)
 	return conn_has_no_fds(conn);
 }
 
-static int release_write_fd(void *conn, int flow, int do_close)
+static int release_write_fd(connection_t *conn, ioloop_flow_t *f, int do_close)
 {
-	ioloop_flow_t *f = get_flow(conn, flow);
 	int fd = f->write_fd;
 
 	if (fd >= 0) {
-		ioloop_want_write(conn, flow, 0); /* before changing fd */
+		ioloop_want_write_f(conn, 0, f); /* before changing fd */
 		f->write_fd = -1;
 		if (do_close && !fd_is_used(conn, fd))
 			close(fd);
@@ -457,30 +474,59 @@ static int release_write_fd(void *conn, int flow, int do_close)
 	return conn_has_no_fds(conn);
 }
 
-int FAST_FUNC ioloop_flow_drop_read_fd(void *conn, int flow)
+int FAST_FUNC ioloop_flow12_drop_read_fd(void *this)
 {
-	return release_read_fd(conn, flow, 1);
+	connection_t *conn = this;
+	return release_read_fd(conn, &conn->f12, 1);
+}
+int FAST_FUNC ioloop_flow21_drop_read_fd(void *this)
+{
+	connection_t *conn = this;
+	return release_read_fd(conn, &conn->f21, 1);
 }
 
-int FAST_FUNC ioloop_flow_drop_write_fd(void *conn, int flow)
+int FAST_FUNC ioloop_flow12_drop_write_fd(void *this)
 {
-	return release_write_fd(conn, flow, 1);
+	connection_t *conn = this;
+	return release_write_fd(conn, &conn->f12, 1);
+}
+int FAST_FUNC ioloop_flow21_drop_write_fd(void *this)
+{
+	connection_t *conn = this;
+	return release_write_fd(conn, &conn->f21, 1);
 }
 
-int FAST_FUNC ioloop_flow_forget_read_fd(void *conn, int flow)
+//int FAST_FUNC ioloop_flow12_forget_read_fd(void *this)
+//{
+//	connection_t *conn = this;
+//	return release_read_fd(conn, &conn->f12, 0);
+//}
+int FAST_FUNC ioloop_flow21_forget_read_fd(void *this)
 {
-	return release_read_fd(conn, flow, 0);
+	connection_t *conn = this;
+	return release_read_fd(conn, &conn->f21, 0);
 }
 
-int FAST_FUNC ioloop_flow_forget_write_fd(void *conn, int flow)
+int FAST_FUNC ioloop_flow12_forget_write_fd(void *this)
 {
-	return release_write_fd(conn, flow, 0);
+	connection_t *conn = this;
+	return release_write_fd(conn, &conn->f12, 0);
 }
+//int FAST_FUNC ioloop_flow21_forget_write_fd(void *this)
+//{
+//	connection_t *conn = this;
+//	return release_write_fd(conn, &conn->f21, 0);
+//}
 
-int FAST_FUNC ioloop_flow_drop_fds(void *conn, int flow)
+int FAST_FUNC ioloop_flow12_drop_fds(void *this)
 {
-	ioloop_flow_drop_read_fd(conn, flow);
-	return ioloop_flow_drop_write_fd(conn, flow);
+	ioloop_flow12_drop_read_fd(this);
+	return ioloop_flow12_drop_write_fd(this);
+}
+int FAST_FUNC ioloop_flow21_drop_fds(void *this)
+{
+	ioloop_flow21_drop_read_fd(this);
+	return ioloop_flow21_drop_write_fd(this);
 }
 
 void FAST_FUNC ioloop_init_connection(void *this)
@@ -492,9 +538,9 @@ void FAST_FUNC ioloop_init_connection(void *this)
 
 void* FAST_FUNC new_ioloop_connection(unsigned size)
 {
-	void *conn = xzalloc(size);
-	ioloop_init_connection(conn);
-	return conn;
+	void *this = xzalloc(size);
+	ioloop_init_connection(this);
+	return this;
 }
 
 /* Inserts at the head: if called from a callback during ioloop_run(),
@@ -537,8 +583,8 @@ void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io UNUSED_PARAM, connection_t 
 void FAST_FUNC conn_close_fds(connection_t *conn)
 {
 	/* Each fd is closed once: when the last field referring to it is dropped */
-	ioloop_flow_drop_fds(conn, IOLOOP_FLOW12);
-	ioloop_flow_drop_fds(conn, IOLOOP_FLOW21);
+	ioloop_flow12_drop_fds(conn);
+	ioloop_flow21_drop_fds(conn);
 }
 
 void FAST_FUNC conn_close_fds_remove_and_free(connection_t *conn)

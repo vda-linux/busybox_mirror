@@ -230,18 +230,14 @@ enum {
 };
 
 /* Two flows:
- * REQ:  f12.read_fd = socket (f12.write_fd = -1: requests go to our parser)
- * RESP: f21.write_fd = socket, f21.read_fd = file being sent, or -1
- *       (it's never polled: regular files can't be, it's sendfile()'s source.
- *       Future CGI relay: f12.write_fd = CGI's stdin, f21.read_fd = CGI's stdout)
- * The conn owns the fds: ioloop_flow_drop_read_fd(c, RESP) closes the file,
+ * f12.read_fd = socket (f12.write_fd = -1: requests go to our parser)
+ * f21.write_fd = socket, f21.read_fd = file being sent, or -1
+ * (it's never polled: regular files can't be, it's sendfile()'s source.
+ * Future CGI relay: f12.write_fd = CGI's stdin, f21.read_fd = CGI's stdout)
+ * The conn owns the fds: ioloop_flow21_drop_read_fd(c) closes the file,
  * conn_close_fds_remove_and_free() closes everything.
- * One timer (REQ flow's): idle timeout, re-armed on progress in either direction.
+ * One timer (12 flow's): idle timeout, re-armed on progress in either direction.
  */
-enum {
-	REQ  = IOLOOP_FLOW12,
-	RESP = IOLOOP_FLOW21,
-};
 typedef struct http_conn {
 	STRUCT_CONNECTION
 	smallint state;
@@ -262,7 +258,7 @@ typedef struct http_conn {
 /* Progress was made: restart idle timer */
 static void refresh_deadline(http_conn_t *c)
 {
-	ioloop_set_timer(c, REQ, G.timeout_us);
+	ioloop_set_timer12(c, G.timeout_us);
 }
 
 static void resume_accepting(void);
@@ -372,7 +368,7 @@ static void start_response(http_conn_t *c, int status, const char *mime,
 
 static void send_error(http_conn_t *c, int status)
 {
-	ioloop_flow_drop_read_fd(c, RESP); /* no file to send (NOP if none) */
+	ioloop_flow21_drop_read_fd(c); /* no file to send (NOP if none) */
 	start_response(c, status, /*mime*/ NULL, /*len*/ 0, /*extra_hdr*/ "");
 }
 
@@ -628,7 +624,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	}
 	if (!mime)
 		mime = get_mime_type(url);
-	c->f21.read_fd = fd; /* RESP flow's source */
+	c->f21.read_fd = fd; /* 21 flow's source */
 //TODO: FEATURE_UHTTPD_FAST? More aggressive readahead: later sendfile() calls
 //are more likely to find data in page cache, block on disk reads less often:
 //	posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -660,7 +656,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	 : (if_mod_since && strcmp(if_mod_since, lastmod) == 0)
 	) {
 		/* 304: "your copy is current", headers only */
-		ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
+		ioloop_flow21_drop_read_fd(c); /* closes fd */
 		start_response(c, ST_NOT_MODIFIED, NULL, 0, xhdr);
 		return;
 	}
@@ -691,12 +687,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				first, last, st.st_size);
 	}
 	if (head) /* No body: without a file to send, only headers are sent */
-		ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
+		ioloop_flow21_drop_read_fd(c); /* closes fd */
 	start_response(c, status, mime, c->file_end - c->file_ofs, xhdr);
 	return;
 
  unsatisfiable:
-	ioloop_flow_drop_read_fd(c, RESP); /* closes fd */
+	ioloop_flow21_drop_read_fd(c); /* closes fd */
 	/* Content-Range: for 416, the actual file size */
 	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
 	start_response(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
@@ -739,7 +735,7 @@ static int try_start_request(http_conn_t *c)
 /* Returns < 0 if c is freed */
 static int response_done(http_conn_t *c)
 {
-	ioloop_flow_drop_read_fd(c, RESP); /* closes the file (NOP if none) */
+	ioloop_flow21_drop_read_fd(c); /* closes the file (NOP if none) */
 	if (!c->persistent) {
 		// On some errors, we stop reading pipelined requests, but they might be already buffered.
 		// Must drain the data already received, or else close() will send a RST, not FIN.
@@ -759,7 +755,7 @@ static int response_done(http_conn_t *c)
 	}
 	c->state = CS_READ_REQ;
 	/* Idle between requests: -k timeout (any progress switches back to -T) */
-	ioloop_set_timer(c, REQ, G.idle_us);
+	ioloop_set_timer12(c, G.idle_us);
 	return 0;
 }
 
@@ -839,16 +835,16 @@ static int http_write(void *this)
 
 		if (c->state == CS_READ_REQ && !try_start_request(c)) {
 			/* Need more request data */
-			ioloop_want_write(c, RESP, 0);
-			ioloop_want_read(c, REQ, 1);
+			ioloop_want_write21(c, 0);
+			ioloop_want_read12(c, 1);
 			return 0;
 		}
 		r = send_response(c);
 		if (r <= 0) {
 			if (r == 0) {
 				/* Not reading while responding: backpressure vs pipelining */
-				ioloop_want_read(c, REQ, 0);
-				ioloop_want_write(c, RESP, 1);
+				ioloop_want_read12(c, 0);
+				ioloop_want_write21(c, 1);
 			}
 			return r;
 		}
@@ -870,7 +866,7 @@ static int http_read(void *this)
 	if (n <= 0) {
 		if (n < 0 && errno == EAGAIN) {
 			/* (needed if called from accept_new_client(), else a NOP) */
-			ioloop_want_read(c, REQ, 1);
+			ioloop_want_read12(c, 1);
 			return 0;
 		}
 		/* EOF or error from client */
@@ -900,7 +896,7 @@ typedef struct accept_conn {
  */
 static int retry_accepting(void *this)
 {
-	ioloop_want_read(this, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
+	ioloop_want_read12(this, 2); /* 2: wake only one worker */
 	return 0;
 }
 
@@ -977,7 +973,7 @@ static int evict_one(void)
 			: victim->rdlen ? "slow" : "idle"
 		);
 	victim->evicted = 1;
-	ioloop_set_timer(victim, REQ, 0);
+	ioloop_set_timer12(victim, 0);
 	return 1;
 }
 
@@ -992,8 +988,8 @@ static void pause_accepting(void)
 		bb_simple_error_msg("full, not accepting");
 	G.accepting_paused = 1;
 	for (a = G.accept_conns; a; a = a->next_accept_conn) {
-		ioloop_want_read(a, IOLOOP_FLOW12, 0);
-		ioloop_set_timer(a, IOLOOP_FLOW12, ACCEPT_FULL_RETRY_MS * 1000);
+		ioloop_want_read12(a, 0);
+		ioloop_set_timer12(a, ACCEPT_FULL_RETRY_MS * 1000);
 	}
 }
 
@@ -1003,7 +999,7 @@ static void resume_accepting(void)
 
 	G.accepting_paused = 0;
 	for (a = G.accept_conns; a; a = a->next_accept_conn)
-		ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
+		ioloop_want_read12(a, 2); /* 2: wake only one worker */
 }
 
 static int accept_new_client(void *this)
@@ -1076,8 +1072,8 @@ static int accept_new_client(void *this)
 	c->f12.read    = http_read;
 	c->f12.timeout = http_timeout;
 	c->f21.write   = http_write;
-	c->f12.read_fd  = fd; /* REQ: read requests from socket */
-	c->f21.write_fd = fd; /* RESP: write responses to socket */
+	c->f12.read_fd  = fd; /* 12: read requests from socket */
+	c->f21.write_fd = fd; /* 21: write responses to socket */
 	//c->peer = peer;
 	if (G.verbose) {
 		char *s = xmalloc_sockaddr2dotted(&peer.u.sa);
@@ -1106,8 +1102,8 @@ static int accept_new_client(void *this)
 
  backoff:
 	/* Stop polling the listening socket for a while */
-	ioloop_want_read(a, IOLOOP_FLOW12, 0);
-	ioloop_set_timer(a, IOLOOP_FLOW12, ACCEPT_BACKOFF_MS * 1000);
+	ioloop_want_read12(a, 0);
+	ioloop_set_timer12(a, ACCEPT_BACKOFF_MS * 1000);
 	return 0;
 }
 
@@ -1195,7 +1191,7 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	 * Nonblocking: workers that lose the accept() race get EAGAIN.
 	 * Thundering herd problem: with select(), every worker sleeping
 	 * in it wakes up on each new connection, all but one get EAGAIN
-	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read(..., 2)
+	 * from accept(). With FEATURE_IOLOOP_EPOLL, ioloop_want_read12(..., 2)
 	 * uses EPOLLEXCLUSIVE: only one worker is woken up.
 	 */
 //TODO: backlog of 64 might need increasing (bursts of new conns, many workers?),
@@ -1432,7 +1428,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 
 	/* Only accept conns exist yet: start polling their listening sockets */
 	for (a = G.accept_conns; a; a = a->next_accept_conn)
-		ioloop_want_read(a, IOLOOP_FLOW12, 2); /* 2: wake only one worker */
+		ioloop_want_read12(a, 2); /* 2: wake only one worker */
 
 	/* Never returns: accept conns are never removed */
 	ioloop_run(&G.io);

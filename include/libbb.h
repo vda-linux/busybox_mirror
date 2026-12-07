@@ -766,10 +766,6 @@ typedef struct ioloop_state {
 typedef struct ioloop_flow {
 	STRUCT_FLOW
 } ioloop_flow_t;
-enum {
-	IOLOOP_FLOW12 = 0,
-	IOLOOP_FLOW21 = 1,
-};
 
 /* The list of conns is doubly-linked: ioloop_remove_conn() is O(1)
  * (matters for servers with many short-lived conns).
@@ -820,26 +816,33 @@ void FAST_FUNC ioloop_insert_conn(ioloop_state_t *io, connection_t *conn);
 void FAST_FUNC ioloop_remove_conn(ioloop_state_t *io, connection_t *conn);
 /* "conn" parameters are void*, like "this" in callbacks:
  * user conn types (which start with STRUCT_CONNECTION) need no casts.
- * flow is IOLOOP_FLOW12 or IOLOOP_FLOW21.
  */
 /* on: 0 - stop polling, 1 - poll.
  * want_read(on=2): poll, and if several processes poll this fd, wake only one
  * (EPOLLEXCLUSIVE with FEATURE_IOLOOP_EPOLL, else same as 1). For listening
  * sockets shared by worker processes. Such fd can't be polled for writing.
  */
-void FAST_FUNC ioloop_want_read(void *conn, int flow, int on);
-void FAST_FUNC ioloop_want_write(void *conn, int flow, int on);
-void FAST_FUNC ioloop_set_timer(void *conn, int flow, unsigned usec);
+void FAST_FUNC ioloop_want_read12(void *conn, int on);
+void FAST_FUNC ioloop_want_read21(void *conn, int on);
+void FAST_FUNC ioloop_want_write12(void *conn, int on);
+void FAST_FUNC ioloop_want_write21(void *conn, int on);
+void FAST_FUNC ioloop_set_timer12(void *conn, unsigned usec);
+void FAST_FUNC ioloop_set_timer21(void *conn, unsigned usec);
 /* The flow is done with its read_fd / write_fd: stop polling it,
  * close it unless the other flow still uses it, set it to -1.
  * Returns 1 if the conn has no fds left (caller may remove+free it).
  */
-int FAST_FUNC ioloop_flow_drop_read_fd(void *conn, int flow);
-int FAST_FUNC ioloop_flow_drop_write_fd(void *conn, int flow);
-int FAST_FUNC ioloop_flow_drop_fds(void *conn, int flow);
+int FAST_FUNC ioloop_flow12_drop_read_fd(void *conn);
+int FAST_FUNC ioloop_flow21_drop_read_fd(void *conn);
+int FAST_FUNC ioloop_flow12_drop_write_fd(void *conn);
+int FAST_FUNC ioloop_flow21_drop_write_fd(void *conn);
+int FAST_FUNC ioloop_flow12_drop_fds(void *conn);
+int FAST_FUNC ioloop_flow21_drop_fds(void *conn);
 /* Same, but the fd is not owned by the conn (e.g. stdin/stdout): don't close it */
-int FAST_FUNC ioloop_flow_forget_read_fd(void *conn, int flow);
-int FAST_FUNC ioloop_flow_forget_write_fd(void *conn, int flow);
+int FAST_FUNC ioloop_flow12_forget_read_fd(void *conn);
+int FAST_FUNC ioloop_flow21_forget_read_fd(void *conn);
+int FAST_FUNC ioloop_flow12_forget_write_fd(void *conn);
+int FAST_FUNC ioloop_flow21_forget_write_fd(void *conn);
 /* Constant for -T SECONDS option parsing: cap the value to be less that this: */
 #define IOLOOP_TIMER_MAX_SEC (int)(INT_MAX / 1000000 - 1)
 enum {
