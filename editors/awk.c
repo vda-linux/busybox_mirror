@@ -2829,23 +2829,23 @@ static int awk_sub(node *rn, const char *repl, int nm, var *src, var *dest /*,in
 // https://www.gnu.org/software/gawk/manual/html_node/Gory-Details.html
 // Table 9.2: gawk rules for sub() and backslash:
 // You type	sub() sees	sub() generates
-//     \\q	  \q		A literal ‘\q’      <<-- THIS IS DIFFERENT
+//     \\q	  \q		A literal '\q'      <<-- THIS IS DIFFERENT
 //       &	   &		The matched text
-//     \\&	  \&		A literal ‘&’
-//    \\\\	  \\		Two literal ‘\’s    <<-- THIS IS DIFFERENT
-//   \\\\&	 \\&		A literal ‘\’, then the matched text
-// \\\\\\&	\\\&		A literal ‘\&’
-// \\\\\\q	\\\q		Two literal ‘\’s and literal ‘\q’ <<-- THIS IS DIFFERENT
+//     \\&	  \&		A literal '&'
+//    \\\\	  \\		Two literal '\'s    <<-- THIS IS DIFFERENT
+//   \\\\&	 \\&		A literal '\', then the matched text
+// \\\\\\&	\\\&		A literal '\&'
+// \\\\\\q	\\\q		Two literal '\'s and literal '\q' <<-- THIS IS DIFFERENT
 // (^^^ non-POSIX special-casing of two backslashes by gawk)
 // Table 9.4: Escape sequence processing for gensub():
 // You type	gensub() sees	gensub() generates
-//     \\q	  \q		A literal ‘q’       <<-- THIS IS DIFFERENT
+//     \\q	  \q		A literal 'q'       <<-- THIS IS DIFFERENT
 //       &	   &		The matched text
-//     \\&	  \&		A literal ‘&’
-//    \\\\	  \\		A literal ‘\’       <<-- THIS IS DIFFERENT
-//   \\\\&	 \\&		A literal ‘\’, then the matched text
-// \\\\\\&	\\\&		A literal ‘\&’
-// \\\\\\q	\\\q		A literal ‘\’ and literal ‘q’     <<-- THIS IS DIFFERENT
+//     \\&	  \&		A literal '&'
+//    \\\\	  \\		A literal '\'       <<-- THIS IS DIFFERENT
+//   \\\\&	 \\&		A literal '\', then the matched text
+// \\\\\\&	\\\&		A literal '\&'
+// \\\\\\q	\\\q		A literal '\' and literal 'q'     <<-- THIS IS DIFFERENT
 				char c;
 				unsigned bslash = 0;
 				while ((c = *s++) == '\\' && *s) {

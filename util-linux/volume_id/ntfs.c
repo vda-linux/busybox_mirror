@@ -78,7 +78,7 @@ struct master_file_table_record {
 	// * Writes the record.
 	// When reading, NTFS checks that each sector ends with the expected USN (usa[0]).
 	// If they all match, it restores the original two bytes from the usa[1..n];
-	// if one doesn’t, the record is treated as damaged / incompletely written.
+	// if one doesn't, the record is treated as damaged / incompletely written.
 } PACKED;
 
 struct file_attribute {

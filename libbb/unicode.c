@@ -392,14 +392,14 @@ static int in_uint16_table(unsigned ucs, const uint16_t *table, unsigned max)
 
 /* Assigned Unicode character ranges:
  * Plane Range
- * 0       0000–FFFF   Basic Multilingual Plane
- * 1      10000–1FFFF  Supplementary Multilingual Plane
- * 2      20000–2FFFF  Supplementary Ideographic Plane
+ * 0       0000-FFFF   Basic Multilingual Plane
+ * 1      10000-1FFFF  Supplementary Multilingual Plane
+ * 2      20000-2FFFF  Supplementary Ideographic Plane
  * 3      30000-3FFFF  Tertiary Ideographic Plane (no chars assigned yet)
- * 4-13   40000–DFFFF  currently unassigned
- * 14     E0000–EFFFF  Supplementary Special-purpose Plane
- * 15     F0000–FFFFF  Supplementary Private Use Area-A
- * 16    100000–10FFFF Supplementary Private Use Area-B
+ * 4-13   40000-DFFFF  currently unassigned
+ * 14     E0000-EFFFF  Supplementary Special-purpose Plane
+ * 15     F0000-FFFFF  Supplementary Private Use Area-A
+ * 16    100000-10FFFF Supplementary Private Use Area-B
  *
  * "Supplementary Special-purpose Plane currently contains non-graphical
  * characters in two blocks of 128 and 240 characters. The first block

@@ -253,7 +253,7 @@
 // receives the map lines on standard input, and must print the mapped logical name.
 //
 // For example, the configuration might contain:
-//￼
+//
 //mapping en*
 //	script /usr/local/sbin/select-network
 //	map HOME

@@ -1,0 +1,8 @@
+#!/bin/sh
+export LC_ALL=C
+
+find . -type f \( -name '*.c' -o -name '*.h' \) -exec awk '
+  /[\001-\010\013-\037\177-\377]/ {
+    printf "%s:%d:%s\n", FILENAME, FNR, $0
+  }
+' {} + 2>&1 | tee -- "$0.out"

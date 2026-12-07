@@ -2373,7 +2373,7 @@ int mount_main(int argc UNUSED_PARAM, char **argv)
 		) {
 			bb_simple_error_msg_and_die(bb_msg_you_must_be_root);
 //TODO: from "man mount":
-// Since util-linux 2.35, mount does not exit when user permissions are inadequate according to libmount’s internal security rules.
+// Since util-linux 2.35, mount does not exit when user permissions are inadequate according to libmount's internal security rules.
 // Instead, it drops suid permissions and continues as regular non-root user. This behavior supports
 // use-cases where root permissions are not necessary (e.g., fuse filesystems, user namespaces, etc).
 		}
