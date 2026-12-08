@@ -34,9 +34,9 @@ export PATH="$PWD/bin:$PATH"
 
 # Startup: two servers, default index list and -I list
 mkdir http
-uhttpd -f -v -h http -p local:default.socket >default.log 2>&1 &
+uhttpd -f -v -D -h http -p local:default.socket >default.log 2>&1 &
 UHPID1=$!
-uhttpd -f -v -h http -p local:custom.socket -I home.txt -I index.html >custom.log 2>&1 &
+uhttpd -f -v -D -h http -p local:custom.socket -I home.txt -I index.html >custom.log 2>&1 &
 UHPID2=$!
 trap 'kill $UHPID1 $UHPID2 2>/dev/null' EXIT
 sleep 0.1

@@ -28,7 +28,7 @@
 //    -b string       Use given charset for directory listings, default to UTF-8
 //+   -I string       Use given filename as index for directories, multiple allowed
 //    -S              Do not follow symbolic links outside of the docroot
-//    -D              Do not allow directory listings, send 403 instead
+//+   -D              Do not allow directory listings, send 403 instead
 //    -R              Enable RFC1918 filter
 //    -n count        Maximum allowed number of concurrent script requests
 //+   -N count        Maximum allowed number of concurrent connections
@@ -55,7 +55,7 @@
 //">": busybox httpd compatible, "+": implemented in our clone
 
 //usage:#define uhttpd_trivial_usage
-//usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-N MAX] [-T SEC] [-k SEC] [-A SEC] [-x PREFIX] [-t SEC]"
+//usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-x PREFIX] [-N MAXCONN] [-T|k|A|t SEC]"
 //usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
@@ -66,10 +66,10 @@
 //usage:     "\n	-I INDEX	Index file for directories (default index.html)"
 //usage:     "\n	-N MAX		Max connections (default: as many as fd limit allows)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
-//usage:     "\n	-k SEC		Timeout between requests (default 20, 0: close after response)"
+//usage:     "\n	-k SEC		Timeout between requests (default 20, 0: single request per connect)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
-//usage:     "\n	-x PREFIX	CGI URL prefix (default /cgi-bin)"
 //usage:     "\n	-t SEC		CGI timeout (default 60, 0: off)"
+//usage:     "\n	-x PREFIX	CGI URL prefix (default /cgi-bin)"
 //usage:	IF_LONG_OPTS(
 //usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
 //usage:	)
@@ -126,6 +126,14 @@
  * - absolute limits (e.g. on total header time) are not needed: an attack
  *   which doesn't exhaust the limit does not prevent serving others;
  * - accept() failing with ENFILE etc does not cause a busy loop.
+ * - xmalloc: we accept the possibility of dying on malloc failure
+ *   (many libbb functions can do this too).
+ *   If workers > 1, the OOMed worker is replaced by a fresh one by
+ *   the main waitpid() loop.
+ *
+ * Directories without an index file get a generated listing:
+ * a forked child writes it to a pipe, the conn relays it like a
+ * CGI's stdout (uhttpd_dirlist.c, #included).
  *
  * TODO (in rough order): -n max concurrent CGIs (503),
  * chunked responses (keep-alive for CGIs without Content-Length),
@@ -136,6 +144,7 @@
 #include <linux/sockios.h> /* SIOCOUTQ */
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
+#include <sys/syscall.h> /* dirlist needs this */
 
 #define DEBUG 0
 
@@ -144,6 +153,8 @@
 #else
 # define dbg(...) ((void)0)
 #endif
+
+#include "uhttpd_dirlist.c"
 
 // All this just to optimize matching "GET "/"HEAD"/etc:
 enum {
@@ -266,18 +277,20 @@ struct globals {
 #define STRNCASECMP(a, str) strncasecmp((a), (str), sizeof(str)-1)
 
 enum {
-	f_opt_foreground,
-	h_opt_home_httpd,
-	p_opt_port      ,
-	v_opt_verbose   ,
-	x_opt_cgi       ,
-	t_opt_cgi_timeout,
+	f_opt_foreground, // f
+	h_opt_home_httpd, // h
+	p_opt_port      , // p
+	v_opt_verbose   , // v
+	T_opt_net_tmout , // T
+	k_opt_idle_tmout, // k
+	A_opt_keepaive  , // A
+	I_opt_indexname , // I
+	N_opt_maxconn   , // N
+	x_opt_cgi_pfx   , // x
+	t_opt_cgt_tmout , // t
+	D_opt_no_dirlist, // D
 	OPT_FOREGROUND  = 1 << f_opt_foreground,
-	OPT_HOME_HTTPD  = 1 << h_opt_home_httpd,
-	OPT_PORT        = 1 << p_opt_port,
-	OPT_VERBOSE     = 1 << v_opt_verbose,
-	OPT_CGI_PREFIX  = 1 << x_opt_cgi,
-	OPT_CGI_TIMEOUT = 1 << t_opt_cgi_timeout,
+	OPT_NO_DIRLIST  = 1 << D_opt_no_dirlist,
 };
 
 /*
@@ -795,8 +808,9 @@ static char **cgi_setup_env(http_conn_t *c,
 	unsigned i;
 
 	nhdr = 0;
-	while (environ[nhdr] != NULL)
-		nhdr++;
+	if (environ) // yes, environ can be NULL!
+		while (environ[nhdr] != NULL)
+			nhdr++;
 
 	/* Request header lines sit in c->rdbuf[] right after the request
 	 * line ("METHOD\0url\0ver\0..."), NUL-terminated by get_line().
@@ -819,10 +833,17 @@ static char **cgi_setup_env(http_conn_t *c,
 		}
 	}
 
+// TODO: we can have a fixed, one per worker (not per conn) temporary envvar buffer
+// instead of doing malloc/free. We can limit the number of envvars:
+// if we see pathological request headers a-la
+//:\n
+//B:\n
+//C:\n
+// we can detect this by seeing that header count is too large,
+// and do not process excess lines, or refuse the entire request altogether.
+
 	nhdr += 16; /* space for non-header-derived envvars (see counts in comments below) */
-	envp = malloc(nhdr * sizeof(envp[0]) + REQ_BUFSIZE + 1024);
-	if (!envp)
-		return NULL;
+	envp = xmalloc(nhdr * sizeof(envp[0]) + REQ_BUFSIZE + 1024);
 	p = (char*)(envp + nhdr);
 	e = envp;
 #define ENVV(...) do { *e++ = p; p += 1 + sprintf(p, __VA_ARGS__); } while (0)
@@ -896,8 +917,9 @@ static char **cgi_setup_env(http_conn_t *c,
 		}
 	}
 	/* The rest of our environment (PATH etc) */
-	for (i = 0; environ[i] != NULL; i++)
-		*e++ = environ[i];
+	if (environ)
+		for (i = 0; environ[i] != NULL; i++)
+			*e++ = environ[i];
 	*e = NULL;
 	return envp;
 #undef ENVV
@@ -914,19 +936,28 @@ static int cgi_start(http_conn_t *c,
 		const char *query,
 		char *ver)
 {
-	char *argv[2];
+#if !BB_MMU
+	char appname[sizeof("uhttpd")];
+#endif
+	char *argv[2 + 2 * !BB_MMU];
 	char **envp;
 	int toCgi[2];   /* [0]: CGI's stdin, [1]: ours */
 	int fromCgi[2]; /* [0]: ours, [1]: CGI's stdout */
 	char *dir;
 	pid_t pid;
 
+	envp = NULL;
 	/* A conn can run several CGIs (keep-alive): reuse the buffer */
-	if (!c->cgi_outbuf)
-		c->cgi_outbuf = malloc(CGI_BUFSIZE);
-	envp = cgi_setup_env(c, script_name, path_info, query, ver);
-	if (!c->cgi_outbuf || !envp)
-		goto err;
+	if (!c->cgi_outbuf) {
+		c->cgi_outbuf = xmalloc(CGI_BUFSIZE);
+	}
+	if (ver) {
+		envp = cgi_setup_env(c, script_name, path_info, query, ver);
+		if (!envp)
+			goto err;
+	} /* else: we are going to create a dirlist child */
+#define dirfd ((int)(uintptr_t)query)
+
 	if (pipe(toCgi) != 0)
 		goto pipe_err;
 	if (pipe(fromCgi) != 0) {
@@ -942,25 +973,47 @@ static int cgi_start(http_conn_t *c,
 	 * Done here, not in the child: vfork shares memory, the child
 	 * must not write to it */
 	dir = strrchr(script_name, '/');
-	*dir = '\0';
-	argv[0] = dir + 1;
-	argv[1] = NULL;
+	if (envp) { // unless dirlist child...
+		*dir = '\0';
+		argv[0] = dir + 1;
+		argv[1] = NULL;
+		USE_FOR_MMU(pid = vfork();)
+	} USE_FOR_MMU(else pid = fork();)
+	// ^^^ The dirlist child (envp == NULL) can generate
+	// large listing and block on output pipe.
+	// With vfork this can trivially deadlock.
+	// On NOMMU we re-exec, vfork is fine (and the only possibility):
+	USE_FOR_NOMMU(pid = vfork();)
 
-	pid = vfork();
 	if (pid == 0) {
-		/* Child: only syscalls until execve. All our fds are
-		 * close-on-exec, except the two dup2'ed below
-		 * (dup2 clears the flag) */
+		// CGI child
 
 		/* NB: close _first_, then move fds! */
 		close(toCgi[1]);
 		close(fromCgi[0]);
 		xmove_fd(toCgi[0], 0);
 		xmove_fd(fromCgi[1], 1);
-		signal(SIGPIPE, SIG_DFL); /* ours is SIG_IGN, it would survive exec */
-		signal(SIGCHLD, SIG_DFL); /* ditto: CGIs expect to be able to wait */
-		alarm(G.cgi_timeout_sec); /* -t: a hung CGI dies of SIGALRM
-		 * (an alarm() call by the CGI itself replaces it) */
+
+		signal(SIGPIPE, SIG_DFL); // re-enable "die on broken pipes"
+		signal(SIGCHLD, SIG_DFL); // re-enable "children inform us when they terminate"
+		if (G.cgi_timeout_sec)
+			alarm(G.cgi_timeout_sec); // -t: a hung CGI dies of SIGALRM
+
+		if (!envp) { // dirlist?
+#if BB_MMU
+			print_dirlist_and_exit(dirfd, path_info);
+#else
+			// Re-exec ourselves as the dirlist generator
+			xmove_fd(dirfd, 0);
+// (1) undo "[PID]" suffix, (2) provide scratch argv[0] for re_exec() to do its bit magic
+			argv[0] = safe_strncpy(appname, applet_name, sizeof(appname));
+			argv[1] = (char*)""; /* the secret "dirlist child" marker */
+			argv[2] = (char*)path_info;
+			argv[3] = NULL;
+			re_exec(argv); /* NORETURN */
+#endif
+		}
+
 		if (dir != script_name /* "/cgi-bin/sub" */
 		 && chdir_or_warn(script_name + 1) != 0
 		) {
@@ -983,7 +1036,9 @@ static int cgi_start(http_conn_t *c,
 		 * on the parent's memory, which vfork shares with us */
 		_exit(127);
 	}
-	*dir = '/'; /* restore (for the log line below) */
+#undef dirfd
+	// Parent or fork failure
+	//free(envp); // WRONG, double-free! (see another free() at err:)
 	close(toCgi[0]);
 	close(fromCgi[1]);
 	if (pid < 0) {
@@ -992,10 +1047,13 @@ static int cgi_start(http_conn_t *c,
 		bb_simple_perror_msg("vfork");
 		goto err;
 	}
+	// Parent
 	free(envp);
 
-	if (G.verbose >= 2)
-		bb_error_msg("cgi: pid %d: %s", (int)pid, script_name);
+	if (G.verbose >= 2) {
+		*dir = '/';
+		bb_error_msg("cgi pid %d: %s", (int)pid, script_name);
+	}
 
 	c->f12.write    = cgi_write_stdin;
 	c->f21.read     = cgi_read;
@@ -1018,6 +1076,24 @@ static int cgi_start(http_conn_t *c,
 	c->persistent = 0;
 	send_error(c, ST_SERVICE_UNAVAILABLE);
 	return 0;
+}
+
+/* Generate a directory listing: a "mini-CGI" internal to us
+ * (old httpd needs /cgi-bin/index.cgi installed and configured
+ * for this; we just run the same code ourselves). It rides the
+ * CGI machinery _unmodified_: same fork, same pipes (including
+ * the stdin one, unused and pointless here), same relay.
+ */
+static int dirlist_start(http_conn_t *c, char *url, int dirfd)
+{
+	int rc = cgi_start(c,
+		url, // script_name
+		url, // path_info
+		(void*)(uintptr_t)dirfd, // query, horribly abused to pass a fd
+		NULL // ver == NULL: "please run dirlist"
+	);
+	close(dirfd); /* the child has its own copy */
+	return rc;
 }
 
 /* Parse a decimal number into *v (if s starts with a digit).
@@ -1099,6 +1175,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	struct stat st;
 	off_t first, last;
 	int fd, status;
+	int cgi_started;
 	smallint have_range = 0;
 	smallint have_transfer_encoding = 0;
 	smallint expect_continue = 0;
@@ -1106,6 +1183,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	char *if_mod_since = NULL;
 	char *if_range = NULL;
 	char lastmod[HTTP_DATE_BUFSIZE];
+//TODO: maybe move these largish buffers to G, to reduce stack usage and generate smaller code
 	/* "mtime_sec-mtime_nsec-size", each in hex, quoted */
 	char etag[sizeof("\"--\"") + 2 * (sizeof(long long) * 2) + sizeof(long) * 2];
 	/* Last-Modified + ETag + (Accept-Ranges or Content-Range) headers.
@@ -1125,12 +1203,11 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 
 	/* Request line: "METHOD <url> HTTP/1.x".
 	 * get_line() NUL-terminates it: the method is the string
-	 * at c->rdbuf[0] from here on (the NUL at the space below
-	 * is never overwritten: all later NULs land past it) */
+	 * at c->rdbuf[0] from here on */
 	next_line = c->rdbuf;
 	url = get_line(&next_line);
 	if (MATCH_ALIGNED_4BYTES(c->rdbuf, 'G','E','T',' ')) {
-		/* most common */
+		/* GET: most common */
 		c->method = METHOD_GET;
 		url = c->rdbuf + 4;
 	} else if (MATCH_ALIGNED_4BYTES(c->rdbuf, 'H','E','A','D') && c->rdbuf[4] == ' ') {
@@ -1155,9 +1232,10 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	ver -= sizeof(" HTTP/1.1")-1; /* the version and the space before it */
 	if (ver < c->rdbuf)
 		goto bad;
-	if (strcmp(ver, " HTTP/1.1") == 0)
-		c->persistent = 1;
-	else if (strcmp(ver, " HTTP/1.0") != 0) {
+	if (strcmp(ver, " HTTP/1.1") == 0) {
+		if (G.idle_us != 0) /* not -k 0? */
+			c->persistent = 1;
+	} else if (strcmp(ver, " HTTP/1.0") != 0) {
 		status = ST_VERSION_NOT_SUPPORTED;
 		goto err;
 	}
@@ -1204,8 +1282,6 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			if_mod_since = skip_whitespace(line + sizeof("If-Modified-Since:")-1);
 		}
 	}
-	if (G.idle_us == 0) /* -k 0 */
-		c->persistent = 0;
 
 	/* URL */
 	/* Decode and canonicalize ("//", "/./", "/../" resolved).
@@ -1253,7 +1329,9 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		 && (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))
 		) {
 			url[-1] = '\0'; // NUL-terminate METHOD
-			if (cgi_start(c, url, path_info, query,	ver)) {
+			cgi_started = cgi_start(c, url, path_info, query, ver);
+ check_cgi_start:
+			if (cgi_started) {
 				/* CGI started */
 
 				/* The request (still at the start of rdbuf[]) is consumed:
@@ -1352,9 +1430,16 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			close(fd2);
 			fd2 = -1;
 		}
+		if (fd2 < 0) { // No index file?
+			if (option_mask32 & OPT_NO_DIRLIST) { // -D?
+				close(fd);
+				goto err;
+			}
+			// Generate a listing by a "private CGI"
+			cgi_started = dirlist_start(c, url, fd);
+			goto check_cgi_start;
+		}
 		close(fd);
-		if (fd2 < 0)
-			goto err;
 		fd = fd2;
 		mime = get_mime_type(l->data);
 	}
@@ -2131,11 +2216,18 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	setlocale(LC_TIME, "C");
 #endif
 
+	// NOMMU dirlist child: a re-execed copy of us
+	// (fd 0 = the directory, fd 1 = the output pipe).
+	// Secret parameter is argv[1] == "".
+	if (re_execed && argv[1] && !argv[1][0])
+		print_dirlist_and_exit(0, argv[2]);
+
+	// Accept and ignore not-option args (OpenWRT does the same)
 	G.home_httpd = ".";
 	G.cgi_prefix = "/cgi-bin";
 	G.cgi_timeout_sec = 60; /* same default as OpenWRT's uhttpd */
 	opt = getopt32long(argv, "^"
-			"fh:p:*vT:+k:+A:+I:*N:+x:t:+"
+			"fh:p:*vT:+k:+A:+I:*N:+x:t:+D"
 			"\0"
 			"vv" // -v counts
 			// We use long options for bbox-specific additions:
@@ -2156,6 +2248,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 #if 0 //option parsing debug
 	bb_error_msg("G.verbose:%d", G.verbose);
 	bb_error_msg("nworkers:%d", nworkers);
+	bb_error_msg("D?:%d", opt & OPT_NO_DIRLIST);
 	return 0;
 #endif
 	len = strlen(G.cgi_prefix);
