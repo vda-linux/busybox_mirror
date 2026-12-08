@@ -279,7 +279,7 @@ int main(int argc, char **argv)
 	 * 2: sequence of dir_list_t's as read by getdents (not an array - variable length items)
 	 * 3: output char buffer
 	 * Importantly, the mmap size is large, but mmap is NOT physically preallocated.
-	 * THis way, we'll use only three pages of data if there are not that many files
+	 * This way, we'll use only three pages of data if there are not that many files
 	 * (the rest of mapped regions will be left unmapped, since it is not accessed).
 	 */
 //TODO: add MAP_NORESERVE, MAP_UNINITIALIZED flags?

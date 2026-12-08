@@ -205,7 +205,7 @@ static void NORETURN print_dirlist_and_exit(int dirfd, const char *location)
 	 * 2: sequence of dir_list_t's as read by getdents (not an array - variable length items)
 	 * 3: output char buffer
 	 * Importantly, the mmap size is large, but mmap is NOT physically preallocated.
-	 * THis way, we'll use only three pages of data if there are not that many files
+	 * This way, we'll use only three pages of data if there are not that many files
 	 * (the rest of mapped regions will be left unmapped, since it is not accessed).
 	 */
 	buffer = mmap(NULL, 5*BUFFER_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);

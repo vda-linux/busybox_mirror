@@ -1130,7 +1130,7 @@ static int parse_range(const char *s, off_t *first, off_t *last)
 {
 	*first = *last = -1;
 	s = skip_whitespace(s);
-	if (strncasecmp(s, "bytes=", 6) != 0)
+	if (STRNCASECMP(s, "bytes=") != 0)
 		return 0;
 	s = parse_off(s + 6, first);
 	if (!s || *s != '-')
@@ -1253,17 +1253,19 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			/* (bodies are only read for CGI) */
 			if (c->content_length_from_peer >= 0)
 				goto bad; /* two Content-Length headers */
-			c->content_length_from_peer = BB_STRTOOFF(skip_whitespace(line + sizeof("Content-Length:")-1), NULL, 10);
+//why do we bother checking the above?
+			line = skip_whitespace(line + sizeof("Content-Length:")-1);
+			c->content_length_from_peer = BB_STRTOOFF(line, NULL, 10);
 			if (errno || c->content_length_from_peer < 0)
 				goto bad;
 		} else
 		if (STRNCASECMP(line, "Transfer-Encoding:") == 0) {
 			have_transfer_encoding = 1;
 		} else
-		if (STRNCASECMP(line, "Expect:") == 0
-		 && strcasecmp(skip_whitespace(line + sizeof("Expect:")-1), "100-continue") == 0
-		) {
-			expect_continue = 1;
+		if (STRNCASECMP(line, "Expect:") == 0) {
+			line = skip_whitespace(line + sizeof("Expect:")-1);
+			if (strcasecmp(line, "100-continue") == 0)
+				expect_continue = 1;
 		} else
 		/* Range: "send only these bytes" (resume, seeking): 206 */
 		if (STRNCASECMP(line, "Range:") == 0) {
@@ -1397,8 +1399,9 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	mime = NULL;
 	if (S_ISDIR(st.st_mode)) {
 		llist_t *l;
-		int fd2 = -1;
-		if (!last_char_is(url, '/')) {
+		int fd2;
+		char *last_slash = last_char_is(url, '/');
+		if (!last_slash) {
 			/* Redirect to "url/", or relative links in index.html
 			 * would resolve against the parent directory.
 			 * (Query string, if any, is dropped: we ignore it anyway)
@@ -1415,6 +1418,17 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			start_response(c, ST_MOVED_PERMANENTLY, NULL, 0, location);
 			return;
 		}
+		// Listing /cgi-bin/ is not allowed
+		// Very carefully make sure /cgi-bin/ and /cgi-bin match:
+		//bb_error_msg("'%s'=='%s' %d", G.cgi_prefix, url, G.cgi_prefix_len);
+		if (last_slash - url == G.cgi_prefix_len
+		 && strncmp(G.cgi_prefix, url, G.cgi_prefix_len) == 0
+		) {
+			//bb_simple_error_msg("FORBIDDEN");
+			close(fd);
+			status = ST_FORBIDDEN;
+			goto err;
+		}
 		/* Try index files in order, use the first regular file found */
 		status = ST_NOT_FOUND;
 		for (l = G.index_files; l; l = l->link) {
@@ -1426,19 +1440,18 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			}
 			fstat(fd2, &st);
 			if (S_ISREG(st.st_mode))
-				break;
+				goto found_index_file;
 			close(fd2);
-			fd2 = -1;
 		}
-		if (fd2 < 0) { // No index file?
-			if (option_mask32 & OPT_NO_DIRLIST) { // -D?
-				close(fd);
-				goto err;
-			}
-			// Generate a listing by a "private CGI"
-			cgi_started = dirlist_start(c, url, fd);
-			goto check_cgi_start;
+		// No index file
+		if (option_mask32 & OPT_NO_DIRLIST) { // -D?
+			close(fd);
+			goto err;
 		}
+		// Generate a listing by a "private CGI"
+		cgi_started = dirlist_start(c, url, fd);
+		goto check_cgi_start;
+ found_index_file:
 		close(fd);
 		fd = fd2;
 		mime = get_mime_type(l->data);
