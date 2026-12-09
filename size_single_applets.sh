@@ -7,6 +7,9 @@
 # CONFIG_EXTRA_CFLAGS="-m32"
 # CONFIG_EXTRA_LDFLAGS="-m32"
 
+# Run make_single_applets.sh before running this script:
+# busibox_APPLET binaries are expected to exist
+
 # The list of all applet config symbols
 test -f include/applets.h || { echo "No include/applets.h file"; exit 1; }
 apps="`

@@ -5,7 +5,7 @@
  * Licensed under GPLv2, see file LICENSE in this source tree.
  */
 //config:config UHTTPD
-//config:	bool "uhttpd (?? kb)"
+//config:	bool "uhttpd (26 kb)"
 //config:	default y
 //config:	help
 //config:	HTTP server.
@@ -177,6 +177,22 @@ enum {
 	HDR_BUFSIZE = 384,
 	/* "Sun, 06 Nov 1994 08:49:37 GMT" + NUL */
 	HTTP_DATE_BUFSIZE = 30,
+	// Performance tuning:
+	// TCP_NOTSENT_LOWAT size.
+	// Loopback testing (2 MB file, wrk -c128) did *not* detect a slowdown
+	// even with tiny TCP_NOTSENT_LOWAT values (1k), where the cost
+	// of extra wakeups should be most visible: it was even ~6% faster
+	// than without the limit (fewer spurious tail loss probe retransmits?
+	// not exceeding L2 cache size? (512k per core on the test CPU):
+	// 4k..256k: 20.4 GB/s, 512k: 20.0, 1M: 19.7, no limit: 19.2).
+	// 128k: modest, and fewer refills on real (high RTT) links.
+	KERNEL_WRITE_BUFSIZE = 128 * 1024,
+	LOWAT_SIZE = KERNEL_WRITE_BUFSIZE,
+	// sendfile chunk size.
+	//SENDFILE_SIZE = KERNEL_WRITE_BUFSIZE,
+	//^^^ 128K was ~5% slower than 1M in loopback testing
+	SENDFILE_SIZE = 1024 * 1024,
+
 	/* After accept() failed with ENFILE etc, don't retry for this long */
 	ACCEPT_BACKOFF_MS = 100,
 	/* Connection limit reached and no victim to evict: retry this often
@@ -337,6 +353,7 @@ typedef struct http_conn {
 	unsigned olen, osent;   /* response headers in obuf[] */
 	/* CGI only (cgi_outbuf == NULL: this conn never ran one) */
 	char *cgi_outbuf;       /* CGI output, malloc'd */
+//can we use obuf as cgi_outbuf?
 	unsigned cgi_outlen;    /* bytes in cgi_outbuf[] */
 	unsigned cgi_outsent;   /* of them, sent to the socket */
 	char obuf[HDR_BUFSIZE];
@@ -344,18 +361,18 @@ typedef struct http_conn {
 } http_conn_t;
 
 /* Progress was made: restart idle timer */
-static void refresh_deadline(http_conn_t *c)
+static void refresh_conn_close_deadline(http_conn_t *c)
 {
-	ioloop_set_timer12(c, G.timeout_us);
+	ioloop_set_timer12(c, G.timeout_us); // postpone conn close by -T SEC
 }
 
-static void resume_accepting(void);
+static void resume_all_listening_sockets(void);
 
 /* Frees c */
-static void close_conn(http_conn_t *c, int abort)
+static int close_conn_return_minus_1(http_conn_t *c, int rst)
 {
 	free(c->cgi_outbuf);
-	if (abort) {
+	if (rst) {
 		/* Send RST, discard unsent data. Plain close() would send FIN
 		 * and the kernel would keep trying to send buffered data
 		 * (orphaned socket), still pinning memory.
@@ -363,11 +380,12 @@ static void close_conn(http_conn_t *c, int abort)
 		static const struct linger l = { .l_onoff = 1, .l_linger = 0 };
 		setsockopt(c->f12.read_fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
 	}
-	dbg("close fd:%d abort:%d", c->f12.read_fd, abort);
+	dbg("close fd:%d RST:%d", c->f12.read_fd, rst);
 	conn_close_fds_remove_and_free((connection_t*)c); /* closes socket and file */
 	G.nconns--;
 	if (G.accepting_paused) /* we were full: not anymore, accept again */
-		resume_accepting();
+		resume_all_listening_sockets();
+	return -1; // our callers usually also return this, help them
 }
 
 static const char *get_mime_type(const char *path)
@@ -420,7 +438,7 @@ static void format_http_date(char *buf, time_t t)
 	strftime(buf, HTTP_DATE_BUFSIZE, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&t));
 }
 
-static void start_response(http_conn_t *c, int status, const char *mime,
+static void set_up_response_in_obuf(http_conn_t *c, int status, const char *mime,
 		off_t len, const char *extra_hdr)
 {
 	char date[HTTP_DATE_BUFSIZE];
@@ -452,13 +470,13 @@ static void start_response(http_conn_t *c, int status, const char *mime,
 	c->state = CS_SEND_HDRS;
 	c->response_start_sec = monotonic_sec();
 	c->response_sent = 0;
-	/* (Polling is set by http_write()) */
+	/* (Polling is set by http_send_to_net()) */
 }
 
-static void send_error(http_conn_t *c, int status)
+static void set_up_error_in_obuf(http_conn_t *c, int status)
 {
 	ioloop_flow21_drop_read_fd(c); /* no file to send (NOP if none) */
-	start_response(c, status, /*mime*/ NULL, /*len*/ 0, /*extra_hdr*/ "");
+	set_up_response_in_obuf(c, status, /*mime*/ NULL, /*len*/ 0, /*extra_hdr*/ "");
 }
 
 //TODO: reject raw (unencoded) control chars (other than CR, LF, TAB)
@@ -496,12 +514,11 @@ static char *get_line(char **pp)
 		bb_error_msg("H:'%s'", s);
 	return s;
 }
-
 /*
  * CGI
  */
-static int response_done(http_conn_t *c);
-static int http_write(void *this);
+static int close_conn_or_switch_to_reading_next_req(http_conn_t *c);
+static int http_send_to_net(void *this);
 
 /* Does this (decoded) URL fall under the CGI prefix (-x)? */
 static int url_is_cgi(const char *url)
@@ -514,7 +531,7 @@ static int url_is_cgi(const char *url)
 }
 
 /* Set polling for a conn running a CGI, from its current state */
-static void cgi_set_want(http_conn_t *c)
+static int cgi_set_polling_return_0(http_conn_t *c)
 {
 	/* Request body: socket -> CGI stdin. Stop reading when rdbuf[]
 	 * is full (CGI is not consuming it: backpressure) or the whole
@@ -531,6 +548,7 @@ static void cgi_set_want(http_conn_t *c)
 			&& c->cgi_outlen < CGI_BUFSIZE);
 	ioloop_want_write21(c, c->osent < c->olen
 			|| c->cgi_outsent < c->cgi_outlen);
+	return 0;
 }
 
 /* rdbuf[] -> CGI's stdin (the request body), with backpressure */
@@ -542,57 +560,61 @@ static int cgi_write_stdin(void *this)
 	if (c->rdlen != 0 && c->content_length_from_peer > 0) {
 		unsigned len = c->rdlen;
 
-		/* rdbuf[] may also hold a pipelined request behind the body */
+		// rdbuf[] may also hold a pipelined request behind the body
 		if (len > c->content_length_from_peer)
 			len = c->content_length_from_peer;
-		n = write(c->f12.write_fd, c->rdbuf, len);
+		n = safe_write(c->f12.write_fd, c->rdbuf, len);
 		if (n < 0) {
 			if (errno == EAGAIN)
 				goto set_polling;
-			/* EPIPE: the CGI is gone (or never reads its stdin):
-			 * stop feeding it, the response may still come.
-			 * Drop the body, keep a pipelined request if any */
-			c->rdlen -= len;
-			memmove(c->rdbuf, c->rdbuf + len, c->rdlen);
-			c->content_length_from_peer = 0;
-		} else {
-			c->rdlen -= n;
-			memmove(c->rdbuf, c->rdbuf + n, c->rdlen);
-			c->content_length_from_peer -= n;
-			refresh_deadline(c);
+			// EPIPE: the CGI has closed its stdin.
+			// The CGI may still be alive and generate output.
+			// Drop the data we tried to write to CGI.
+			n = len;
 		}
+		c->content_length_from_peer -= n;
+		c->rdlen -= n;
+		memmove(c->rdbuf, c->rdbuf + n, c->rdlen);
+		// If rdlen is nonzero yet:
+		//  content_length_from_peer is zero,
+		//  rdbuf[] now holds next pipelined request.
+		// If rdlen become zero:
+		//  rdbuf[] is empty.
+		//  If content_length_from_peer is NOT zero,
+		//  there is still data for CGI not yet read from network!
+		refresh_conn_close_deadline(c);
+//TODO: do we really drop conns after -T SEC even if they are for CGI, not for a file?
 	}
 	if (c->content_length_from_peer <= 0 && c->f12.write_fd >= 0) {
-		/* The body is fully forwarded (or there is none):
-		 * the CGI sees EOF on its stdin */
+		// The body is fully forwarded (or there is none):
+		// the CGI sees EOF on its stdin
 		ioloop_flow12_drop_write_fd(c);
 	}
  set_polling:
-	cgi_set_want(c);
-	return 0;
+	return cgi_set_polling_return_0(c); // 0
 }
 
 /* Send the CGI response: our head (obuf[]) then the CGI's output.
  * Returns 1: all sent, 0: wait until the socket is writable, < 0: c is freed.
  */
-static int cgi_send(http_conn_t *c)
+static int cgi_send_to_net(http_conn_t *c)
 {
-	ssize_t n;
+	int to_send;
+	int n;
 
-	if (c->osent < c->olen) {
+	to_send = c->olen - c->osent;
+	if (to_send > 0) {
 		/* MSG_MORE: our line(s) and the start of the CGI's output
 		 * in one segment (only if some is already buffered: else
 		 * the head could be held back for a slow-to-start CGI) */
 		int more = (c->cgi_outsent < c->cgi_outlen) ? MSG_MORE : 0;
-
-		n = send(c->f21.write_fd, c->obuf + c->osent, c->olen - c->osent,
-				more | MSG_NOSIGNAL);
+		n = send(c->f21.write_fd, c->obuf + c->osent, to_send, more);
 		if (n < 0) {
 			if (errno == EAGAIN)
 				goto wait;
 			goto abort;
 		}
-		refresh_deadline(c);
+		refresh_conn_close_deadline(c);
 		c->response_sent += n;
 		c->osent += n;
 		if (c->osent < c->olen)
@@ -605,15 +627,15 @@ static int cgi_send(http_conn_t *c)
 			return 1;
 		goto wait;
 	}
-	if (c->cgi_outsent < c->cgi_outlen) {
-		n = send(c->f21.write_fd, c->cgi_outbuf + c->cgi_outsent,
-				c->cgi_outlen - c->cgi_outsent, MSG_NOSIGNAL);
+	to_send = c->cgi_outlen - c->cgi_outsent;
+	if (to_send) {
+		n = safe_write(c->f21.write_fd, c->cgi_outbuf + c->cgi_outsent, to_send);
 		if (n < 0) {
 			if (errno == EAGAIN)
 				goto wait;
 			goto abort;
 		}
-		refresh_deadline(c);
+		refresh_conn_close_deadline(c);
 		c->response_sent += n;
 		c->cgi_outsent += n;
 		if (c->cgi_outsent < c->cgi_outlen)
@@ -621,14 +643,13 @@ static int cgi_send(http_conn_t *c)
 		c->cgi_outsent = c->cgi_outlen = 0;
 		if (c->f21.read_fd < 0)
 			return 1; /* EOF was seen: response is complete */
+//isn't this wrong? the CGI may still be generating output
 	}
 	/* More CGI output may still come */
  wait:
-	cgi_set_want(c);
-	return 0;
+	return cgi_set_polling_return_0(c); // 0
  abort:
-	close_conn(c, 1);
-	return -1;
+	return close_conn_return_minus_1(c, /*RST:*/ 1); // -1
 }
 
 /* cgi_outbuf[0..hdrlen) is the CGI's header block (terminated by an
@@ -717,18 +738,20 @@ static void cgi_parse_headers(http_conn_t *c, unsigned hdrlen)
 }
 
 /* The CGI failed before producing a complete header block */
-static void cgi_failed(http_conn_t *c)
+static int cgi_send_BAD_GATEWAY_to_net(http_conn_t *c)
 {
 	free(c->cgi_outbuf);
 	c->cgi_outbuf = NULL;
 	c->persistent = 0;
-	send_error(c, ST_BAD_GATEWAY);
+	set_up_error_in_obuf(c, ST_BAD_GATEWAY);
+	return http_send_to_net(c); // 0 or -1
 }
 
-/* CGI's stdout -> cgi_outbuf[]. Returns < 0 if c is freed */
-static int cgi_read(void *this)
+/* CGI's stdout -> cgi_outbuf[]. Returns < 0 if c is closed and freed */
+static int cgi_read_stdout(void *this)
 {
 	http_conn_t *c = this;
+	int rc;
 	ssize_t n;
 
 	n = safe_read(c->f21.read_fd,
@@ -740,51 +763,38 @@ static int cgi_read(void *this)
 		/* EOF or error: the CGI is done */
 		ioloop_flow21_drop_read_fd(c);
 		if (c->state == CS_CGI_HDRS) {
-			/* No complete header block: nothing to send.
-			 * (Also covers "CGI produced no output") */
-			cgi_failed(c);
-		} else
+			// No complete header block: nothing to send.
+			// (Also covers "CGI produced no output")
+			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
+		}
 		if (c->cgi_outsent == c->cgi_outlen) {
 			/* Response head was sent, the body is complete */
-			if (response_done(c) < 0)
-				return -1;
+			if ((rc = close_conn_or_switch_to_reading_next_req(c)) < 0)
+				return rc; // -1
 			/* Persistent: look for a pipelined next request */
-			if (http_write(c) < 0)
-				return -1;
-			return 0;
-		} else {
-			/* The rest of the response is still buffered:
-			 * cgi_send() finishes it, then response_done() */
-			cgi_set_want(c);
-			return 0;
+			return http_send_to_net(c); // 0 or -1
 		}
-		/* (cgi_failed() set up an error response: send it) */
-		if (http_write(c) < 0)
-			return -1;
-		return 0;
+		/* The rest of the response is still buffered:
+		 * cgi_send_to_net() finishes it, then close_conn_or_switch_to_reading_next_req() */
+		return cgi_set_polling_return_0(c); // 0
 	}
 	c->cgi_outlen += n;
-	refresh_deadline(c);
+	refresh_conn_close_deadline(c);
 	if (c->state == CS_CGI_HDRS) {
 		unsigned hdrlen = find_end_of_headers(c->cgi_outbuf, c->cgi_outlen);
 
 		if (hdrlen == 0) {
-			if (c->cgi_outlen == CGI_BUFSIZE) {
-				/* Header block does not fit: bail out */
-				cgi_failed(c);
-				if (http_write(c) < 0)
-					return -1;
-			} else
-				cgi_set_want(c);
-			return 0;
+			if (c->cgi_outlen != CGI_BUFSIZE) {
+				return cgi_set_polling_return_0(c); // 0
+			}
+			// Header block does not fit: bail out
+			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
 		cgi_parse_headers(c, hdrlen);
 	}
 	/* Send what we have (optimistic write).
 	 * (Can't be "all sent" here: the CGI's stdout is still open) */
-	if (cgi_send(c) < 0)
-		return -1;
-	return 0;
+	return cgi_send_to_net(c);
 }
 
 /* Build the environment for a CGI: a copy of ours, plus CGI-specific
@@ -1056,7 +1066,7 @@ static int cgi_start(http_conn_t *c,
 	}
 
 	c->f12.write    = cgi_write_stdin;
-	c->f21.read     = cgi_read;
+	c->f21.read     = cgi_read_stdout;
 	c->f12.write_fd = toCgi[1];
 	c->f21.read_fd  = fromCgi[0];
 	/* Make our pipe ends nonblocking */
@@ -1074,7 +1084,7 @@ static int cgi_start(http_conn_t *c,
 	free(c->cgi_outbuf);
 	c->cgi_outbuf = NULL;
 	c->persistent = 0;
-	send_error(c, ST_SERVICE_UNAVAILABLE);
+	set_up_error_in_obuf(c, ST_SERVICE_UNAVAILABLE);
 	return 0;
 }
 
@@ -1348,7 +1358,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 					/* Body bytes are already buffered: forward them now */
 					cgi_write_stdin(c);
 				}
-				cgi_set_want(c);
+				cgi_set_polling_return_0(c);
 
 				if (expect_continue && c->content_length_from_peer > 0) {
 					/* Interim response: the client waits for it
@@ -1357,11 +1367,9 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 					 * receiving the request), 25 bytes always fit.
 					 * (The result is ignored: a failure means the
 					 * client is gone, the final response or close
-					 * will handle it. SIGPIPE is SIG_IGN'd,
-					 * no MSG_NOSIGNAL needed) */
-					write(c->f21.write_fd,
-						"HTTP/1.1 100 Continue\r\n\r\n", 25);
-//TODO: do not send "Continue" part, just "100 " is enough? (the space *is* manatory!)
+					 * will handle it. */
+					safe_write(c->f21.write_fd,
+						"HTTP/1.1 100 \r\n\r\n", sizeof("HTTP/1.1 100 \r\n\r\n")-1);
 				}
 			}
 			return;
@@ -1415,7 +1423,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				goto not_found;
 			}
 			strcpy(p, "/\r\n");
-			start_response(c, ST_MOVED_PERMANENTLY, NULL, 0, location);
+			set_up_response_in_obuf(c, ST_MOVED_PERMANENTLY, NULL, 0, location);
 			return;
 		}
 		// Listing /cgi-bin/ is not allowed
@@ -1468,7 +1476,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 //are more likely to find data in page cache, block on disk reads less often:
 //	posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 	c->file_ofs = 0;
-//^^^it's too late for some scenarios?
+//^^^setting ofs=0 here too late for some scenarios?
 	c->file_end = st.st_size;
 
 	/* Validators: let clients check whether their cached copy is current.
@@ -1497,7 +1505,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	) {
 		/* 304: "your copy is current", headers only */
 		ioloop_flow21_drop_read_fd(c); /* closes fd */
-		start_response(c, ST_NOT_MODIFIED, NULL, 0, xhdr);
+		set_up_response_in_obuf(c, ST_NOT_MODIFIED, NULL, 0, xhdr);
 		return;
 	}
 	if (if_range && strcmp(if_range, etag) != 0 && strcmp(if_range, lastmod) != 0)
@@ -1530,14 +1538,14 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	}
 	if (c->method == METHOD_HEAD) /* no body: only headers are sent */
 		ioloop_flow21_drop_read_fd(c); /* closes fd */
-	start_response(c, status, mime, c->file_end - c->file_ofs, xhdr);
+	set_up_response_in_obuf(c, status, mime, c->file_end - c->file_ofs, xhdr);
 	return;
 
  unsatisfiable:
 	ioloop_flow21_drop_read_fd(c); /* closes fd */
 	/* Content-Range: for 416, the actual file size */
 	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
-	start_response(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
+	set_up_response_in_obuf(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
 	return;
 
  open_err:
@@ -1556,7 +1564,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	c->persistent = 0;
 	c->linger = 1; /* garbage may continue */
  err:
-	send_error(c, status);
+	set_up_error_in_obuf(c, status);
 }
 
 /* If rdbuf[] has a complete request, start responding to it.
@@ -1572,7 +1580,7 @@ static int try_start_request(http_conn_t *c)
 		c->persistent = 0;
 		c->linger = 1; /* client may still be sending headers */
 		c->rdlen = 0;
-		send_error(c, ST_HDRS_TOO_LARGE);
+		set_up_error_in_obuf(c, ST_HDRS_TOO_LARGE);
 		return 1;
 	}
 	handle_request(c, reqlen);
@@ -1587,8 +1595,8 @@ static int try_start_request(http_conn_t *c)
 	return 1;
 }
 
-/* Returns < 0 if c is freed */
-static int response_done(http_conn_t *c)
+/* Returns < 0 if c is closed and freed */
+static int close_conn_or_switch_to_reading_next_req(http_conn_t *c)
 {
 	ioloop_flow21_drop_read_fd(c); /* closes the file (NOP if none) */
 	if (c->f12.write_fd >= 0 || c->content_length_from_peer > 0) {
@@ -1602,20 +1610,19 @@ static int response_done(http_conn_t *c)
 		// (We can have more complex code with timers which also drains in-flight data,
 		// but it's deemed not necessary: we only do this for clients to have clean error
 		// responses instead of RSTs, 100% reliability here is not important)
-		/* (Only if we stopped reading early, or the client sent more
-		 * pipelined requests: no useless read() for plain "Connection: close") */
+
+		// (Only if we stopped reading early, or the client sent more
+		// pipelined requests: no useless read() for plain "Connection: close")
 		if (c->linger || c->rdlen != 0) {
 			int cnt = 15;
-			/* (Short read: nothing more is buffered now) */
 			while (safe_read(c->f12.read_fd, c->rdbuf, REQ_BUFSIZE) == REQ_BUFSIZE && --cnt != 0)
 				continue;
 		}
-		close_conn(c, 0);
-		return -1;
+		return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 	}
 	c->state = CS_READ_REQ;
-	/* Idle between requests: -k timeout (any progress switches back to -T) */
-	ioloop_set_timer12(c, G.idle_us);
+	// Idle between requests
+	ioloop_set_timer12(c, G.idle_us); // postpone conn close by -k SECS
 	return 0;
 }
 
@@ -1623,70 +1630,68 @@ static int response_done(http_conn_t *c)
 static int http_timeout(void *this)
 {
 	http_conn_t *c = this;
-	/* Idle conn: close gracefully, otherwise abort */
-	close_conn(c, c->state != CS_READ_REQ || c->rdlen != 0);
-	return -1;
+	/* Idle conn: close gracefully, otherwise RST */
+	return close_conn_return_minus_1(c, /*RST:*/ c->state != CS_READ_REQ || c->rdlen != 0); // -1
 }
 
 /* Send as much of the response as possible without blocking.
  * Returns 1: all sent, 0: wait until socket is writable, < 0: c is freed.
  */
-static int send_response(http_conn_t *c)
+static int file_send_to_net(http_conn_t *c)
 {
 	ssize_t n;
 
 	if (c->state == CS_SEND_HDRS) {
-		int more = (c->f21.read_fd >= 0 && c->file_end != c->file_ofs) ? MSG_MORE : 0;
 		/* MSG_MORE: headers and the start of the body in one segment */
-		n = send(c->f21.write_fd, c->obuf + c->osent, c->olen - c->osent, more | MSG_NOSIGNAL);
+		int more = (c->f21.read_fd >= 0 && c->file_end != c->file_ofs) ? MSG_MORE : 0;
+		n = send(c->f21.write_fd, c->obuf + c->osent, c->olen - c->osent, more);
 		if (n < 0)
 			goto err;
-		refresh_deadline(c);
+		refresh_conn_close_deadline(c);
 		c->response_sent += n;
 		c->osent += n;
 		if (c->osent < c->olen)
-			return 0;
+			return 0; // "more to sent, no error"
 		if (!more)
-			return 1;
+			return 1; // "all is sent"
 		c->state = CS_SEND_FILE;
 		/* Socket is likely still writable: try sendfile right away */
 	}
 
 	/* Not past file_end: with Range, it's not the end of the file.
-	 * At most 1M per call: fairness to other conns
+	 * At most SENDFILE_SIZE per call: fairness to other conns
 	 * (with a fast client, one call could send hundreds of megabytes).
 	 */
 	n = sendfile(c->f21.write_fd, c->f21.read_fd, &c->file_ofs,
-			MIN(c->file_end - c->file_ofs, (off_t)(1024 * 1024)));
+			MIN(c->file_end - c->file_ofs, (off_t)SENDFILE_SIZE));
 	if (n <= 0) {
 		if (n < 0)
 			goto err;
 		/* File shrank, can't fix Content-Length we sent */
 		goto abort;
 	}
-	refresh_deadline(c);
+	refresh_conn_close_deadline(c);
 	c->response_sent += n;
 	if (c->file_ofs >= c->file_end)
-		return 1;
-	return 0; /* more to send: let other conns run first */
+		return 1; // "all is sent"
+	return 0; // "more to sent, no error"
  err:
 	if (errno == EAGAIN)
 		return 0;
  abort:
-	close_conn(c, 1);
-	return -1;
+	return close_conn_return_minus_1(c, /*RST:*/ 1); // -1: "error, conn is closed and removed"
 }
 
 /* Respond to buffered request(s) as far as possible without blocking,
  * then poll for what we need next. Returns < 0 if c is freed.
- *
  * Optimistic write: when a response is ready, the socket is very likely
  * writable (its send buffer is usually empty): send right away instead
  * of polling for writability first. In the common case (small response,
  * persistent conn) we never stop polling for reading, and never poll
  * for writing: no polling changes (no epoll_ctl() calls) per request.
+ * Returns < 0 if c is freed, 0 otherwise.
  */
-static int http_write(void *this)
+static int http_send_to_net(void *this)
 {
 	http_conn_t *c = this;
 
@@ -1699,36 +1704,35 @@ static int http_write(void *this)
 			ioloop_want_read12(c, 1);
 			return 0;
 		}
-		if (c->state == CS_CGI_HDRS) {
-			/* CGI runs the conn now (its stdin/stdout flows) */
-			cgi_set_want(c);
-			return 0;
-		}
-		if (c->state == CS_CGI_SEND) {
-			r = cgi_send(c);
-			if (r > 0) {
-				if (response_done(c) < 0)
-					return -1;
-				continue; /* persistent: next request may be buffered */
+		if (c->state >= CS_CGI_HDRS) {
+			if (c->state == CS_CGI_HDRS) {
+				// Collecting CGI output headers in cgi_outbuf[],
+				// not completed yet.
+				return cgi_set_polling_return_0(c); // 0
 			}
-			return r;
+			// c->state == CS_CGI_SEND:
+			r = cgi_send_to_net(c);
+			if (r > 0)
+				goto all_sent;
+			return r; // 0 or -1
 		}
-		r = send_response(c);
+		r = file_send_to_net(c);
 		if (r <= 0) {
 			if (r == 0) { /* Sent some, but not yet done? */
 				/* Not reading while responding: backpressure vs pipelining */
 				ioloop_want_read12(c, 0);
 				ioloop_want_write21(c, 1);
 			}
-			return r;
+			return r; // 0 or -1
 		} /* else: >0: all is sent */
-		if (response_done(c) < 0)
-			return -1;
+ all_sent:
+		if ((r = close_conn_or_switch_to_reading_next_req(c)) < 0)
+			return r; // -1
 		/* Persistent conn: a pipelined request may be already buffered */
 	}
 }
 
-static int http_read(void *this)
+static int http_recv_from_net(void *this)
 {
 	http_conn_t *c = this;
 	ssize_t n;
@@ -1744,52 +1748,53 @@ static int http_read(void *this)
 		 * counts body bytes not yet written to the CGI's stdin,
 		 * rdlen of them are buffered in rdbuf[] */
 		may_read = c->content_length_from_peer - c->rdlen;
-		if (may_read < 0)
-			may_read = 0;
-		if ((off_t)space > may_read)
+		if (may_read < 0) // huh?? this shouldn't happen...
+			return 0;
+		if (space > may_read)
 			space = may_read;
-		if (space == 0) /* (can't happen: polling is off when there
-		 * is nothing to read) */
+		if (space == 0) // (can't happen: polling is off when there is nowhere to read into)
 			return 0;
 		n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, space);
 		if (n <= 0) {
 			if (n < 0 && errno == EAGAIN) {
-				cgi_set_want(c);
+				//cgi_set_polling_return_0(c); // not needed: nothing changed, polling can't change too
 				return 0;
 			}
 			/* EOF: the body is short. Stop reading the socket;
 			 * the response (if any) is still delivered, then close */
 			ioloop_flow12_drop_read_fd(c);
+//how do we know that we drained all CGI input to CGI?
 			ioloop_flow12_drop_write_fd(c); /* CGI sees EOF on stdin */
 			c->content_length_from_peer = 0;
 			c->persistent = 0;
-			cgi_set_want(c);
-			return 0;
+			return cgi_set_polling_return_0(c); // 0
 		}
 		c->rdlen += n;
-		refresh_deadline(c);
+		refresh_conn_close_deadline(c);
 		return cgi_write_stdin(c);
 	}
 
+	// -N MAXCONN eviction code needs to know when header reading started
+	if (c->rdlen == 0)
+		c->request_start_us = monotonic_us();
 	/* Reading requests: rdbuf is never full here (if it fills up
 	 * without a complete request, we respond with 431 and stop reading) */
 	n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
 	if (n <= 0) {
 		if (n < 0 && errno == EAGAIN) {
-			/* (needed if called from accept_new_client(), else a NOP) */
+			// Needed if called from accept_new_client(), else a NOP.
+			// We do it here, _after_ read, in order to avoid epoll_ctl()
+			// if read succeeds immediately.
 			ioloop_want_read12(c, 1);
 			return 0;
 		}
-		/* EOF or error from client */
-		close_conn(c, 0);
-		return -1;
+		// Premature EOF or error from network
+		return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 	}
-	if (c->rdlen == 0) /* first bytes of a request (for eviction choice) */
-		c->request_start_us = monotonic_us();
 	c->rdlen += n;
-	refresh_deadline(c);
+	refresh_conn_close_deadline(c);
 	/* Not just "write": responds to the request(s) we may now have */
-	return http_write(c);
+	return http_send_to_net(c); // 0 or -1
 }
 
 /*
@@ -1829,7 +1834,7 @@ static int evict_one(void)
 
 	for (cc = G.io.conns; cc; cc = cc->next) {
 		http_conn_t *c = (void*)cc;
-		if (c->f12.read != http_read) /* accept conn */
+		if (c->f12.read != http_recv_from_net) /* accept conn */
 			continue;
 		if (c->evicted) /* one eviction is already pending: wait for it */
 			return 1;
@@ -1896,7 +1901,7 @@ static int evict_one(void)
 /* Full and nothing to evict: stop polling listening sockets
  * (other workers, if not full, get the connections). Resume when a conn
  * closes, or retry periodically (some conn may become evictable) */
-static void pause_accepting(void)
+static void pause_all_listening_sockets(void)
 {
 	accept_conn_t *a;
 
@@ -1909,7 +1914,7 @@ static void pause_accepting(void)
 	}
 }
 
-static void resume_accepting(void)
+static void resume_all_listening_sockets(void)
 {
 	accept_conn_t *a;
 
@@ -1927,8 +1932,10 @@ static int accept_new_client(void *this)
 
 	if (G.nconns >= G.max_conns) {
 		if (!evict_one())
-			pause_accepting();
-		/* else: the victim closes on next ioloop iteration, then we accept */
+			pause_all_listening_sockets(); // couldn't evict, pause
+		// else: victim self-closes on next ioloop iteration,
+		// we'll return here (the listening fd is still ready)
+		// and will accept.
 		return 0;
 	}
 
@@ -1975,8 +1982,10 @@ static int accept_new_client(void *this)
 		 err == ENFILE // systemwide open fd limit exceeded
 		) {
 			// Out of fds is "full" too: try to make room
-			if (evict_one())
-				return 0;
+			//if (evict_one()) // evicted?
+			//	return 0; // yes, probably have free fds now
+			//^^^ No, let's back off even if we did evict someone
+			evict_one();
 		}
 		goto backoff;
 	}
@@ -1985,9 +1994,9 @@ static int accept_new_client(void *this)
 	memset(c, 0, offsetof(http_conn_t, obuf));
 //TODO: memset should be inside ioloop_init_connection()?
 	ioloop_init_connection(c); /* all fds = -1 */
-	c->f12.read    = http_read;
+	c->f12.read    = http_recv_from_net;
 	c->f12.timeout = http_timeout;
-	c->f21.write   = http_write;
+	c->f21.write   = http_send_to_net;
 	c->f12.read_fd  = fd; /* 12: read requests from socket */
 	c->f21.write_fd = fd; /* 21: write responses to socket */
 	//c->peer = peer;
@@ -2003,21 +2012,21 @@ static int accept_new_client(void *this)
 
 	ioloop_insert_conn(a->io, (connection_t*)c);
 	G.nconns++;
-	refresh_deadline(c);
+	refresh_conn_close_deadline(c);
 	dbg("accepted fd:%d", fd);
 	/* Optimistic read: with TCP_DEFER_ACCEPT, the request is usually
 	 * already here. Don't poll for it first: with "Connection: close",
 	 * the whole conn may be served without any polling changes.
-	 * (If not, http_read() turns on polling for reading).
+	 * (If not, http_recv_from_net() turns on polling for reading).
 	 * Freeing c (not "this") here is safe: ioloop_run() may have saved
 	 * a pointer to the next conn after "this", but c was just inserted
 	 * at the head of the list, it can't be that one.
 	 */
-	http_read(c);
+	http_recv_from_net(c);
 	return 0;
 
  backoff:
-	/* Stop polling the listening socket for a while */
+	/* Stop polling (only) our listening socket for a while */
 	ioloop_want_read12(a, 0);
 	ioloop_set_timer12(a, ACCEPT_BACKOFF_MS * 1000);
 	return 0;
@@ -2140,15 +2149,7 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	 * is below the limit. Cost: more wakeups (write a little, wait again).
 	 * (Accepted sockets inherit it)
 	 */
-	/* Loopback testing (2 MB file, wrk -c128) did *not* detect a slowdown
-	 * even with tiny values (1k), where the cost of extra wakeups should be
-	 * most visible. It was even ~6% faster than without the limit
-	 * (fewer spurious tail loss probe retransmits, and maybe it performs
-	 * better if less than L2 size (512k per core on the test CPU):
-	 * 4k..256k: 20.4 GB/s, 512k: 20.0, 1M: 19.7, no limit: 19.2).
-	 * 128k: modest, and fewer refills on real (high RTT) links.
-	 */
-	setsockopt_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 128 * 1024);
+	setsockopt_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, LOWAT_SIZE);
 #endif
 	if (tcp_ka_sec) {
 		/* -A: TCP keepalive, same parameters as OpenWRT uhttpd:
