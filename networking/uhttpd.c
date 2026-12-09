@@ -166,6 +166,7 @@ enum {
 };
 #define CONST32(a,b,c,d) ((a)<<SHIFT1|(b)<<SHIFT2|(c)<<SHIFT3|(d)<<SHIFT4)
 #define MATCH_ALIGNED_4BYTES(ptr,a,b,c,d) ((*(uint32_t*)(ptr)) == CONST32(a,b,c,d))
+#define STORE_ALIGNED_4BYTES(ptr,a,b,c,d) ((*(uint32_t*)(ptr)) = CONST32(a,b,c,d))
 
 enum {
 	/* Max size of request line + headers */
@@ -341,7 +342,7 @@ typedef struct http_conn {
 	smallint state;
 	smallint method;        /* METHOD_XXX */
 	smallint persistent;    /* conn continues after this response */
-	smallint linger;        /* we stopped reading early: drain input before close */
+	smallint drain_input;   /* we stopped reading early: drain input before close */
 	smallint evicted;       /* chosen as eviction victim, closes on its timer */
 	unsigned request_start_us; /* when the first bytes of current request arrived */
 	unsigned response_start_sec; /* (sec: slow downloads can take hours) */
@@ -446,6 +447,8 @@ static void set_up_response_in_obuf(http_conn_t *c, int status, const char *mime
 
 	format_http_date(date, time(NULL));
 
+	//STORE_ALIGNED_4BYTES(c->obuf + 0, 'H','T','T','P');
+	//STORE_ALIGNED_4BYTES(c->obuf + 4, '/','1','.','1'); // we sprintf anyway...
 	p = c->obuf + sprintf(c->obuf,
 			"HTTP/1.1 %u %s\r\n"
 			/* Date: response time (caches compute ages from it) */
@@ -490,6 +493,7 @@ static unsigned find_end_of_headers(const char *buf, unsigned len)
 	const char *p = buf;
 	const char *end = buf + len;
 
+//FIXME: this needs optimizing to not repeatedly search from the start
 	while ((p = memchr(p, '\n', end - p)) != NULL) {
 		p++;
 		if (p < end && *p == '\r')
@@ -514,6 +518,7 @@ static char *get_line(char **pp)
 		bb_error_msg("H:'%s'", s);
 	return s;
 }
+
 /*
  * CGI
  */
@@ -660,71 +665,80 @@ static int cgi_send_to_net(http_conn_t *c)
  */
 static void cgi_parse_headers(http_conn_t *c, unsigned hdrlen)
 {
-	char *buf = c->cgi_outbuf;
-	char *p = buf;
-	char *end = buf + hdrlen;
-	char *status_line = NULL;
-	char *status_line_end = NULL;
-	char *status_val = NULL;
-	char *status_val_end = NULL;
-	smallint have_location = 0;
-	smallint have_cl = 0;
-	smallint have_conn = 0;
-	char *q;
+	char *p, *q;
+	char *end;
+	char *status_line;
+	char *status_val;
+	char *status_line_end;
+	smallint have_location;
+	smallint have_content_len;
+	smallint have_connection;
+	// The headers are known to be complete (there is terminating empty line)
 
-	/* nph- script: speaks raw HTTP itself, pass it through verbatim */
-	if (c->cgi_outlen >= 5 && strncmp(buf, "HTTP/", 5) == 0) {
+	// nph- script: speaks raw HTTP itself, pass it through verbatim
+	if (strncmp(c->cgi_outbuf, "HTTP/", 5) == 0) {
 		c->persistent = 0;
 		goto relay_all;
 	}
+	status_line = NULL;
+	have_location = 0;
+	have_content_len = 0;
+	have_connection = 0;
+	p = c->cgi_outbuf;
+	end = p + hdrlen;
 	while (p < end) {
-		char *nl = memchr(p, '\n', end - p);
-		char *eol = nl;
-
-		if (eol > p && eol[-1] == '\r')
-			eol--;
+		char *nl = strchr(p, '\n'); // can't run off buffer: '\n' exists
 		if (!status_line && STRNCASECMP(p, "Status:") == 0) {
-			/* "Status: 302 Moved" */
+			// "Status: 302 Moved"
 			char *val = skip_whitespace(p + 7);
-
 			if (isdigit(val[0]) && isdigit(val[1]) && isdigit(val[2])) {
 				status_line = p;
-				status_line_end = nl + 1;
 				status_val = val;
-				status_val_end = eol;
+				status_line_end = nl;
 			}
 		} else
 		if (STRNCASECMP(p, "Content-Length:") == 0)
-			have_cl = 1;
+			have_content_len = 1;
 		else
 		if (STRNCASECMP(p, "Connection:") == 0)
-			have_conn = 1;
+			have_connection = 1;
 		else
 		if (STRNCASECMP(p, "Location:") == 0)
 			have_location = 1;
 		p = nl + 1;
 	}
-	if (status_line) {
-		unsigned len = status_val_end - status_val;
 
-		if (len > 200) /* (don't overflow obuf[]) */
-			len = 200;
-		q = c->obuf + sprintf(c->obuf, "HTTP/1.1 %.*s\r\n",
-				(int)len, status_val);
-		/* The "Status:" line is not relayed: remove it */
-		len = status_line_end - status_line;
+	// Create response's 1st line
+	STORE_ALIGNED_4BYTES(c->obuf + 0, 'H','T','T','P');
+	STORE_ALIGNED_4BYTES(c->obuf + 4, '/','1','.','1');
+	c->obuf[8] = ' ';
+	q = c->obuf + 9;
+	if (status_line) {
+		unsigned len = status_line_end - status_val;
+		if (status_line_end[-1] == '\r')
+			len--;
+		if (len > HDR_BUFSIZE - 200) // don't overflow obuf[]
+			len = HDR_BUFSIZE - 200;
+		strncpy(q, status_val, len);
+		q += len;
+		// "Status:" line is not relayed: remove it
+		status_line_end++;
 		memmove(status_line, status_line_end,
-				(buf + c->cgi_outlen) - status_line_end);
+				(c->cgi_outbuf + c->cgi_outlen) - status_line_end);
+		len = status_line_end - status_line;
 		c->cgi_outlen -= len;
 	} else
-	if (have_location) /* "Location:" without "Status:" */
-		q = c->obuf + sprintf(c->obuf, "HTTP/1.1 302 Found\r\n");
+	if (have_location) // "Location:" without "Status:"
+		q = stpcpy(q, "302 "); // "Found"
 	else
-		q = c->obuf + sprintf(c->obuf, "HTTP/1.1 200 OK\r\n");
-	/* The conn stays persistent only if the CGI told the body's size */
-	if (!have_cl || have_conn || !c->persistent) {
+		q = stpcpy(q, "200 "); // "OK"
+	*q++ = '\r';
+	*q++ = '\n';
+
+	// The conn stays persistent only if the CGI told the body's size
+	if (!have_content_len || have_connection || !c->persistent) {
 		c->persistent = 0;
-		if (!have_conn) /* if the CGI sent its own, it governs */
+		if (!have_connection) // if the CGI sent its own, it governs, else:
 			q = stpcpy(q, "Connection: close\r\n");
 	}
 	c->olen = q - c->obuf;
@@ -1316,7 +1330,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		if (have_transfer_encoding) {
 			/* chunked request bodies are not supported */
 			status = ST_NOT_IMPLEMENTED;
-			c->linger = 1;
+			c->drain_input = 1;
 			goto err;
 		}
 		/* Find the first path component which is not a directory:
@@ -1361,15 +1375,16 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				cgi_set_polling_return_0(c);
 
 				if (expect_continue && c->content_length_from_peer > 0) {
-					/* Interim response: the client waits for it
-					 * before sending the body. The send buffer is
-					 * empty at this point (we only send after
-					 * receiving the request), 25 bytes always fit.
-					 * (The result is ignored: a failure means the
-					 * client is gone, the final response or close
-					 * will handle it. */
+					// Interim response: the client waits for it
+					// before sending the body. The send buffer is
+					// empty at this point (we only send after
+					// receiving the request), ~20 bytes always fit.
+					// (The result is ignored: a failure means the
+					// client is gone, the final response or close
+					// will handle it).
 					safe_write(c->f21.write_fd,
 						"HTTP/1.1 100 \r\n\r\n", sizeof("HTTP/1.1 100 \r\n\r\n")-1);
+					//^^^ the space after "100" *is* mandatory!
 				}
 			}
 			return;
@@ -1389,14 +1404,14 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		/* Other methods are only run as CGI, and the URL was not one.
 		 * May have a body we won't read: will close */
 		status = ST_NOT_IMPLEMENTED;
-		c->linger = 1;
+		c->drain_input = 1;
 		goto err;
 	}
 	if (c->content_length_from_peer >= 0 || have_transfer_encoding) {
 		/* We don't read bodies of non-CGI requests: close after
 		 * responding, else the body would be parsed as the next request */
 		c->persistent = 0;
-		c->linger = 1;
+		c->drain_input = 1;
 	}
 
 	/* url + 1: skip leading '/': open relative to HOME (our cwd) */
@@ -1562,7 +1577,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	status = ST_BAD_REQUEST;
  err_and_close_after:
 	c->persistent = 0;
-	c->linger = 1; /* garbage may continue */
+	c->drain_input = 1; /* garbage may follow */
  err:
 	set_up_error_in_obuf(c, status);
 }
@@ -1570,7 +1585,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 /* If rdbuf[] has a complete request, start responding to it.
  * Returns 0 if more request data is needed.
  */
-static int try_start_request(http_conn_t *c)
+static int try_to_handle_request(http_conn_t *c)
 {
 	unsigned reqlen = find_end_of_headers(c->rdbuf, c->rdlen);
 
@@ -1578,7 +1593,7 @@ static int try_start_request(http_conn_t *c)
 		if (c->rdlen != REQ_BUFSIZE)
 			return 0;
 		c->persistent = 0;
-		c->linger = 1; /* client may still be sending headers */
+		c->drain_input = 1; /* client may still be sending headers */
 		c->rdlen = 0;
 		set_up_error_in_obuf(c, ST_HDRS_TOO_LARGE);
 		return 1;
@@ -1611,11 +1626,11 @@ static int close_conn_or_switch_to_reading_next_req(http_conn_t *c)
 		// but it's deemed not necessary: we only do this for clients to have clean error
 		// responses instead of RSTs, 100% reliability here is not important)
 
-		// (Only if we stopped reading early, or the client sent more
-		// pipelined requests: no useless read() for plain "Connection: close")
-		if (c->linger || c->rdlen != 0) {
+		// Only if we stopped reading early, or the client sent more
+		// pipelined requests: don't read() for plain "Connection: close"
+		if (c->drain_input || c->rdlen != 0) {
 			int cnt = 15;
-			while (safe_read(c->f12.read_fd, c->rdbuf, REQ_BUFSIZE) == REQ_BUFSIZE && --cnt != 0)
+			while (read(c->f12.read_fd, c->rdbuf, REQ_BUFSIZE) == REQ_BUFSIZE && --cnt != 0)
 				continue;
 		}
 		return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
@@ -1698,8 +1713,8 @@ static int http_send_to_net(void *this)
 	for (;;) {
 		int r;
 
-		if (c->state == CS_READ_REQ && !try_start_request(c)) {
-			/* Need more request data */
+		if (c->state == CS_READ_REQ && !try_to_handle_request(c)) {
+			// Need more request data
 			ioloop_want_write21(c, 0);
 			ioloop_want_read12(c, 1);
 			return 0;
@@ -1718,17 +1733,17 @@ static int http_send_to_net(void *this)
 		}
 		r = file_send_to_net(c);
 		if (r <= 0) {
-			if (r == 0) { /* Sent some, but not yet done? */
-				/* Not reading while responding: backpressure vs pipelining */
+			if (r == 0) { // Sent some, but not yet done?
+				// Not reading while responding: backpressure vs pipelining
 				ioloop_want_read12(c, 0);
 				ioloop_want_write21(c, 1);
 			}
 			return r; // 0 or -1
-		} /* else: >0: all is sent */
+		} // else: >0: all is sent
  all_sent:
 		if ((r = close_conn_or_switch_to_reading_next_req(c)) < 0)
 			return r; // -1
-		/* Persistent conn: a pipelined request may be already buffered */
+		// Persistent conn: a pipelined request may be already buffered
 	}
 }
 
@@ -1777,14 +1792,14 @@ static int http_recv_from_net(void *this)
 	// -N MAXCONN eviction code needs to know when header reading started
 	if (c->rdlen == 0)
 		c->request_start_us = monotonic_us();
-	/* Reading requests: rdbuf is never full here (if it fills up
-	 * without a complete request, we respond with 431 and stop reading) */
+	// Reading requests: rdbuf is never full here (if it fills up
+	// without a complete request, we respond with 431 and stop reading)
 	n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
 	if (n <= 0) {
 		if (n < 0 && errno == EAGAIN) {
 			// Needed if called from accept_new_client(), else a NOP.
 			// We do it here, _after_ read, in order to avoid epoll_ctl()
-			// if read succeeds immediately.
+			// syscall if read succeeds immediately.
 			ioloop_want_read12(c, 1);
 			return 0;
 		}
@@ -1793,7 +1808,7 @@ static int http_recv_from_net(void *this)
 	}
 	c->rdlen += n;
 	refresh_conn_close_deadline(c);
-	/* Not just "write": responds to the request(s) we may now have */
+	// Responds to the request(s) we may now have
 	return http_send_to_net(c); // 0 or -1
 }
 
