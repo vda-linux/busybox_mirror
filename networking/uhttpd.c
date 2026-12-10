@@ -666,11 +666,10 @@ static int cgi_send_to_net(http_conn_t *c)
 			goto wait;
 		c->cgi_outsent = c->cgi_outlen = 0;
 		if (c->f21.read_fd < 0)
-			return 1; /* EOF was seen: response is complete */
-//isn't this wrong? the CGI may still be generating output
+			return 1; // CGI's stdout is closed (EOF was seen): response is complete
 	}
-	/* More CGI output may still come */
  wait:
+	// More CGI output may still come
 	return cgi_set_polling_return_0(c); // 0
  abort:
 	return close_conn_return_minus_1(c, /*RST:*/ 1); // -1
@@ -1250,9 +1249,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	c->rdbuf[reqlen - 1] = '\0'; /* was the last '\n' */
 	c->persistent = 0;
 	c->method = METHOD_UNKNOWN;
-//Don't we need to do this sooner? - here:
-//	c->file_ofs = 0;
-//	c->file_end = 0;
+	c->file_ofs = 0;
+	c->file_end = 0;
 	c->content_length_from_peer = -1;
 
 	/* Request line: "METHOD <url> HTTP/1.x".
@@ -1307,7 +1305,10 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			/* (bodies are only read for CGI) */
 			if (c->content_length_from_peer >= 0)
 				goto bad; /* two Content-Length headers */
-//why do we bother checking the above?
+			// Request smuggling hardening (RFC 9110 8.6): two Content-Length
+			// headers (even equal values) make request framing ambiguous, reject.
+			// (Bogus values "42, 42", "11junk", "+11" are separately rejected by
+			// the strict BB_STRTOOFF parse below - it requires a clean decimal number.)
 			line = skip_whitespace(line + sizeof("Content-Length:")-1);
 			c->content_length_from_peer = BB_STRTOOFF(line, NULL, 10);
 			if (errno || c->content_length_from_peer < 0)
@@ -1517,12 +1518,11 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	if (!mime)
 		mime = get_mime_type(url);
 	c->f21.read_fd = fd; /* 21 flow's source */
+	//c->file_ofs = 0; // already set to 0
+	c->file_end = st.st_size;
 //TODO: FEATURE_UHTTPD_FAST? More aggressive readahead: later sendfile() calls
 //are more likely to find data in page cache, block on disk reads less often:
 //	posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-	c->file_ofs = 0;
-//^^^setting ofs=0 here too late for some scenarios?
-	c->file_end = st.st_size;
 
 	/* Validators: let clients check whether their cached copy is current.
 	 * ETag includes nanoseconds: a file changed twice within a second
@@ -1788,17 +1788,22 @@ static int http_recv_from_net(void *this)
 		unsigned space = sizeof(c->rdbuf) - c->rdlen;
 		off_t may_read;
 
-		/* Never read past the body: what follows may be
-		 * a pipelined next request. content_length_from_peer
-		 * counts body bytes not yet written to the CGI's stdin,
-		 * rdlen of them are buffered in rdbuf[] */
+		// Never read past the body: what follows may be
+		// a pipelined next request. content_length_from_peer
+		// counts body bytes not yet written to the CGI's stdin.
+		// rdlen can be larger (content body AND a pipelined request
+		// behind it), but in this case we should never end up here...
 		may_read = c->content_length_from_peer - c->rdlen;
-		if (may_read < 0) // huh?? this shouldn't happen...
-			return 0;
+		if (may_read < 0)
+			goto bug;
 		if (space > may_read)
 			space = may_read;
-		if (space == 0) // (can't happen: polling is off when there is nowhere to read into)
+		if (space == 0) { // can't happen: polling is off when there is nowhere to read into
+ bug:
+			bb_error_msg("BUG in %s", __func__);
+			ioloop_want_read12(c, 0);
 			return 0;
+		}
 		n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, space);
 		if (n <= 0) {
 			if (n < 0 && errno == EAGAIN) {
