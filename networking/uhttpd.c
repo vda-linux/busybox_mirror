@@ -1778,10 +1778,18 @@ static int http_recv_from_net(void *this)
 			/* EOF: the body is short. Stop reading the socket;
 			 * the response (if any) is still delivered, then close */
 			ioloop_flow12_drop_read_fd(c);
-//how do we know that we drained all CGI input to CGI?
-			ioloop_flow12_drop_write_fd(c); /* CGI sees EOF on stdin */
-			c->content_length_from_peer = 0;
+			/* rdbuf[] may hold received body bytes not yet forwarded:
+			 * give ALL of them to the CGI, only then it may see EOF
+			 * on stdin. We never read past Content-Length, so rdbuf
+			 * can not hold a pipelined request behind them: pretend
+			 * the (short) body is exactly what we have buffered.
+			 * cgi_write_stdin() (on stdin pipe becoming writable)
+			 * forwards the rest, then drops the write fd: CGI sees EOF.
+			 */
+			c->content_length_from_peer = c->rdlen;
 			c->persistent = 0;
+			if (c->rdlen == 0)
+				ioloop_flow12_drop_write_fd(c);
 			return cgi_set_polling_return_0(c); // 0
 		}
 		c->rdlen += n;

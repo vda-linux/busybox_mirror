@@ -1,0 +1,108 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+# (dd/wc/sleep, used by the CGI script, are the system ones)
+
+# Startup
+mkdir -p http/cgi-bin
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# POST body which is shorter than Content-Length, client closes right
+# after sending what it has. The CGI must receive ALL body bytes which
+# arrived, followed by EOF on stdin.
+# Bug being tested: on client EOF, uhttpd closes the CGI's
+# stdin at once, discarding still buffered body bytes,
+# the CGI sees a silently truncated body.
+#
+# How it's made deterministic (no timing luck):
+# - the CGI must consume stdin in small steps:
+#   this keeps stdin buffer neither full nor empty,
+#   uhttpd waits for _network socket_
+#   (there is always some free buffer to read into),
+#   yet, the buffer is also not empty (this is data-to-be-lost-in-the-bug).
+# - the client sends largish body with a much larger Content-Length.
+# - we expect that uhttpd fills stdin pipe much faster than CGI consumes it,
+#   there is always potential data to be lost.
+# - uhttpd sees EOF. If buggy, it closes CGI's stdin and loses data.
+#   Correct behavior is to pipe all buffered data to CGI, _then_ close stdin.
+# - the CGI drains stdin to EOF and reports the byte count.
+cat >http/cgi-bin/count.cgi <<'EOF'
+#!/bin/sh
+n=0
+i=0
+while :; do
+	# A smaller bs=31 works too, but takes ~20 seconds to complete
+	k=`dd bs=331 count=1 2>/dev/null | wc -c`
+	n=$((n+k))
+	test "$k" = 0 && break
+done
+printf 'Content-Type: text/plain\r\n\r\n'
+echo "BODY_SIZE: $n"
+EOF
+chmod +x http/cgi-bin/count.cgi
+
+EXPECTED=$((200*1024))
+#^^^ The size should be such that it's not immediately fully buffered
+# in the stdin pipe. 70k works in 2026, bigger is better
+# (pipe bufs may grow in the future, who knows?).
+# Content-Length says much more, then the client closes
+# (nc shuts down its sending side on stdin EOF and keeps reading)
+dd if=/dev/zero of=body.bin bs=$EXPECTED count=1 2>/dev/null
+{
+	printf 'POST /cgi-bin/count.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: '$((EXPECTED*2))'\r\n\r\n'
+	cat body.bin
+} | nc local:uhttpd.socket >RESPONSE.log
+
+got=`sed -n 's/^BODY_SIZE: //p' RESPONSE.log`
+if test "$got" != $EXPECTED; then
+	# NB: without drain_input the server may also have closed with RST:
+	# nc then prints nothing (or an error): report both facts
+	echo "--- got:"; cat RESPONSE.log; echo "--- (body bytes reported by the CGI: '$got')"
+	die "FAIL: CGI received '$got' body bytes, must be exactly $EXPECTED"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
