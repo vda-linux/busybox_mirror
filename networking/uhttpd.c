@@ -64,11 +64,11 @@
 //usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default 80)"
 //usage:     "\n	-h HOME		Home directory (default .)"
 //usage:     "\n	-I INDEX	Index file for directories (default index.html)"
-//usage:     "\n	-N MAX		Max connections (default: as many as fd limit allows)"
+//usage:     "\n	-N MAX		Max connections (default: as many as ulimit -n allows)"
 //usage:     "\n	-T SEC		Network timeout (default 30)"
 //usage:     "\n	-k SEC		Timeout between requests (default 20, 0: single request per connect)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
-//usage:     "\n	-t SEC		CGI timeout (default 60, 0: off)"
+//usage:     "\n	-t SEC		CGI timeout: sends ALRM, overrides -T for CGIs (default 60, 0: off)"
 //usage:     "\n	-x PREFIX	CGI URL prefix (default /cgi-bin)"
 //usage:	IF_LONG_OPTS(
 //usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
@@ -99,8 +99,10 @@
  * so there are no zombies and no pid-reuse races. The -t SECS timeout
  * is alarm() set in the CGI before exec: a hung CGI dies of SIGALRM.
  * (A CGI's own alarm() call replaces it: presumably it has its own
- * timeout logic then. A background grandchild holding the stdout pipe
- * has no alarm and is only bounded by the -T network timeout.)
+ * timeout logic then. While a pipe to the CGI (or a background
+ * grandchild holding its stdout) is open, the conn's no-progress
+ * deadline is max(-T, -t); it reverts to plain -T once only the
+ * CGI's buffered output remains.)
  *
  * Robustness
  *
@@ -364,7 +366,24 @@ typedef struct http_conn {
 /* Progress was made: restart idle timer */
 static void refresh_conn_close_deadline(http_conn_t *c)
 {
-	ioloop_set_timer12(c, G.timeout_us); // postpone conn close by -T SEC
+	unsigned us = G.timeout_us; /* -T SEC */
+	/* While a CGI is in flight (a pipe to it is still open), -t SEC,
+	 * not -T, is the bound for "nothing happens": a CGI may compute,
+	 * or wait for its stdin, for up to -t SEC with no network traffic.
+	 * (Its -t alarm() bounds its total runtime: no conn with a CGI
+	 * can be slowloris'ed forever. In particular, -t 0 "CGI timeouts
+	 * off" still has -T.) When only the CGI's buffered output remains
+	 * (its pipes are closed, we may just be draining to a slow client),
+	 * revert to plain -T. */
+	if (c->state >= CS_CGI_HDRS
+	 && (c->f21.read_fd >= 0 || c->f12.write_fd >= 0)
+	) {
+		/* -t SEC, 0: off. Capped in main, no overflow. */
+		unsigned t = G.cgi_timeout_sec * 1000000;
+		if (t > us)
+			us = t;
+	}
+	ioloop_set_timer12(c, us); // postpone conn close by -T (or -t) SEC
 }
 
 static void resume_all_listening_sockets(void);
@@ -779,6 +798,8 @@ static int cgi_read_stdout(void *this)
 		if (c->state == CS_CGI_HDRS) {
 			// No complete header block: nothing to send.
 			// (Also covers "CGI produced no output")
+			if (G.verbose >= 3)
+				bb_simple_error_msg("CGI did not generate complete header");
 			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
 		if (c->cgi_outsent == c->cgi_outlen) {
@@ -802,6 +823,8 @@ static int cgi_read_stdout(void *this)
 				return cgi_set_polling_return_0(c); // 0
 			}
 			// Header block does not fit: bail out
+			if (G.verbose >= 3)
+				bb_simple_error_msg("headers sent by CGI are too big");
 			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
 		cgi_parse_headers(c, hdrlen);
@@ -1091,6 +1114,13 @@ static int cgi_start(http_conn_t *c,
 	close_on_exec_on(fromCgi[0]);
 	c->state = CS_CGI_HDRS;
 	c->cgi_outlen = c->cgi_outsent = 0;
+	/* The last deadline so far was armed back when the request
+	 * was still being received (plain -T). Re-arm it with the
+	 * CGI's -t: a CGI which produces nothing for up to -T SEC
+	 * (but not past -t) must not get the conn killed mid-compute.
+	 * Works even if no further progress event ever comes
+	 * (bodyless request, silent CGI). */
+	refresh_conn_close_deadline(c);
 	return 1;
 
  err:
@@ -2309,6 +2339,10 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	if (idle_sec > IOLOOP_TIMER_MAX_SEC)
 		idle_sec = IOLOOP_TIMER_MAX_SEC;
 	G.idle_us = idle_sec * 1000000; /* 0: close after response */
+	/* -t now also feeds ioloop timers (conns with a CGI in flight):
+	 * cap it like the others. 0 ("CGI timeout off") is a valid value */
+	if (G.cgi_timeout_sec > IOLOOP_TIMER_MAX_SEC)
+		G.cgi_timeout_sec = IOLOOP_TIMER_MAX_SEC;
 
 	/* Daemonize before opening the socket: on NOMMU, this re-execs us */
 	if (!(opt & OPT_FOREGROUND)) {

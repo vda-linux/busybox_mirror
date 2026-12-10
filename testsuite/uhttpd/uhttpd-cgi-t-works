@@ -1,0 +1,94 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -T1 -t3 -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# We run a CGI under "uhttpd -T1 -t3" server. The CGI hangs, never
+# outputting anything. In ~3 sec (-t, not -T: 1 sec) it must be terminated
+# by the SIGALRM which uhttpd armed via alarm() before exec'ing it:
+# - the CGI never emits response headers -> we get 502 Bad Gateway
+#   (this also tests that -T1 did not kill the conn first at ~1 sec:
+#   with a -T kill, the client gets no response at all)
+# - the CGI leaves a file as proof it got SIGALRM (a trap on ALRM does
+#   not disable uhttpd's alarm(), a CGI may override SIGALRM handling)
+cat >http/cgi-bin/die.cgi <<'EOF'
+#!/bin/sh
+# Hang silently. On SIGALRM (uhttpd's -t), leave proof and exit.
+# sleep's stdout is /dev/null: our shell process is the only one holding
+# the stdout pipe to uhttpd, its EOF (and thus the response) is not
+# delayed by a still-running sleep.
+sleep 8 >/dev/null &
+#SLEEP_PID=$!
+#trap 'echo GOT_SIGALRM >sigalrm_got.txt; kill $SLEEP_PID 2>/dev/null; exit' ALRM
+#^^^ we can just let sleep exit on its own when complete
+trap 'echo GOT_SIGALRM >sigalrm_got.txt; exit' ALRM
+wait # should be interrupted by the signal
+EOF
+chmod +x http/cgi-bin/die.cgi
+printf 'GET /cgi-bin/die.cgi HTTP/1.1\r\nHost: t\r\n\r\n' | nc local:uhttpd.socket >RESPONSE.log || true
+# Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+
+printf >EXPECTED.cmp 'HTTP/1.1 502 Bad Gateway\r
+Content-Length: 0\r
+Connection: close\r
+\r
+'
+if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.cmp
+	die "FAIL: response differs"
+fi
+# The CGI received SIGALRM? (It runs in http/cgi-bin/: its cwd)
+test "$(cat http/cgi-bin/sigalrm_got.txt)" = GOT_SIGALRM \
+	|| die "FAIL: CGI did not receive SIGALRM"
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

@@ -31,7 +31,6 @@ ln -s -- "$bb" bin/uhttpd
 # We want our nc, not the system one: we use "local:SOCKET" peer address
 ln -s -- "$bb" bin/nc
 export PATH="$PWD/bin:$PATH"
-# (dd/wc/sleep, used by the CGI script, are the system ones)
 
 # Startup
 mkdir -p http/cgi-bin
