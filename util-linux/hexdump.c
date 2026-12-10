@@ -71,9 +71,24 @@ static void bb_dump_addfile(dumper_t *dumper, char *name)
 	fclose(fp);
 }
 
+// bb_dump_add():
+// A format string contains format units separated by optional whitespace.
+// A format unit contains up to three items: an iteration count, a byte count,
+// and a format: ITER1/BYTES1 "FMT1"ITER2/BYTES2 "FMT2""FMT3"...
+// The iteration count is an optional integer (default 1).
+// Each format is applied iteration count times.
+//
+// The byte count is an optional integer. It defines the number
+// of bytes to be interpreted by each iteration of the format.
+// If missing, it defaults to number of bytes needed for FMT:
+// %c,%_c,%_p,%_u: 1 byte, %diouxX: 4 bytes, %eEfgG: 8 bytes, %.PRECs: PREC bytes
+//
+// If an iteration count and/or a byte count is specified, a slash must be used,
+// and a space should exist before "FMT" (16/1"FMT" is invalid).
+// The printf-style format is required and must be surrounded by ""s.
 static const char *const add_strings[] ALIGN_PTR = {
 	"16/1 \" %03o"  , /* b */
-	"16/1 \" %3_c"  , /* c */
+	"16/ \" %3_c"   , /* c */
 	"8/2 \"   %05u" , /* d */
 	"8/2 \"  %06o"  , /* o */
 	"8/2 \"    %04x", /* x */
@@ -119,7 +134,7 @@ int hexdump_main(int argc, char **argv)
 			//------------------- "address "   8 * " xx"  " "  8 * " xx"
 			bb_dump_add(dumper, "\"%08_ax \"8/1 \" %02x\"\" \"8/1 \" %02x\"");
 			//------------------- "  |ASCII...........|\n"
-			bb_dump_add(dumper, "\"  |\"16/1 \"%_p\"\"|\n\"");
+			bb_dump_add(dumper, "\"  |\"16/ \"%_p\"\"|\n\"");
 		}
 		if (ch == 'e') {
 			bb_dump_add(dumper, optarg);

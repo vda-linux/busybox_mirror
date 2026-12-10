@@ -2307,8 +2307,10 @@ typedef struct procps_status_t {
 	unsigned sid;
 	unsigned uid;
 	unsigned gid;
-#if ENABLE_FEATURE_PS_ADDITIONAL_COLUMNS
+#if ENABLE_FEATURE_PS_ADDITIONAL_COLUMNS || ENABLE_PGREP || ENABLE_PKILL
 	unsigned ruid;
+#endif
+#if ENABLE_FEATURE_PS_ADDITIONAL_COLUMNS
 	unsigned rgid;
 	int niceness;
 #endif

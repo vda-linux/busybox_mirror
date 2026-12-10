@@ -147,31 +147,34 @@ odoffset(dumper_t *dumper, int argc, char ***argvp)
 }
 
 // bb_dump_add():
-// A format string contains format units separated by [optional] whitespace.
+// A format string contains format units separated by optional whitespace.
 // A format unit contains up to three items: an iteration count, a byte count,
-// and a format.
+// and a format: ITER1/BYTES1 "FMT1"ITER2/BYTES2 "FMT2""FMT3"...
 // The iteration count is an optional integer (default 1).
 // Each format is applied iteration count times.
+//
 // The byte count is an optional integer. It defines the number
 // of bytes to be interpreted by each iteration of the format.
-// If an iteration count and/or a byte count is specified, a slash must be
-// placed after the iteration count and/or before the byte count
-// to disambiguate them.
-// The printf-style format is required and must be surrounded by " "s.
+// If missing, it defaults to number of bytes needed for FMT:
+// %c,%_c,%_p,%_u: 1 byte, %diouxX: 4 bytes, %eEfgG: 8 bytes, %.PRECs: PREC bytes
+//
+// If an iteration count and/or a byte count is specified, a slash must be used,
+// and a space should exist before "FMT" (16/1"FMT" is invalid).
+// The printf-style format is required and must be surrounded by ""s.
 // (Below, each string contains two format units)
 static const char *const add_strings[] ALIGN_PTR = {
-	"16/1 \" %3_u\""   "\"\n\"",            /* 0: a */
+	"16/ \" %3_u\""    "\"\n\"",            /* 0: a */
 	"8/2 \" %06o\""    "\"\n\"",            /* 1: B (undocumented in od), o */
 	"16/1 \" %03o\""   "\"\n\"",            /* 2: b */
-	"16/1 \" %3_c\""   "\"\n\"",            /* 3: c */
+	"16/ \" %3_c\""    "\"\n\"",            /* 3: c */
 	"8/2 \" %5u\""     "\"\n\"",            /* 4: d */
-	"4/4 \" %10u\""    "\"\n\"",            /* 5: D */
-	"2/8 \" %24.14e\"" "\"\n\"",            /* 6: e (undocumented in od), F */
+	"4/ \" %10u\""     "\"\n\"",            /* 5: D */
+	"2/ \" %24.14e\""  "\"\n\"",            /* 6: e (undocumented in od), F */
 	"4/4 \" %15.7e\""  "\"\n\"",            /* 7: f */
-	"4/4 \" %08x\""    "\"\n\"",            /* 8: H, X */
+	"4/ \" %08x\""     "\"\n\"",            /* 8: H, X */
 	"8/2 \" %04x\""    "\"\n\"",            /* 9: h, x */
-	"4/4 \" %11d\""    "\"\n\"",            /* 10: i */
-	"4/4 \" %011o\""   "\"\n\"",            /* 11: O */
+	"4/ \" %11d\""     "\"\n\"",            /* 10: i */
+	"4/ \" %011o\""    "\"\n\"",            /* 11: O */
 	"8/2 \" %6d\""     "\"\n\"",            /* 12: s */
 	/* -I,L,l: depend on word width of the arch (what is "long"?) */
 #if ULONG_MAX > 0xffffffff

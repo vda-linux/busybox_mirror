@@ -105,6 +105,7 @@ static NOINLINE int bb_dump_size(FS *fs)
 				bcnt += p[-SCS_OFS];
 			}
 		}
+		fu->bcnt = bcnt;
 		cur_size += bcnt * fu->reps;
 	}
 	return cur_size;
@@ -173,16 +174,16 @@ static NOINLINE void rewrite(priv_dumper_t *dumper, FS *fs)
  DO_BYTE_COUNT_1:
 				byte_count_str = "\001";
  DO_BYTE_COUNT:
-				if (fu->bcnt) {
-					for (;;) {
-						if (fu->bcnt == *byte_count_str)
-							break;
-						if (*++byte_count_str == 0)
-							bb_error_msg_and_die("bad byte count for conversion character %s", p1);
-					}
+				for (;;) {
+					if (*byte_count_str == 0)
+						bb_error_msg_and_die("bad byte count for conversion character %s", p1);
+					if (fu->bcnt == *byte_count_str)
+						break;
+					byte_count_str++;
 				}
 				/* Unlike the original, output the remainder of the format string. */
 				pr->bcnt = *byte_count_str;
+				//bb_error_msg("pr->bcnt:%d", pr->bcnt);
 			} else
 			if (*p1 == 'l') { /* %ld etc */
 				const char *e;
@@ -198,10 +199,11 @@ static NOINLINE void rewrite(priv_dumper_t *dumper, FS *fs)
 				if (!e)
 					goto DO_BAD_CONV_CHAR;
 				pr->flags = F_INT;
-				byte_count_str = "\010\004\002\001";
+				byte_count_str = "\010\004\002\001"; /* valid widths */
 				if (e > int_convs + 1) { /* not d or i? */
 					pr->flags = F_UINT;
-					byte_count_str++;
+//TODO width 8
+					byte_count_str++; /* disallow width 8 (see other "TODO width 8" comment!) */
 				}
 				goto DO_BYTE_COUNT;
 			} else
@@ -210,7 +212,7 @@ static NOINLINE void rewrite(priv_dumper_t *dumper, FS *fs)
 			} else
 			if (strchr(float_convs, *p1)) { /* floating point */
 				pr->flags = F_DBL;
-				byte_count_str = "\010\004";
+				byte_count_str = "\010\004"; /* valid widths: 8,4 */
 				goto DO_BYTE_COUNT;
 			} else
 			if (*p1 == 's') {
@@ -661,7 +663,7 @@ static NOINLINE void display(priv_dumper_t* dumper)
 								break;
 							case 8:
 								move_from_unaligned64(u.ival64, bp);
-//A hack. Users _must_ use %llX formats to not truncate high bits
+//A hack. Users _must_ use %lld formats to not truncate high bits
 								printf(pr->fmt, (long long)u.ival64);
 								goto skip;
 							}
@@ -699,6 +701,9 @@ static NOINLINE void display(priv_dumper_t* dumper)
 								value = u.uval32;
 								break;
 							/* case 8: no users yet */
+//TODO width 8:
+//printf '1111111122222222' | hexdump -e'16/8 "[%X]""\n"'
+//[3131313131313131][3232323232323232][][][][][][][][][][][][][][]
 							}
 							printf(pr->fmt, value);
 							break;
@@ -771,6 +776,20 @@ int FAST_FUNC bb_dump_dump(dumper_t *pub_dumper, char **argv)
 	return dumper->exitval;
 }
 
+// A format string contains format units separated by optional whitespace.
+// A format unit contains up to three items: an iteration count, a byte count,
+// and a format: ITER1/BYTES1 "FMT1"ITER2/BYTES2 "FMT2""FMT3"...
+// The iteration count is an optional integer (default 1).
+// Each format is applied iteration count times.
+//
+// The byte count is an optional integer. It defines the number
+// of bytes to be interpreted by each iteration of the format.
+// If missing, it defaults to number of bytes needed for FMT:
+// %c,%_c,%_p,%_u: 1 byte, %diouxX: 4 bytes, %eEfgG: 8 bytes, %.PRECs: PREC bytes
+//
+// If an iteration count and/or a byte count is specified, a slash must be used,
+// and a space should exist before "FMT" (16/1"FMT" is invalid).
+// The printf-style format is required and must be surrounded by ""s.
 void FAST_FUNC bb_dump_add(dumper_t* pub_dumper, const char *fmt)
 {
 	const char *p;
