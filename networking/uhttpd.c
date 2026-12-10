@@ -1004,13 +1004,18 @@ static int cgi_start(http_conn_t *c,
 	} /* else: we are going to create a dirlist child */
 #define dirfd ((int)(uintptr_t)query)
 
-	if (pipe(toCgi) != 0)
+	// O_CLOEXEC: we never leak our pipe ends into CGIs (and their
+	// descendants), the kernel closes them at execve().
+	// Not O_NONBLOCK too: pipe2() sets flags on both ends of the pipe,
+	// and CGIs don't expect nonblocking stdin/stdout -
+	// we ndelay_on() our two ends instead.
+	if (pipe2(toCgi, O_CLOEXEC) != 0)
 		goto pipe_err;
-	if (pipe(fromCgi) != 0) {
+	if (pipe2(fromCgi, O_CLOEXEC) != 0) {
 		close(toCgi[0]);
 		close(toCgi[1]);
  pipe_err:
-		bb_simple_perror_msg("pipe");
+		bb_simple_perror_msg("pipe2");
 		goto err;
 	}
 
@@ -1033,12 +1038,11 @@ static int cgi_start(http_conn_t *c,
 
 	if (pid == 0) {
 		// CGI child
-
-		/* NB: close _first_, then move fds! */
-		close(toCgi[1]);
-		close(fromCgi[0]);
-		xmove_fd(toCgi[0], 0);
-		xmove_fd(fromCgi[1], 1);
+		////NB: close _first_, then move fds!
+		//close(toCgi[1]);   // not necessary due to pipe2(O_CLOEXEC)
+		//close(fromCgi[0]); // not necessary due to pipe2(O_CLOEXEC)
+		xdup2(toCgi[0], 0);   // 0/1 are not O_CLOEXEC: dup() does not copy O_CLOEXEC'ness
+		xdup2(fromCgi[1], 1); // also, no need to xmove_fd(): old fds are auto-closed by exec
 
 		signal(SIGPIPE, SIG_DFL); // re-enable "die on broken pipes"
 		signal(SIGCHLD, SIG_DFL); // re-enable "children inform us when they terminate"
@@ -1047,6 +1051,8 @@ static int cgi_start(http_conn_t *c,
 
 		if (!envp) { // dirlist?
 #if BB_MMU
+			// dirlist gets four extra O_CLOEXEC'ed fds which are still open.
+			// It does not care.
 			print_dirlist_and_exit(dirfd, path_info);
 #else
 			// Re-exec ourselves as the dirlist generator
@@ -1109,8 +1115,8 @@ static int cgi_start(http_conn_t *c,
 	ndelay_on(toCgi[1]);
 	ndelay_on(fromCgi[0]);
 	/* Do not let other CGIs inherit our conn's pipes */
-	close_on_exec_on(toCgi[1]);
-	close_on_exec_on(fromCgi[0]);
+	//close_on_exec_on(toCgi[1]);   // done by pipe2(O_CLOEXEC)
+	//close_on_exec_on(fromCgi[0]); // done by pipe2(O_CLOEXEC)
 	c->state = CS_CGI_HDRS;
 	c->cgi_outlen = c->cgi_outsent = 0;
 	/* The last deadline so far was armed back when the request
