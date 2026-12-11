@@ -1,0 +1,89 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# Regression test for the CGI environment buffer overflow.
+# cgi_setup_env() used to allocate the string area as
+#   xmalloc(nhdr * sizeof(char*) + REQ_BUFSIZE + 1024)
+# but the strings it copies there are NOT bounded by REQ_BUFSIZE:
+# the same URL is copied several times into separate env vars
+# (SCRIPT_NAME, PATH_INFO, QUERY_STRING, REQUEST_URI...).
+# Request below: no Content-Length, home is relative (no SCRIPT_FILENAME),
+# only one header. Yet env strings total ~16kb:
+#   PATH_INFO=/aaaa...     (~7000)
+#   QUERY_STRING=bbbb...   (~800)
+#   REQUEST_URI=CGI name + PATH_INFO/format... + ?QUERY (~7800)
+# which lands ~6 kb past the end of a ~9.2kb heap block.
+#
+# Result on unfixed code: sprintf() corrupts the next heap chunk's
+# header, free() of the block aborts (worker dies of SIGABRT,
+# "worker NNN exited (status 0x6)" in the log, glibc malloc
+# diagnostic on stderr), the client gets no response at all.
+#
+# Result on fixed code (envbuf[] in G, properly sized): the CGI
+# runs, and the full "OK\n" response is delivered byte-exact.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p http/cgi-bin
+cat >http/cgi-bin/x.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+echo OK
+EOF
+chmod +x http/cgi-bin/x.cgi
+
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# ~7000 bytes of PATH_INFO (never checked against the disk, no PATH_MAX
+# bound), ~800 bytes of query. Total request line ~7.8kb, fits in rdbuf.
+PI=`head -c 7000 /dev/zero | tr '\0' a`
+QQ=`head -c 800 /dev/zero | tr '\0' b`
+printf 'GET /cgi-bin/x.cgi/%s?%s HTTP/1.1\r\nHost: t\r\n\r\n' "$PI" "$QQ" \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+
+sleep 0.5
+if test -s RESPONSE.log; then
+	sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+	printf 'HTTP/1.1 200 \r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nOK\n' >EXPECTED.cmp
+	if cmp -s EXPECTED.cmp RESPONSE.cmp; then
+		echo "PASS: ${0##*/}"
+	else
+		od -c RESPONSE.cmp | head
+		die "FAIL: response differs"
+	fi
+else
+	echo "=== got no response at all. uhttpd.log evidence:"
+	grep -E "malloc|free\(\)|corrupted|worker .* exited" uhttpd.log | tail -5
+	die "FAIL: no response (heap corruption killed the worker?)"
+fi
+
+kill "$UHPID"
+wait
+trap - EXIT
+u=`pidof uhttpd` || true
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true

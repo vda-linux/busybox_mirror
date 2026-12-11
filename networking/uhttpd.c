@@ -329,6 +329,46 @@ enum {
 
 	/* CGI output buffer: response head + a chunk of the body */
 	CGI_BUFSIZE = 8 * 1024,
+
+	/* CGI environ is constructed in G.envbuf[] (not per CGI malloc'ed):
+	 * only one CGI starts at a time in a worker, one buffer is enough.
+	 * ENVBUF_SIZE accounting:
+	 *
+	 * "REQUEST_METHOD=METHOD"        (rdbuf's first word)
+	 * "SCRIPT_NAME=script_name"
+	 * "PATH_INFO=/path_info"
+	 * "QUERY_STRING=query"
+	 * ^^^ these four together are < REQ_BUFSIZE since they all fit into rdbuf[]
+	 *
+	 * "REQUEST_URI=script_name/path_info?query" (the URL, copied once more)
+	 * "HTTP_HEADER_NAME=val"       (the header block, copied once more)
+	 * ^^^ these two are < REQ_BUFSIZE + num_headers * (5+sizeof(char*)).
+	 * "HTTP_" prefix and the envp[] slot is per header ("=" replaces the
+	 * source's ":", the NUL replaces the line's "\n": byte exchange, free)
+	 *
+	 * "CONTENT_LENGTH=N", "SERVER_SOFTWARE=uhttpd/...", "SERVER_PROTOCOL=rdbuf's
+	 * ver", "GATEWAY_INTERFACE=CGI/1.1", "REMOTE_ADDR=addr" (IPv6 is 45 chars):
+	 * ^^^ fixed-format vars. 32 per var covers "NAME=\0" (max name:
+	 * "GATEWAY_INTERFACE" = 17 + 2) AND their values which do not come
+	 * from rdbuf: ~104 bytes total (CONTENT_LENGTH<=21, SERVER_SOFTWARE~30,
+	 * GATEWAY_INTERFACE=8, REMOTE_ADDR<=45), plus REQUEST_URI's "/"
+	 * and "?" separators. Budget check: names+glue <= 163, values <= 104+5,
+	 * together < FIXED_ENVVAR_COUNT * 32.
+	 * Do not shrink 32 to "names only"!
+	 *
+	 * "SCRIPT_FILENAME=/home/script_name": /home/script_name is capped
+	 * by MAX_SCRIPT_PATH_LEN (longer: we refuse to run the script at all)
+	 */
+	FIXED_ENVVAR_COUNT = 11,  /* BUILD_BUG_ON()-verified in cgi_setup_env() */
+	MAX_SCRIPT_PATH_LEN = 2 * 1024,
+
+	ENVBUF_SIZE = (0
+		+ FIXED_ENVVAR_COUNT * (32 + sizeof(char*))
+		+ REQ_BUFSIZE
+		+ MAX_SCRIPT_PATH_LEN
+		+ REQ_BUFSIZE + MAX_HDR_LINES * (5 + sizeof(char*))
+		+ 256 /* paranoia: I can't count */
+		+ 15) / 16 * 16, /* multiple of 16: never misalign envbuf[]'s tail */
 };
 
 enum {
@@ -420,12 +460,23 @@ struct globals {
 //TODO: space the counters one per 64-byte cacheline?
 	/* -h: document root, for SCRIPT_FILENAME */
 	const char *home_httpd;
+	unsigned home_httpd_len; /* strlen(home_httpd), for the CGI name cap */
 	smallint accepting_paused; /* full, not polling listening sockets */
 	struct accept_conn *accept_conns; /* listening sockets */
+
+	/* CGI environ construction (see ENVBUF_SIZE):
+	 * [constructed strings][...][envp[] pointer array][NULL]
+	 * environ[] entries' slots (+ the NULL one) are the "slack"
+	 * INIT_G() appends after sizeof(G) in the same allocation */
+	unsigned environ_cnt;    /* measured in main(), for the slot count */
+	char *envbuf_end;        /* main(): end of G + the slack above */
+	char **envp;             /* main(): worst-case base of the slot array
+	                          * (and the frontier strings may never cross) */
+	char envbuf[ENVBUF_SIZE];
 } FIX_ALIASING;
 #define G (*OFFSET_PTR_TO_GLOBALS)
-#define INIT_G() do { \
-	SET_OFFSET_PTR_TO_GLOBALS(xzalloc(sizeof(G))); \
+#define INIT_G(envslack) do { \
+	SET_OFFSET_PTR_TO_GLOBALS(xzalloc(sizeof(G) + (envslack))); \
 } while (0)
 
 #define STRNCASECMP(a, str) strncasecmp((a), (str), sizeof(str)-1)
@@ -1077,27 +1128,33 @@ static int cgi_read_stdout(void *this)
 /* Build the environment for a CGI: a copy of ours, plus CGI-specific
  * variables and HTTP_* copies of the request headers (name uppercased,
  * non-alphanumeric chars become '_', "Content-Type" gets no HTTP_ prefix;
- * same as httpd). Returns one malloc block,
- * [char *envp[count]][strings], NULL on OOM.
+ * same as httpd).
+ * Built in G.envbuf[]: strings grow from the buffer's start,
+ * the envp[] pointer array grows up from its worst-case base
+ * at the buffer's end (the belt after the build checks that
+ * the strings do not cross into the slot array's reservation -
+ * the ENVBUF_SIZE accounting says so). The result is G.envp[],
+ * the NULL-terminated pointer array for execve().
+ * Nothing is malloc'ed: can't fail.
+ * NB: a worker is single-threaded: only one CGI starts at a time,
+ * the next one simply overwrites everything.
  */
-static char **cgi_setup_env(http_conn_t *c,
+static void cgi_setup_env(http_conn_t *c,
 		const char *script_name, /* "/cgi-bin/x.cgi" */
 		const char *path_info,   /* "foo/bar": no leading '/' */
 		const char *query,       /* "" if none */
 		char *ver)               /* "HTTP/1.1" */
 {
-	char **envp;
 	char **e;
 	char *p;
 	char *s;
 	char *hdr;
-	unsigned nhdr;
 	unsigned i;
 
-	nhdr = 0;
-	if (environ) // yes, environ can be NULL!
-		while (environ[nhdr] != NULL)
-			nhdr++;
+	/* The result: G.envp[...] - the NULL-terminated pointer array
+	 * (worst-case base computed in main()) for execve() */
+	e = G.envp;
+	p = G.envbuf;
 
 	/* Request header lines sit in c->rdbuf[] right after the request
 	 * line ("METHOD\0url\0ver\0..."), NUL-terminated by get_line().
@@ -1105,32 +1162,6 @@ static char **cgi_setup_env(http_conn_t *c,
 	 * line's NUL ends them */
 	hdr = ver + strlen(ver) + 1;
 
-	/* Count header lines: envp[] needs the exact count.
-	 * (Every line here is a validated "NAME: ..." - get_line() checked:
-	 * each line is exactly one env entry, just count the lines) */
-	s = hdr;
-	while (*s) {
-		if (*s == '\n') { /* the previous line ended "\r\n" */
-			s++;
-			continue; /* (re-test *s: it may be the blank line's NUL) */
-		}
-		nhdr++;
-		s += strlen(s) + 1; /* the line, then the next one */
-	}
-
-// TODO: we can have a fixed, one per worker (not per conn) temporary envvar buffer
-// instead of doing malloc/free. We can limit the number of envvars:
-// if we see pathological request headers a-la
-//:\n
-//B:\n
-//C:\n
-// we can detect this by seeing that header count is too large,
-// and do not process excess lines, or refuse the entire request altogether.
-
-	nhdr += 16; /* space for non-header-derived envvars (see counts in comments below) */
-	envp = xmalloc(nhdr * sizeof(envp[0]) + REQ_BUFSIZE + 1024);
-	p = (char*)(envp + nhdr);
-	e = envp;
 #define ENVV(...) do { *e++ = p; p += 1 + sprintf(p, __VA_ARGS__); } while (0)
 	/* (CGI vars first: getenv() returns the first match) */
 	/* (the method is the NUL-terminated string at c->rdbuf[0]) */
@@ -1163,9 +1194,9 @@ static char **cgi_setup_env(http_conn_t *c,
 			free(addr);
 		}
 	}
-	/* HTTP_* copies of the request headers (the same walk as in the
-	 * counting pass above). The lines are in rdbuf[], which is
-	 * discarded after this: transform them in place */
+	BUILD_BUG_ON(FIXED_ENVVAR_COUNT != 11);
+	/* HTTP_* copies of the request headers. The lines are in rdbuf[],
+	 * which is discarded after this: transform them in place */
 	s = hdr;
 	while (*s) {
 		char *colon;
@@ -1192,6 +1223,9 @@ static char **cgi_setup_env(http_conn_t *c,
 		}
 		*e++ = p;
 		cp = skip_whitespace(colon + 1);
+//NB: according to protocol, trailing whitespace is not part of header's value.
+//we can go to end = cp + strlen(cp) and truncate this whitespace, if any.
+//But do we care enough?
 		p += 1 + sprintf(p, fmt, (int)(colon - s), s, cp);
 		s = cp + strlen(cp) + 1;
 	}
@@ -1200,7 +1234,15 @@ static char **cgi_setup_env(http_conn_t *c,
 		for (i = 0; environ[i] != NULL; i++)
 			*e++ = environ[i];
 	*e = NULL;
-	return envp;
+	/* The belt for the ENVBUF_SIZE accounting (which says this
+	 * can't happen): envbuf[] is budgeted as
+	 * [strings (their formula terms + the paranoia)][slots' worst case],
+	 * so strings may never rise past the slot array's base - crossing
+	 * even the unused part of the reserved slots would mean that
+	 * the strings' side of the accounting was inflated */
+	if (p > (char*)G.envp)
+		bb_error_msg_and_die("BUG: envbuf[] overflow");
+	return;
 #undef ENVV
 }
 
@@ -1264,7 +1306,6 @@ static int cgi_start(http_conn_t *c,
 	char appname[sizeof("uhttpd")];
 #endif
 	char *argv[2 + 2 * !BB_MMU];
-	char **envp;
 	int toCgi[2];   /* [0]: CGI's stdin, [1]: ours */
 	int fromCgi[2]; /* [0]: ours, [1]: CGI's stdout */
 	char *dir;
@@ -1272,7 +1313,6 @@ static int cgi_start(http_conn_t *c,
 	unsigned t_alarm;   /* -t: the CGI's alarm() seconds (maybe per -n PREFIX) */
 	int idx_n;
 
-	envp = NULL;
 	t_alarm = G.cgi_timeout_sec;
 	/* -n concurrent-CGI limit at work: the counter is shared by all
 	 * workers (see main()), the check-and-increment below is an
@@ -1304,11 +1344,8 @@ static int cgi_start(http_conn_t *c,
 	if (!c->cgi_outbuf) {
 		c->cgi_outbuf = xmalloc(CGI_BUFSIZE);
 	}
-	if (ver) {
-		envp = cgi_setup_env(c, script_name, path_info, query, ver);
-		if (!envp)
-			goto err;
-	} /* else: we are going to create a dirlist child */
+	if (ver) /* else: we are going to create a dirlist child */
+		cgi_setup_env(c, script_name, path_info, query, ver);
 #define dirfd ((int)(uintptr_t)query)
 
 	// O_CLOEXEC: we never leak our pipe ends into CGIs (and their
@@ -1331,13 +1368,13 @@ static int cgi_start(http_conn_t *c,
 	 * Done here, not in the child: vfork shares memory, the child
 	 * must not write to it */
 	dir = strrchr(script_name, '/');
-	if (envp) { // unless dirlist child...
+	if (ver) { // unless dirlist child (ver == NULL: not an HTTP request)...
 		*dir = '\0';
 		argv[0] = dir + 1;
 		argv[1] = NULL;
 		USE_FOR_MMU(pid = vfork();)
 	} USE_FOR_MMU(else pid = fork();)
-	// ^^^ The dirlist child (envp == NULL) can generate
+	// ^^^ The dirlist child (ver == NULL) can generate
 	// large listing and block on output pipe.
 	// With vfork this can trivially deadlock.
 	// On NOMMU we re-exec, vfork is fine (and the only possibility):
@@ -1356,7 +1393,7 @@ static int cgi_start(http_conn_t *c,
 		if (t_alarm)
 			alarm(t_alarm); // -t (or this PREFIX's own -t): a hung CGI dies of SIGALRM
 
-		if (!envp) { // dirlist?
+		if (!ver) { // dirlist?
 #if BB_MMU
 			// dirlist gets four extra O_CLOEXEC'ed fds which are still open.
 			// It does not care.
@@ -1379,7 +1416,7 @@ static int cgi_start(http_conn_t *c,
 			goto cannot_exec;
 		}
 		/* _NOT_ execvp: no PATH search, argv[0] is a plain name */
-		execve(argv[0], argv, envp);
+		execve(argv[0], argv, G.envp);
 		bb_perror_msg("can't execute '%s'", argv[0]);
  cannot_exec:
 		/* Report via the CGI channel, the parent relays it */
@@ -1396,8 +1433,9 @@ static int cgi_start(http_conn_t *c,
 		_exit(127);
 	}
 #undef dirfd
-	// Parent or fork failure
-	//free(envp); // WRONG, double-free! (see another free() at err:)
+	// Parent or fork failure.
+	// (No free(envp) here: G.envp[] is envbuf[]'s memory,
+	// the parent can simply reuse it for the next CGI)
 	close(toCgi[0]);
 	close(fromCgi[1]);
 	if (pid < 0) {
@@ -1407,7 +1445,6 @@ static int cgi_start(http_conn_t *c,
 		goto err;
 	}
 	// Parent
-	free(envp);
 
 	if (G.verbose >= 2) {
 		*dir = '/';
@@ -1437,7 +1474,6 @@ static int cgi_start(http_conn_t *c,
 	return 1;
 
  err:
-	free(envp);
 	free(c->cgi_outbuf);
 	c->cgi_outbuf = NULL;
 	c->persistent = 0;
@@ -1704,6 +1740,11 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			path_info = slash + 1;
 			*slash = '\0'; /* url is SCRIPT_NAME now */
 		}
+		/* env gets "SCRIPT_FILENAME=" + home + script_name:
+		 * refuse absurd lengths (envbuf[] is sized for sane ones,
+		 * no real CGI lives at such a path anyway) */
+		if (G.home_httpd_len + strlen(url) > MAX_SCRIPT_PATH_LEN)
+			goto not_found;
 		if (stat(url + 1, &st) == 0
 		 && S_ISREG(st.st_mode)
 		 && (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))
@@ -2623,8 +2664,26 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	unsigned idle_sec = 20;
 	unsigned tcp_ka_sec = 0;
 	unsigned nworkers = 0; /* 0: auto */
+	unsigned env_cnt = 0;
 
-	INIT_G();
+	/* The CGI environ builder appends our environ's entries
+	 * (envp[] slots, one pointer each) and the terminating NULL
+	 * to the env vars it constructs in envbuf[] - count them now,
+	 * INIT_G() appends the slot space right past sizeof(G) */
+	if (environ) /* yes, environ can be NULL: zero-env programs on some libcs */
+		for (env_cnt = 0; environ[env_cnt] != NULL; env_cnt++)
+			continue;
+	INIT_G((env_cnt + 1) * sizeof(char *));
+	G.environ_cnt = env_cnt;
+	/* The very end of envbuf[]'s tail, incl. the slack above:
+	 * the envp[] pointer array ends exactly here */
+	G.envbuf_end = (char*)&G + sizeof(G) + (env_cnt + 1) * sizeof(char*);
+	/* The envp[] slot array's worst-case base (request-independent):
+	 * the fixed vars, at most one slot per header line (the request
+	 * line is not one: a spare), our environ's entries, the NULL one */
+	G.envp = (char**) (G.envbuf_end
+		- (FIXED_ENVVAR_COUNT + MAX_HDR_LINES
+		   + G.environ_cnt + 1) * sizeof(char*));
 
 #if ENABLE_LOCALE_SUPPORT
 	/* Undo busybox.c: we want to speak English in http (dates etc) */
@@ -2671,6 +2730,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	while (len > 0 && G.cgi_prefix[len - 1] == '/')
 		len--;
 	G.cgi_prefix_len = len;
+	G.home_httpd_len = strlen(G.home_httpd); /* for the CGI name cap */
 	if (!G.index_files) {
 		/* OpenWrt's uhttpd also tries index.htm, default.html, default.htm.
 		 * Add them if someone actually needs them */
