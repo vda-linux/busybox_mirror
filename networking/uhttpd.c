@@ -277,6 +277,13 @@ enum {
 enum {
 	/* Max size of request line + headers */
 	REQ_BUFSIZE = 8 * 1024,
+	/* Max lines in request line + headers, request line included
+	 * (431 for requests; not enforced for CGI output).
+	 * Legit clients send <30 lines. This also bounds per-line work
+	 * we do later (env var creation: the "HTTP_" prefix and the
+	 * envp[] pointer per line).
+	 */
+	MAX_HDR_LINES = 100,
 	/* Response headers we generate. Longest: 206 with Content-Type,
 	 * Last-Modified, ETag, Content-Range, "Connection: close" (~340 bytes)
 	 * Must be a multiple of 4 (to keep rdbuf[] 4-byte aligned)
@@ -375,6 +382,17 @@ struct cgi_limit {
 	unsigned limit;     /* max concurrent CGIs matching prefix */
 	unsigned t_sec;     /* -t override for matching CGIs (0: use global -t) */
 };
+
+/* Scan state of a header block (rdbuf[] request headers, CGI output
+ * headers in cgi_outbuf[]). We scan the buffer on every read; without
+ * remembering the position we'd rescan the same bytes again and again
+ * (a "slowloris" client feeds the request in many tiny pieces,
+ * each piece triggers a scan).
+ */
+typedef struct hdr_scan {
+	unsigned pos;   /* offset of the start of the current (maybe still incomplete) line */
+	unsigned lines; /* complete lines seen so far (the empty terminator line is not one) */
+} hdr_scan_t;
 
 struct globals {
 	ioloop_state_t io;
@@ -479,6 +497,8 @@ typedef struct http_conn {
 //can we use obuf as cgi_outbuf?
 	unsigned cgi_outlen;    /* bytes in cgi_outbuf[] */
 	unsigned cgi_outsent;   /* of them, sent to the socket */
+	hdr_scan_t req_scan;    /* header-block scan state of rdbuf[] */
+	hdr_scan_t cgi_scan;    /* schema of the CGI's output headers in cgi_outbuf[] */
 	char obuf[HDR_BUFSIZE];
 	char rdbuf[REQ_BUFSIZE];
 } http_conn_t;
@@ -645,23 +665,38 @@ static void set_up_error_in_obuf(http_conn_t *c, int status)
 
 //TODO: reject raw (unencoded) control chars (other than CR, LF, TAB)
 //anywhere in request line + headers: path_decode_in_place() only checks
-//encoded ones. Could be done in the same scan which finds the end of headers.
-/* Returns length of request line + headers (incl. the empty line),
- * or 0 if not complete yet. Accepts both CRLF and bare LF.
- */
-static unsigned find_end_of_headers(const char *buf, unsigned len)
-{
-	const char *p = buf;
-	const char *end = buf + len;
+//encoded ones. To be done when the header lines are walked for dispatch
+//(the get_line loop in handle_request()): field names are validated and
+//upcased in that same pass.
 
-//FIXME: this needs optimizing to not repeatedly search from the start
-	while ((p = memchr(p, '\n', end - p)) != NULL) {
-		p++;
-		if (p < end && *p == '\r')
-			p++;
-		if (p < end && *p == '\n')
-			return p + 1 - buf;
+/* Returns >0: length of request line + headers (incl. the empty line).
+ * 0: not complete yet. Accepts both CRLF and bare LF line ends.
+ * Also counts lines in hs->lines - callers may bail out on too many
+ * (a per-line check is not worth its cost here, a check per read is).
+ */
+static unsigned find_end_of_headers(hdr_scan_t *hs, const char *buf, unsigned len)
+{
+	unsigned lines = hs->lines;
+
+	while (hs->pos < len) {
+		const char *line = buf + hs->pos;
+		const char *nl = memchr(line, '\n', len - hs->pos);
+		unsigned linelen;
+
+		if (!nl) {
+			/* The last line is not complete yet */
+			break;
+		}
+		linelen = nl - line;
+		if (linelen == 0 || (linelen == 1 && *line == '\r')) {
+			/* Empty line: the header block ends here */
+			hs->lines = lines;
+			return nl + 1 - buf;
+		}
+		hs->pos = nl + 1 - buf;
+		hs->lines = ++lines;
 	}
+	hs->lines = lines;
 	return 0;
 }
 
@@ -957,7 +992,7 @@ static int cgi_read_stdout(void *this)
 	c->cgi_outlen += n;
 	refresh_conn_close_deadline(c);
 	if (c->state == CS_CGI_HDRS) {
-		unsigned hdrlen = find_end_of_headers(c->cgi_outbuf, c->cgi_outlen);
+		unsigned hdrlen = find_end_of_headers(&c->cgi_scan, c->cgi_outbuf, c->cgi_outlen);
 
 		if (hdrlen == 0) {
 			if (c->cgi_outlen != CGI_BUFSIZE) {
@@ -1335,6 +1370,7 @@ static int cgi_start(http_conn_t *c,
 	//close_on_exec_on(fromCgi[0]); // done by pipe2(O_CLOEXEC)
 	c->state = CS_CGI_HDRS;
 	c->cgi_outlen = c->cgi_outsent = 0;
+	memset(&c->cgi_scan, 0, sizeof(c->cgi_scan)); /* new output headers */
 	/* The last deadline so far was armed back when the request
 	 * was still being received (plain -T). Re-arm it with the
 	 * CGI's -t: a CGI which produces nothing for up to -T SEC
@@ -1839,18 +1875,27 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
  */
 static int try_to_handle_request(http_conn_t *c)
 {
-	unsigned reqlen = find_end_of_headers(c->rdbuf, c->rdlen);
+	unsigned reqlen = find_end_of_headers(&c->req_scan, c->rdbuf, c->rdlen);
 
+	if (c->req_scan.lines > MAX_HDR_LINES)
+		goto too_large; /* even a complete block: too many lines to be nice */
 	if (reqlen == 0) {
 		if (c->rdlen != REQ_BUFSIZE)
-			return 0;
+			return 0;   /* just need more request data */
+		/* Headers don't fit (no empty line in REQ_BUFSIZE bytes) */
+ too_large:
+		/* 431: can't be nice to everyone, decline */
 		c->persistent = 0;
 		c->drain_input = 1; /* client may still be sending headers */
 		c->rdlen = 0;
+		memset(&c->req_scan, 0, sizeof(c->req_scan));
 		set_up_error_in_obuf(c, ST_HDRS_TOO_LARGE);
 		return 1;
 	}
 	handle_request(c, reqlen);
+	/* Whatever is in rdbuf[] now, it is the next request's beginning
+	 * (or body bytes to forward): the line scanner starts over */
+	memset(&c->req_scan, 0, sizeof(c->req_scan));
 	if (c->state == CS_CGI_HDRS) {
 		/* CGI started: it took over rdbuf[] (the request, and any
 		 * body bytes which arrived with it) */
