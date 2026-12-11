@@ -1276,9 +1276,11 @@ static uint32_t next_token(uint32_t expected)
 				c = *s++ = nextchar(&pp);
 				/* awk 'BEGIN { print "unterminated\
 				 * '
-				 * results in NUL here after nextchar() eats \<newline>
+				 * results in NUL here after nextchar() eats \<newline>.
+				 * But "\0", "\000" and "\x00" also decode to NUL:
+				 * only a NUL read from the program text ends the string.
 				 */
-				if (c == '\0')
+				if (c == '\0' && pp[-1] == '\0')
 					syntax_error(EMSG_UNEXP_EOS);
 				p = pp;
 			}
