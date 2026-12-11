@@ -748,6 +748,9 @@ static char *get_line(char **pp, smallint hdr_name)
 			if (ch == '/') // 2F: reject
 				return NULL;
 			if (ch < ':') { // '-','.',0-9: 2D,2E,30..39: accept verbatim
+				//NB: if you allow more than '.' and '-' in names here,
+				//change cgi_setup_env() accordingly: it maps
+				//"every char < '0'" there to '_'
 				p++;
 				continue;
 			}
@@ -1102,19 +1105,17 @@ static char **cgi_setup_env(http_conn_t *c,
 	 * line's NUL ends them */
 	hdr = ver + strlen(ver) + 1;
 
-	/* Count lines with a ':' (only those become envp[] entries):
-	 * envp[] needs the exact count */
+	/* Count header lines: envp[] needs the exact count.
+	 * (Every line here is a validated "NAME: ..." - get_line() checked:
+	 * each line is exactly one env entry, just count the lines) */
 	s = hdr;
 	while (*s) {
 		if (*s == '\n') { /* the previous line ended "\r\n" */
 			s++;
 			continue; /* (re-test *s: it may be the blank line's NUL) */
 		}
-		s = strchrnul(s, ':');
-		if (*s++ != '\0') {
-			nhdr++;
-			s += strlen(s) + 1;
-		}
+		nhdr++;
+		s += strlen(s) + 1; /* the line, then the next one */
 	}
 
 // TODO: we can have a fixed, one per worker (not per conn) temporary envvar buffer
@@ -1168,37 +1169,31 @@ static char **cgi_setup_env(http_conn_t *c,
 	s = hdr;
 	while (*s) {
 		char *colon;
+		char *cp;
 		const char *fmt = "HTTP_%.*s=%s";
 
 		if (*s == '\n') { /* the previous line ended "\r\n" */
 			s++;
 			continue;
 		}
-		colon = strchrnul(s, ':');
-		if (*colon != '\0') {
-			char *cp = s;
-
-			if (STRNCASECMP(s, "Content-Type:") == 0)
-				fmt += 5; /* no HTTP_ prefix */
-			/* a-z => A-Z, not-alnum => '_' */
-			while (cp < colon) {
-				char ch = (*cp & ~0x20); /* toupper, for A-Za-z */
-
-				if ((unsigned)(ch - 'A') <= ('Z' - 'A')) {
-					*cp++ = ch;
-					continue;
-				}
-				if (!isdigit(*cp))
-					*cp = '_';
-				cp++;
-			}
-			*e++ = p;
-			cp = skip_whitespace(colon + 1);
-			p += 1 + sprintf(p, fmt, (int)(colon - s), s, cp);
-			s = cp + strlen(cp) + 1;
-		} else {
-			s = colon + 1;
+		if (STRNCMP(s, "CONTENT-TYPE:") == 0)
+			fmt += 5; /* no HTTP_ prefix */
+		/* Map the name in place, and find its end - in one walk.
+		 * Names arrive upcased and validated ("NAME:" form): ':'
+		 * always exists, and only '-' and '.' can remain in a name
+		 * which need mapping (everything else there is [A-Z0-9_]).
+		 * NB: if get_line() is expanded to allow more than
+		 * '.' and '-' in names, change this here too! */
+		colon = s;
+		while (*colon != ':') {
+			if (*colon < '0') /* i.e. '.' or '-' */
+				*colon = '_';
+			colon++;
 		}
+		*e++ = p;
+		cp = skip_whitespace(colon + 1);
+		p += 1 + sprintf(p, fmt, (int)(colon - s), s, cp);
+		s = cp + strlen(cp) + 1;
 	}
 	/* The rest of our environment (PATH etc) */
 	if (environ)
