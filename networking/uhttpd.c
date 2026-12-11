@@ -429,6 +429,9 @@ struct globals {
 } while (0)
 
 #define STRNCASECMP(a, str) strncasecmp((a), (str), sizeof(str)-1)
+/* For scanning request headers: their names are upcased by get_line(),
+ * plain strncmp is enough (and CGI-visible env vars agree on the case) */
+#define STRNCMP(a, str) strncmp((a), (str), sizeof(str)-1)
 
 enum {
 	f_opt_foreground, // f
@@ -664,10 +667,10 @@ static void set_up_error_in_obuf(http_conn_t *c, int status)
 }
 
 //TODO: reject raw (unencoded) control chars (other than CR, LF, TAB)
-//anywhere in request line + headers: path_decode_in_place() only checks
-//encoded ones. To be done when the header lines are walked for dispatch
-//(the get_line loop in handle_request()): field names are validated and
-//upcased in that same pass.
+//in header VALUES and in the request line's method: header NAMES are
+//now validated+upcased by get_line(), path_decode_in_place() checks
+//the URL. A raw NUL etc in a value lands in the CGI env as-is
+//(sprintf "%s" cuts at it - not a framing hazard, just ugly).
 
 /* Returns >0: length of request line + headers (incl. the empty line).
  * 0: not complete yet. Accepts both CRLF and bare LF line ends.
@@ -700,16 +703,74 @@ static unsigned find_end_of_headers(hdr_scan_t *hs, const char *buf, unsigned le
 	return 0;
 }
 
-/* NUL-terminate the line at *pp (stripping CR), advance *pp to the next one */
-static char *get_line(char **pp)
+/* NUL-terminate the line at *pp (stripping CR), advance *pp to the next one.
+ * hdr_name: this line is a "NAME: value" header line: upcase NAME in place
+ * and validate it. Strict: only letters, digits, '-', '.', '_' pass
+ * (stricter than RFC 9110 token: !#$%&'*+^`|~ are all legal tokens,
+ * but look more like a shell attack than a legit header name).
+ * Space/tab before ':' (RFC says: reject - smulls an ambiguous name),
+ * folded lines (start with a space), control chars and 0x80+ also reject.
+ * A NAME without ':' (e.g. garbage) rejects. The name can't be empty.
+ * Returns the line; NULL on a bad name (caller: respond 400).
+ * The empty line (end of the header block) is accepted.
+ */
+static char *get_line(char **pp, smallint hdr_name)
 {
 	char *s = *pp;
-	char *e = strchrnul(s, '\n');
+	char *p = s;
 
-	*pp = *e ? e + 1 : e;
-	if (e > s && e[-1] == '\r')
-		e--;
-	*e = '\0';
+	if (hdr_name) {
+		while (1) {
+			unsigned char ch = *p;
+			/* a-z becomes A-Z, A-Z stays - test for either */
+			unsigned char uch = ch & ~0x20;
+
+			if ((unsigned char)(uch - 'A') <= 'Z' - 'A') {
+				if (ch != uch)
+					*p = uch; // store only if modified
+				p++;
+				continue;
+			}
+			if (ch < '-') { // 00..2C: reject (unless it's empty line)
+				// NUL, control chars, space, !"#$%&'()*+,
+				// all bad in a name.
+				// (RFCs allow !#$%&'*+ but we don't, looks dangerous.)
+				// CR/LF as the *first* bytes is the empty line
+				// (end of the header block): special-case this.
+				if (p == s
+				 && (ch == '\n'                    // we accept "\n" too
+				  || (ch == '\r' && p[1] == '\n')) // "\r\n" per protocol
+				) {
+					goto is_empty_line;
+				}
+				return NULL;
+			}
+			if (ch == '/') // 2F: reject
+				return NULL;
+			if (ch < ':') { // '-','.',0-9: 2D,2E,30..39: accept verbatim
+				p++;
+				continue;
+			}
+			if (ch == ':') // 3A (directly after ch < ':' check, saves code)
+				break; // the name ends
+			if (ch == '_') { // 5F: accept verbatim (rare, but is used IRL)
+				p++;
+				continue;
+			}
+			return NULL; // BTW: ^|~ aka 5E,7C,7E are valid per RFCs too, but look more like shell attack than legitimate headers
+		}
+		if (p == s)
+			return NULL; // ": value": the name is empty
+	}
+ is_empty_line: ;
+	/* The '\n' is necessarily after the (valid, or absent) name -
+	 * continue the scan from where the name scan stopped.
+	 * find_end_of_headers() guarantees '\n' exists, strchr can't fail */
+	p = strchr(p, '\n');
+	*pp = p + 1;
+	if (p != s && p[-1] == '\r')
+		p--;
+	*p = '\0';
 	if (G.verbose >= 3)
 		bb_error_msg("H:'%s'", s);
 	return s;
@@ -1504,7 +1565,11 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	/* (Fits into obuf[HDR_BUFSIZE] together with other 301 headers) */
 	char location[sizeof("Location: ") + 224];
 
-	c->rdbuf[reqlen - 1] = '\0'; /* was the last '\n' */
+	/* NB: no NUL is planted to terminate the request block:
+	 * find_end_of_headers() guarantees each line ends with '\n'
+	 * (the empty last line included), so strchr in get_line()
+	 * never scan past it. get_line() NUL-terminates each line as
+	 * it consumes it - that's what later string walks step on. */
 	c->persistent = 0;
 	c->method = METHOD_UNKNOWN;
 	c->file_ofs = 0;
@@ -1515,7 +1580,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	 * get_line() NUL-terminates it: the method is the string
 	 * at c->rdbuf[0] from here on */
 	next_line = c->rdbuf;
-	url = get_line(&next_line);
+	url = get_line(&next_line, 0); /* the request line: not a NAME: line */
 	if (MATCH_ALIGNED_4BYTES(c->rdbuf, 'G','E','T',' ')) {
 		/* GET: most common */
 		c->method = METHOD_GET;
@@ -1551,15 +1616,20 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	}
 	*ver = '\0'; /* the URL ends here */
 
-	/* Process headers */
-	while (*(line = get_line(&next_line)) != '\0') {
-		if (STRNCASECMP(line, "Connection:") == 0) {
-			/* (lists like "Connection: foo, close" aren't recognized) */
-			line = skip_whitespace(line + sizeof("Connection:")-1);
+	/* Process headers (names arrive upcased) */
+	while (1) {
+		line = get_line(&next_line, 1);
+		if (!line) // A header line has no valid "NAME:" form: respond 400
+			goto bad;
+		if (!line[0])
+			break;
+		if (STRNCMP(line, "CONNECTION:") == 0) {
+			/* (lists like "CONNECTION: foo, close" aren't recognized) */
+			line = skip_whitespace(line + sizeof("CONNECTION:")-1);
 			if (strcasecmp(line, "close") == 0)
 				c->persistent = 0;
 		} else
-		if (STRNCASECMP(line, "Content-Length:") == 0) {
+		if (STRNCMP(line, "CONTENT-LENGTH:") == 0) {
 			/* (bodies are only read for CGI) */
 			if (c->content_length_from_peer >= 0)
 				goto bad; /* two Content-Length headers */
@@ -1567,34 +1637,34 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 			// headers (even equal values) make request framing ambiguous, reject.
 			// (Bogus values "42, 42", "11junk", "+11" are separately rejected by
 			// the strict BB_STRTOOFF parse below - it requires a clean decimal number.)
-			line = skip_whitespace(line + sizeof("Content-Length:")-1);
+			line = skip_whitespace(line + sizeof("CONTENT-LENGTH:")-1);
 			c->content_length_from_peer = BB_STRTOOFF(line, NULL, 10);
 			if (errno || c->content_length_from_peer < 0)
 				goto bad;
 		} else
-		if (STRNCASECMP(line, "Transfer-Encoding:") == 0) {
+		if (STRNCMP(line, "TRANSFER-ENCODING:") == 0) {
 			have_transfer_encoding = 1;
 		} else
-		if (STRNCASECMP(line, "Expect:") == 0) {
-			line = skip_whitespace(line + sizeof("Expect:")-1);
+		if (STRNCMP(line, "EXPECT:") == 0) {
+			line = skip_whitespace(line + sizeof("EXPECT:")-1);
 			if (strcasecmp(line, "100-continue") == 0)
 				expect_continue = 1;
 		} else
 		/* Range: "send only these bytes" (resume, seeking): 206 */
-		if (STRNCASECMP(line, "Range:") == 0) {
+		if (STRNCMP(line, "RANGE:") == 0) {
 			have_range = parse_range(line + 6, &first, &last);
 		} else
 		/* If-Range: "honor Range only if file is still this version" */
-		if (STRNCASECMP(line, "If-Range:") == 0) {
-			if_range = skip_whitespace(line + sizeof("If-Range:")-1);
+		if (STRNCMP(line, "IF-RANGE:") == 0) {
+			if_range = skip_whitespace(line + sizeof("IF-RANGE:")-1);
 		} else
 		/* If-None-Match: "my cached copy has this ETag": 304 if current */
-		if (STRNCASECMP(line, "If-None-Match:") == 0) {
-			if_none_match = skip_whitespace(line + sizeof("If-None-Match:")-1);
+		if (STRNCMP(line, "IF-NONE-MATCH:") == 0) {
+			if_none_match = skip_whitespace(line + sizeof("IF-NONE-MATCH:")-1);
 		} else
 		/* If-Modified-Since: "my copy is from this date": 304 if current */
-		if (STRNCASECMP(line, "If-Modified-Since:") == 0) {
-			if_mod_since = skip_whitespace(line + sizeof("If-Modified-Since:")-1);
+		if (STRNCMP(line, "IF-MODIFIED-SINCE:") == 0) {
+			if_mod_since = skip_whitespace(line + sizeof("IF-MODIFIED-SINCE:")-1);
 		}
 	}
 

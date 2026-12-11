@@ -1,0 +1,123 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# Header field names are upcased in place and validated in get_line():
+# only letters, digits, '-', '.', '_' pass (stricter than RFC 9110 token
+# chars: the rest of them looks more like a shell attack than a real
+# header). Bad named lines get a 400, the request is not guessed at.
+cat >http/cgi-bin/env.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+env | grep '^HTTP_' | sort
+EOF
+chmod +x http/cgi-bin/env.cgi
+
+bad_name() { # bad_name "HEADER-LINE" : must give an exact 400
+	printf 'GET /hello.txt HTTP/1.1\r\nHost: t\r\n%s\r\n\r\n' "$1" \
+		| nc local:uhttpd.socket >RESPONSE.log || true
+	# Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+	# (not grep -v: it adds a newline if the last line has none)
+	sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+	if ! cmp -s EXPECTED-400.cmp RESPONSE.cmp; then
+		echo "header line was: '$1'"
+		echo "--- expected:"; od -c EXPECTED-400.cmp
+		echo "--- got:";      od -c RESPONSE.cmp
+		die "FAIL: this header line was not rejected"
+	fi
+}
+printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED-400.cmp
+printf 'Hello\n' >http/hello.txt
+
+bad_name 'Content-Length : 5'     # space before the colon
+bad_name 'Connection$: 1'         # RFC-token, but attack-looking: rejected
+bad_name 'Foo Bar: 1'             # space inside the name
+bad_name ': value'                # empty name
+bad_name 'Conn/ection: 1'         # '/' is not a name char
+bad_name 'Con_><_nection: 1'      # control-ish chars in the name
+bad_name "$(printf 'Conn\001ection: 1')" # a real control char
+
+# obs-fold: a line starting with a space is not a NAME line
+printf 'GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n and more\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+if ! cmp -s EXPECTED-400.cmp RESPONSE.cmp; then
+	echo "--- expected (folded line):"; od -c EXPECTED-400.cmp
+	echo "--- got:";              od -c RESPONSE.cmp
+	die "FAIL: a folded header line was not rejected"
+fi
+
+# A raw NUL byte is not a line terminator. Once - by convention of
+# "testsuite" you may call it paranoia - a NUL here would end up looking
+# like the empty line, and the headers after it (a Content-Length
+# header, say) would be silently swallowed: the request would be
+# mis-framed. 400, not a served request with a swallowed tail.
+printf 'GET /hello.txt HTTP/1.1\r\nHost: t\r\n\0evil\r\nX-Thing: 1\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+if ! cmp -s EXPECTED-400.cmp RESPONSE.cmp; then
+	echo "--- expected (NUL-starting line):"; od -c EXPECTED-400.cmp
+	echo "--- got:";                     od -c RESPONSE.cmp
+	die "FAIL: a NUL-starting line masqueraded as end of headers"
+fi
+
+# Contrary to the rejects: a legal exotic name is served, NOT a 400.
+# And its NAME gets upcased (case-insensitive protocol) before it
+# reaches the CGI as HTTP_*: observe via env.cgi.
+printf 'GET /cgi-bin/env.cgi HTTP/1.1\r\nHost: t\r\nx-custom_hEader-x.1: v\r\nConnection: close\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+if ! grep -q '^HTTP_X_CUSTOM_HEADER_X_1=v\r\?$' RESPONSE.log; then
+	echo "--- got:"
+	sed -e 's/\r/<CR>/' RESPONSE.log
+	die "FAIL: the exotic header did not reach the CGI env, upcased"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
