@@ -30,7 +30,7 @@
 //    -S              Do not follow symbolic links outside of the docroot
 //+   -D              Do not allow directory listings, send 403 instead
 //    -R              Enable RFC1918 filter
-//    -n count        Maximum allowed number of concurrent script requests
+//+   -n count        Maximum allowed number of concurrent script requests
 //+   -N count        Maximum allowed number of concurrent connections
 //    -l string       URL prefix for Lua handler
 //    -L file         Path to Lua handler script, -l and -L may be repeated in pairs
@@ -69,6 +69,9 @@
 //usage:     "\n	-k SEC		Timeout between requests (default 20, 0: single request per connect)"
 //usage:     "\n	-A SEC		TCP keepalive probe interval (default: off)"
 //usage:     "\n	-t SEC		CGI timeout: sends ALRM, overrides -T for CGIs (default 60, 0: off)"
+//usage:     "\n	-n NUM[:[SEC][:/PREFIX]]	Max NUM concurrent CGIs (default no limit)"
+//usage:     "\n					SEC: CGI timeout"
+//usage:     "\n					longest PREFIX match wins (50, 3:30:/cgi-bin/cgit)"
 //usage:     "\n	-x PREFIX	CGI URL prefix (default /cgi-bin)"
 //usage:	IF_LONG_OPTS(
 //usage:     "\n	--workers N	Worker processes (default: number of CPUs)"
@@ -137,13 +140,13 @@
  * a forked child writes it to a pipe, the conn relays it like a
  * CGI's stdout (uhttpd_dirlist.c, #included).
  *
- * TODO (in rough order): -n max concurrent CGIs (503),
- * chunked responses (keep-alive for CGIs without Content-Length),
+ * TODO (in rough order): chunked responses (keep-alive for CGIs without Content-Length),
  * -i .ext=path interpreters, splice() CGI stdout -> socket, TLS.
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
 #include <linux/sockios.h> /* SIOCOUTQ */
+#include <sys/mman.h> /* mmap for -n counters shared with workers */
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h> /* dirlist needs this */
@@ -156,6 +159,107 @@
 # define dbg(...) ((void)0)
 #endif
 
+//
+// Atomic counter operations
+//
+#if 0 //defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)) && defined(__GCC_ASM_FLAG_OUTPUTS__)
+// x86-specific code works, and a bit smaller than the generic one which
+// compiles into asm which uses "lock cmpxchg". But it has a problem with
+// "worker exited, zero out counts" code, zeroing can occur between speculative
+// update and its "undo". A smarter clearing code can deal with this, but
+// it would defeat the size optimization.
+// DEC
+static ALWAYS_INLINE int atomic_dec_and_test_negative(volatile int *p)
+{
+	int result;
+	asm volatile (
+"\n	lock decl	%0"
+	: "+m" (*p), "=@ccs" (result) // this is a GCC feature which exposes SF flag directly
+	:
+	: "cc", "memory"
+	);
+	return result;
+}
+static ALWAYS_INLINE void atomic_inc(volatile int *p)
+{
+	asm volatile (
+"\n	lock incl	%0"
+	: "+m" (*p)
+	:
+	: "cc", "memory"
+	);
+}
+static ALWAYS_INLINE void atomic_dec_if_not_zero(volatile int *p)
+{
+	if (atomic_dec_and_test_negative(p))
+		atomic_inc(p);
+}
+// INC
+static ALWAYS_INLINE int atomic_exchange_and_inc(volatile int *p)
+{
+	int reg = 1;
+	asm volatile (
+"\n	lock xaddl	%1,%0"
+	: "+m" (*p), "=r" (reg)
+	: "1" (reg)
+	: "cc", "memory"
+	);
+	return reg;
+}
+static ALWAYS_INLINE void atomic_exchange_and_inc_undo(volatile int *p)
+{
+	asm volatile (
+"\n	lock decl	%0"
+	: "+m" (*p)
+	:
+	: "cc", "memory"
+	);
+}
+static ALWAYS_INLINE int atomic_inc_up_to(volatile int *p, int limit)
+{
+	int old;
+	if (*p >= limit) // lockless check first (avoids two locked RMW cycles)
+		return 1;
+	old = atomic_exchange_and_inc(p);
+	if (old >= limit) {
+		atomic_exchange_and_inc_undo(p);
+		return 1;
+	}
+	return 0;
+}
+#elif 0 //defined(MY_ARCH)
+// If your arch/compiler has no __sync_bool_compare_and_swap
+// or has more efficient way of doing this, place it here.
+#else
+// Non-arch-specific implementation
+// DEC
+static ALWAYS_INLINE void atomic_dec_if_not_zero(volatile int *p)
+{
+	int old;
+	do {
+		old = *p;
+		if (old == 0) {
+			break;
+		}
+	} while (!__sync_bool_compare_and_swap(p, old, old - 1));
+}
+// INC
+static ALWAYS_INLINE int atomic_inc_up_to(volatile int *p, int limit)
+{
+	int old;
+	do {
+		old = *p;
+		if (old >= limit) {
+			return 1;
+		}
+	} while (!__sync_bool_compare_and_swap(p, old, old + 1));
+	return 0;
+}
+#endif
+
+//
+// uhttpd per se starts here
+//
 #include "uhttpd_dirlist.c"
 
 // All this just to optimize matching "GET "/"HEAD"/etc:
@@ -266,6 +370,12 @@ static const char status_text[] ALIGN1 =
 	"Service Unavailable" "\0"
 ;
 
+struct cgi_limit {
+	const char *prefix; /* what script names must start with ("" matches all) */
+	unsigned limit;     /* max concurrent CGIs matching prefix */
+	unsigned t_sec;     /* -t override for matching CGIs (0: use global -t) */
+};
+
 struct globals {
 	ioloop_state_t io;
 	int verbose;            /* must be int (used by getopt32) */
@@ -283,6 +393,13 @@ struct globals {
 	const char *cgi_prefix;
 	/* -t: CGI runtime limit, alarm() seconds (0: off) */
 	unsigned cgi_timeout_sec;
+	/* -n: limits on concurrent CGIs (-n NUM[:T[:/PREFIX]], repeated) */
+	unsigned n_cgi_limits;
+	struct cgi_limit *cgi_limits;
+	/* [n_cgi_limits] running-CGI counters, shared by all workers
+	 * (mmap'ed before the workers are forked, inherited) */
+	int *cgi_counts;
+//TODO: space the counters one per 64-byte cacheline?
 	/* -h: document root, for SCRIPT_FILENAME */
 	const char *home_httpd;
 	smallint accepting_paused; /* full, not polling listening sockets */
@@ -305,6 +422,7 @@ enum {
 	A_opt_keepaive  , // A
 	I_opt_indexname , // I
 	N_opt_maxconn   , // N
+	n_opt_cgi_max   , // n
 	x_opt_cgi_pfx   , // x
 	t_opt_cgt_tmout , // t
 	D_opt_no_dirlist, // D
@@ -352,6 +470,8 @@ typedef struct http_conn {
 	off_t response_sent;    /* bytes of current response written to socket */
 	off_t file_ofs;
 	off_t file_end;
+	int cgi_n_idx;          /* -n: spec index charging this conn's CGI, -1: none */
+	unsigned cgi_timeout_us;/* from -t SEC, or from -n per-prefix -t override */
 	unsigned rdlen;         /* bytes in rdbuf[] */
 	unsigned olen, osent;   /* response headers in obuf[] */
 	/* CGI only (cgi_outbuf == NULL: this conn never ran one) */
@@ -378,12 +498,33 @@ static void refresh_conn_close_deadline(http_conn_t *c)
 	if (c->state >= CS_CGI_HDRS
 	 && (c->f21.read_fd >= 0 || c->f12.write_fd >= 0)
 	) {
-		/* -t SEC, 0: off. Capped in main, no overflow. */
-		unsigned t = G.cgi_timeout_sec * 1000000;
+		// -t SEC (maybe per-PREFIX via -n), 0: off
+		unsigned t = c->cgi_timeout_us;
+		// If it's larger than -T, use it
 		if (t > us)
 			us = t;
 	}
 	ioloop_set_timer12(c, us); // postpone conn close by -T (or -t) SEC
+}
+
+/* The CGI relay on this conn is over (response completed, or conn closed):
+ * give back its -n slot. The counter is shared by all workers.
+ * We deliberately release when the *relay* ends, not when the CGI process
+ * exits: we don't track CGI pids (auto-reap + alarm(), see the CGI
+ * section above), and a clientless orphan is bounded by its own alarm()
+ * anyway, so worst case it runs on "for free" for up to -t sec.
+ * The release saturates (can't go below zero): the master resets all
+ * counts when a worker dies (run_master), so its charges can't leak
+ * forever (a killed worker can't release its own slots).
+ */
+static void release_cgi_slot(http_conn_t *c)
+{
+	if (c->cgi_n_idx >= 0) {
+		int *cnt = &G.cgi_counts[c->cgi_n_idx];
+		atomic_dec_if_not_zero(cnt);
+		c->cgi_n_idx = -1;
+	}
+	c->cgi_timeout_us = 0;
 }
 
 static void resume_all_listening_sockets(void);
@@ -391,6 +532,7 @@ static void resume_all_listening_sockets(void);
 /* Frees c */
 static int close_conn_return_minus_1(http_conn_t *c, int rst)
 {
+	release_cgi_slot(c); /* -n: our CGI (if any) is over with this conn */
 	free(c->cgi_outbuf);
 	if (rst) {
 		/* Send RST, discard unsent data. Plain close() would send FIN
@@ -971,6 +1113,51 @@ static char **cgi_setup_env(http_conn_t *c,
 #undef ENVV
 }
 
+// -n: which limit applies to this script?
+// Longest PREFIX match wins; "" in a spec matches every script
+// (that's the "-n NUM" given without a PREFIX).
+// -1 if -n was not given: callers treat it as "no limit".
+//
+// PREFIX may name one script ("/cgi-bin/cgit"), or a directory
+// ("/cgi-bin/" or "/cgi-bin"). The match ends on a URL component
+// boundary: "/cgi-bin/cgit" does not match "/cgi-bin/cgit2.cgi",
+// it matches only that exact name, or a path below it ("/cgi-bin/cgit/x.cgi").
+// This lets an entire CGI *application* be limited with one option -
+// apps deployed as many fat scripts in one directory are the reason
+// -n exists, e.g. bugzilla: ~20 perl .cgi scripts, each spawning its
+// own (tens of MB) interpreter process:
+//   uhttpd -n 8:60:/bugzilla/ -n 2:300:/bugzilla/process_bug.cgi
+// (at most 8 bugzilla CGIs at once - but batch jobs capped at 2,
+// with their own larger -t; scripts not matched by any PREFIX are
+// governed by the "-n NUM" option given without one, if any).
+// NB: a PREFIX which matches no script (e.g. a typo) simply does
+// nothing: -n never turns into a refusal because of a bad PREFIX.
+static int find_cgi_limit(const char *script_name)
+{
+	int i;
+	int best = -1;
+	int best_len = 0;
+
+	for (i = 0; i < G.n_cgi_limits; i++) {
+		const char *pfx = G.cgi_limits[i].prefix;
+		int len = strlen(pfx);
+//can precalc and save len at init
+
+		if (len >= best_len
+		 && strncmp(script_name, pfx, len) == 0 // 1 "/c/pathxyz" matches "-n ...:/c/path"
+		 && (0 /*len == 0*/                     // 2 plain "-n LIMIT", prefix is "", everything matches this (no need to check separately, caught by check #4)
+		    || script_name[len] == '\0' // 3 exact match
+		    || script_name[len] == '/'  // 4 "/c/path/xyz" matches "-n ...:/c/path"
+		    || pfx[len-1] == '/'        // 5 "/c/path/xyz" matches "-n ...:/c/path/"
+		    )
+		) {
+			best = i;
+			best_len = len; // of equal lengths, the last -n wins [rationale?]
+		}
+	}
+	return best;
+}
+
 /* Run the CGI, morph the conn into a CGI relay.
  * script_name is "/cgi-bin/[/dirs/]x.cgi" (points into c->rdbuf[],
  * valid until we return), path_info is the URL after it.
@@ -991,8 +1178,37 @@ static int cgi_start(http_conn_t *c,
 	int fromCgi[2]; /* [0]: ours, [1]: CGI's stdout */
 	char *dir;
 	pid_t pid;
+	unsigned t_alarm;   /* -t: the CGI's alarm() seconds (maybe per -n PREFIX) */
+	int idx_n;
 
 	envp = NULL;
+	t_alarm = G.cgi_timeout_sec;
+	/* -n concurrent-CGI limit at work: the counter is shared by all
+	 * workers (see main()), the check-and-increment below is an
+	 * atomic CAS loop: no matter how many workers race here,
+	 * no more than limit CGIs are ever admitted.
+	 * Real CGIs only (ver != NULL): the internal dirlist child
+	 * does not consume -n slots (it is small and short-lived).
+	 * On failure we send 503 (drain_input: the client may
+	 * still be sending the body of the request it made).
+	 */
+	if (ver && (idx_n = find_cgi_limit(script_name)) >= 0) {
+		struct cgi_limit *cgi_n = &G.cgi_limits[idx_n];
+		int *cnt = &G.cgi_counts[idx_n];
+		int limit = cgi_n->limit;
+		if (atomic_inc_up_to(cnt, limit)) { // did we try to go above limit?
+			// yes: too many of CGIs (of this type) are running
+			dbg("-n hit for '%s'", cgi_n->prefix);
+			c->persistent = 0;
+			c->drain_input = 1;
+			set_up_error_in_obuf(c, ST_SERVICE_UNAVAILABLE);
+			return 0;
+		}
+		t_alarm = cgi_n->t_sec;
+		c->cgi_n_idx = idx_n;
+	}
+	c->cgi_timeout_us = t_alarm * 1000000;
+
 	/* A conn can run several CGIs (keep-alive): reuse the buffer */
 	if (!c->cgi_outbuf) {
 		c->cgi_outbuf = xmalloc(CGI_BUFSIZE);
@@ -1046,8 +1262,8 @@ static int cgi_start(http_conn_t *c,
 
 		signal(SIGPIPE, SIG_DFL); // re-enable "die on broken pipes"
 		signal(SIGCHLD, SIG_DFL); // re-enable "children inform us when they terminate"
-		if (G.cgi_timeout_sec)
-			alarm(G.cgi_timeout_sec); // -t: a hung CGI dies of SIGALRM
+		if (t_alarm)
+			alarm(t_alarm); // -t (or this PREFIX's own -t): a hung CGI dies of SIGALRM
 
 		if (!envp) { // dirlist?
 #if BB_MMU
@@ -1650,6 +1866,7 @@ static int try_to_handle_request(http_conn_t *c)
 static int close_conn_or_switch_to_reading_next_req(http_conn_t *c)
 {
 	ioloop_flow21_drop_read_fd(c); /* closes the file (NOP if none) */
+	release_cgi_slot(c); /* -n: a completed CGI gives its slot back */
 	if (c->f12.write_fd >= 0 || c->content_length_from_peer > 0) {
 		/* CGI request body is not fully forwarded: the rest would
 		 * be parsed as the next request */
@@ -2061,6 +2278,7 @@ static int accept_new_client(void *this)
 	c->f12.read    = http_recv_from_net;
 	c->f12.timeout = http_timeout;
 	c->f21.write   = http_send_to_net;
+	c->cgi_n_idx   = -1;  /* -n: we occupy no CGI slot (0 is a valid spec idx) */
 	c->f12.read_fd  = fd; /* 12: read requests from socket */
 	c->f21.write_fd = fd; /* 21: write responses to socket */
 	//c->peer = peer;
@@ -2153,6 +2371,14 @@ static void run_master(unsigned nworkers)
 			nworkers++;
 			bb_error_msg("worker %d exited (status 0x%x), restarting",
 					(int)pid, status);
+			/* The dead worker can't release its -n CGI slots
+			 * (they are forever held otherwise). Zero them all:
+			 * other workers' still-running CGIs become briefly
+			 * unaccounted, but their releases saturate at zero
+			 * (release_cgi_slot), so this heals by itself. */
+			if (G.n_cgi_limits)
+				memset(G.cgi_counts, 0,
+					G.n_cgi_limits * sizeof(G.cgi_counts[0]));
 			/* Don't fork-storm if workers die immediately */
 			sleep1();
 		}
@@ -2278,6 +2504,7 @@ int uhttpd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 {
 	llist_t *bind_list = NULL;
+	llist_t *cgi_limits_list = NULL;
 	accept_conn_t *a;
 	unsigned len;
 	unsigned max_conns = 0; /* 0: auto */
@@ -2305,7 +2532,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	G.cgi_prefix = "/cgi-bin";
 	G.cgi_timeout_sec = 60; /* same default as OpenWRT's uhttpd */
 	opt = getopt32long(argv, "^"
-			"fh:p:*vT:+k:+A:+I:*N:+x:t:+D"
+			"fh:p:*vT:+k:+A:+I:*N:+n:*x:t:+D"
 			"\0"
 			"vv" // -v counts
 			// We use long options for bbox-specific additions:
@@ -2317,7 +2544,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
 			, &G.home_httpd, &bind_list, &timeout_sec, &idle_sec, &tcp_ka_sec
-			, &G.index_files, &max_conns, &G.cgi_prefix, &G.cgi_timeout_sec
+			, &G.index_files, &max_conns, &cgi_limits_list, &G.cgi_prefix, &G.cgi_timeout_sec
 			IF_LONG_OPTS(
 				, &nworkers
 			)
@@ -2350,10 +2577,69 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	if (idle_sec > IOLOOP_TIMER_MAX_SEC)
 		idle_sec = IOLOOP_TIMER_MAX_SEC;
 	G.idle_us = idle_sec * 1000000; /* 0: close after response */
-	/* -t now also feeds ioloop timers (conns with a CGI in flight):
+	/* -t also feeds ioloop timers (conns with a CGI in flight):
 	 * cap it like the others. 0 ("CGI timeout off") is a valid value */
 	if (G.cgi_timeout_sec > IOLOOP_TIMER_MAX_SEC)
 		G.cgi_timeout_sec = IOLOOP_TIMER_MAX_SEC;
+	if (cgi_limits_list) {
+		/* -n NUM[:[SEC][:/PREFIX]] (repeated). We count running CGIs
+		 * per PREFIX: this protects the machine from running
+		 * too many fat CGIs at once (OOM protection), and lets
+		 * different prefixes have different limits and -t timeouts.
+		 * The counters must be shared by all workers: mmap before
+		 * forking them (they inherit the mapping). MAP_ANONYMOUS
+		 * memory starts zeroed, and survives worker restarts.
+		 */
+		struct cgi_limit *spec;
+		char *s;
+		unsigned n = 0;
+		llist_t *l = cgi_limits_list;
+
+		while (l) {
+			n++;
+			l = l->link;
+		}
+		G.n_cgi_limits = n;
+		G.cgi_counts = mmap(NULL, n * sizeof(G.cgi_counts[0]),
+				PROT_READ | PROT_WRITE,
+				MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		if (G.cgi_counts == MAP_FAILED)
+			bb_simple_perror_msg_and_die("mmap");
+		G.cgi_limits = xzalloc(n * sizeof(G.cgi_limits[0]));
+		spec = G.cgi_limits;
+		while ((s = llist_pop(&cgi_limits_list)) != NULL) {
+			char *p = strchr(s, ':');
+
+			if (p)
+				*p = '\0';
+			//spec->t_sec = 0; // xzalloc did this already
+			spec->prefix = "";
+			spec->limit = xatou_range(s, 0, 1024 * 1024); // keep things sane (not close to signed overflow)
+			//^^^ if 0, matching CGIs are always refused
+			if (p) { // -n LIMIT:
+				*p++ = ':';
+				s = p;
+				p = strchr(s, ':');
+				if (p)
+					*p = '\0';
+				if (*s) { // -n LIMIT:SEC
+					spec->t_sec = xatoi_positive(s);
+					if (spec->t_sec > IOLOOP_TIMER_MAX_SEC)
+						spec->t_sec = IOLOOP_TIMER_MAX_SEC;
+				} // else: -n LIMIT::PREFIX, ->t_sec=0 ("use -t SEC")
+				if (p) { // parse PREFIX
+					*p++ = ':';
+					if (*p != '/') // script names must start with '/'
+						bb_error_msg_and_die("-n PREFIX must start with '/'");
+					spec->prefix = p;
+				} // else: -n LIMIT:[SEC] ->prefix is ""
+			} // else: -n LIMIT, ->t_sec=0, ->prefix=""
+
+			if (spec->t_sec == 0)
+				spec->t_sec = G.cgi_timeout_sec;
+			spec++;
+		}
+	}
 
 	/* Daemonize before opening the socket: on NOMMU, this re-execs us */
 	if (!(opt & OPT_FOREGROUND)) {

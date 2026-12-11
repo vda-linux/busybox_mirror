@@ -1,0 +1,125 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+APID=
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -T1 -t10 -n 1 -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID $APID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# The lifetime of a -n slot is the lifetime of the conn which took it,
+# not of the client and not of the CGI process.
+# (Conn is alive as long as it did not finish pumping data.)
+#
+# Client A takes the one slot (CGI sleeps 3 sec), then A's client process
+# is killed at 0.5 sec. The server does NOT notice that:
+# - the FIN is never read: during the CGI phase the socket is not polled
+#   for reading (there is nothing to parse until the request's turn ends);
+#   (reading it would not help much either: on TCP, one-sided write close
+#   is indistinguishable from full close - a client may legitimately
+#   half-close after its request and still wait for the response.
+#   Trying to WRITE to it, and getting EPIPE, is the only way
+#   to know that it is really gone.
+#   On unix sockets full close IS detectable without writing -
+#   poll(events=0) reports POLLHUP for it, half-close reports nothing)
+# - -T1 does not cut the conn short either: while a CGI is in flight,
+#   the no-progress deadline is max(-T, -t) = 10 sec here.
+# A new request B#1 at ~1 sec must find the slot still taken (503):
+# uhttpd does not track CGI processes, a vanished client's CGI
+# does not give its slot back early.
+#
+# At 3 sec the CGI emits its response; relaying it into A's dead socket
+# fails at once (EPIPE), the conn is closed via close_conn_return_minus_1(),
+# which releases the slot. Request B#2 after that must be served (200):
+# a conn's death (not response completion!) returns its slot.
+# (uhttpd-cgi-n-limit tests the completion path; this tests the death path.)
+cat >http/cgi-bin/slow.cgi <<'EOF'
+#!/bin/sh
+sleep 3
+printf 'Content-Type: text/plain\r\n\r\n'
+echo Ok
+EOF
+chmod +x http/cgi-bin/slow.cgi
+
+# Client A: starts the CGI and vanishes 0.5 sec later
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-A.log &
+APID=$!
+sleep 0.5
+kill "$APID"
+APID=
+
+# While A's conn (and its orphaned-to-be CGI) is still around: refused
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-B1.log || true
+# Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-B1.log >RESPONSE-B1.cmp
+printf 'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED-503.cmp
+if ! cmp -s EXPECTED-503.cmp RESPONSE-B1.cmp; then
+	echo "--- expected B1 (vanished client, slot must be held):"; od -c EXPECTED-503.cmp
+	echo "--- got B1:";                                  od -c RESPONSE-B1.cmp
+	die "FAIL: the vanished client's slot was given up too early"
+fi
+
+# A's CGI prints at 3 sec (sleep 3 in slow.cgi); relaying into its
+# dead socket meets EPIPE, the conn (with its slot) is closed then.
+# (B1 returned at ~0.5 sec: wait past the 3 sec mark before asking again)
+sleep 3
+
+# The slot is back: new request is served again
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-B2.log || true
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-B2.log >RESPONSE-B2.cmp
+printf 'HTTP/1.1 200 \r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nOk\n' >EXPECTED-200.cmp
+if ! cmp -s EXPECTED-200.cmp RESPONSE-B2.cmp; then
+	echo "--- expected B2 (after the dead conn released its slot):"; od -c EXPECTED-200.cmp
+	echo "--- got B2:";                                            od -c RESPONSE-B2.cmp
+	die "FAIL: the dead conn did not release its -n slot"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

@@ -1,0 +1,107 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+APID=
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd --workers 16 -n 1 -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID $APID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# "-n 1": only one CGI is allowed to run at a time. While one runs,
+# a second request is refused with 503 (before forking). When the first
+# response completes, the slot is released: the next request is served.
+# The limit counter is shared by all workers: it works no matter which
+# workers accept the connections (16 workers in the test run here).
+cat >http/cgi-bin/slow.cgi <<'EOF'
+#!/bin/sh
+sleep 3
+printf 'Content-Type: text/plain\r\n\r\n'
+echo Ok
+EOF
+chmod +x http/cgi-bin/slow.cgi
+
+# First request: starts the CGI (in flight for 3 sec)
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-A.log &
+APID=$!
+sleep 0.5
+
+# Second request while the first CGI runs: must be refused
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-B.log || true
+# Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-B.log >RESPONSE-B.cmp
+printf 'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED-503.cmp
+if ! cmp -s EXPECTED-503.cmp RESPONSE-B.cmp; then
+	echo "--- expected B (in-flight CGI, second conn):"; od -c EXPECTED-503.cmp
+	echo "--- got B:";                                od -c RESPONSE-B.cmp
+	die "FAIL: -n 1 did not refuse the concurrent CGI"
+fi
+
+wait "$APID"
+APID=
+# First request was not disturbed: its CGI ran to completion
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-A.log >RESPONSE-A.cmp
+printf 'HTTP/1.1 200 \r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nOk\n' >EXPECTED-200.cmp
+if ! cmp -s EXPECTED-200.cmp RESPONSE-A.cmp; then
+	echo "--- expected A:"; od -c EXPECTED-200.cmp
+	echo "--- got A:";      od -c RESPONSE-A.cmp
+	die "FAIL: the first (in-flight) CGI was disturbed"
+fi
+
+# The slot was released: next request is served again
+printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE-C.log || true
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-C.log >RESPONSE-C.cmp
+if ! cmp -s EXPECTED-200.cmp RESPONSE-C.cmp; then
+	echo "--- expected C (after release):"; od -c EXPECTED-200.cmp
+	echo "--- got C:";                   od -c RESPONSE-C.cmp
+	die "FAIL: the -n slot was not released"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"

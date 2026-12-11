@@ -1,0 +1,86 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -T5 -n 1:2:/cgi-bin/die.cgi \
+	-f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# The matching -n PREFIX's SEC is the CGI's -t: its alarm() must kill
+# the CGI at 2 sec, before it speaks (it would answer at 4 sec) -> 502.
+# If the SEC were ignored, the CGI would run under the global -t
+# (default 60 sec), wake up at 4 sec and answer "Impossible": FAIL.
+# (-T5: the conn no-progress deadline is max(-T, 2) = 5 sec - higher
+# than the alarm, so it's the alarm which kills, unreliably racing
+# against an RST would not make a deterministic test.)
+cat >http/cgi-bin/die.cgi <<'EOF'
+#!/bin/sh
+# If -n SEC does not arm our alarm(), brag about it
+trap 'kill $SLEEP_PID 2>/dev/null; exit' ALRM
+sleep 4 >/dev/null &
+SLEEP_PID=$!
+wait $SLEEP_PID
+printf 'Content-Type: text/plain\r\n\r\n'
+echo Impossible
+EOF
+chmod +x http/cgi-bin/die.cgi
+
+printf 'GET /cgi-bin/die.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+# Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
+
+printf 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED.cmp
+if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.cmp
+	die "FAIL: response differs"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
