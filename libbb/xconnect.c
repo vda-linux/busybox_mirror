@@ -517,3 +517,29 @@ char* FAST_FUNC xmalloc_sockaddr2dotted_noport(const struct sockaddr *sa)
 {
 	return sockaddr2str(sa, NI_NUMERICHOST | NI_NUMERICSCOPE | IGNORE_PORT);
 }
+
+/* Non-mallocing (faster) function which prints IP to fixed buffer */
+int FAST_FUNC sockaddr2dotted_noport(char ipstr[DOTTED_IP_STR_SIZE], const struct sockaddr *sa)
+{
+	BUILD_BUG_ON(DOTTED_IP_STR_SIZE < sizeof("255.255.255.255"));
+	if (sa->sa_family == AF_INET) {
+		struct sockaddr_in *sin = (void*)sa;
+		// (struct in_addr*)
+		if (!inet_ntop(AF_INET, &sin->sin_addr, ipstr, DOTTED_IP_STR_SIZE))
+			goto err;
+		return ntohs(sin->sin_port);
+	}
+#if ENABLE_FEATURE_IPV6
+	BUILD_BUG_ON(DOTTED_IP_STR_SIZE < 46);
+	if (sa->sa_family == AF_INET6) {
+		struct sockaddr_in6 *sin6 = (void*)sa;
+		// (struct in6_addr*)
+		if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ipstr, DOTTED_IP_STR_SIZE))
+			goto err;
+		return ntohs(sin6->sin6_port);
+	}
+#endif
+ err:
+	ipstr[0] = '\0';
+	return -1;
+}

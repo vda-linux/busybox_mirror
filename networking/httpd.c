@@ -2845,8 +2845,12 @@ static void mini_httpd(int server_socket)
 // AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
 // 16-bit sa_family + zero-byte empty peer's name.
 // But _named_ AF_UNIX sockets exist: client can bind its socket
-// before connecting to us (!!). Guard against this
-// by using len_and_sockaddr_large type for "peer" variable.
+// before connecting to us (!!).
+// In this case accept() returns LARGER len than we gave it (!!)
+// (it says "the socket address len is this big" to us).
+// xmalloc_sockaddr2dotted is not ready for this (it trusts the size!).
+// Guard against this by using len_and_sockaddr_large type for
+// "fromAddr" variable.
 		fromAddr.len = sizeof(fromAddr.u);
 		n = accept(0, &fromAddr.u.sa, &fromAddr.len);
 		if (n < 0)

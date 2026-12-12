@@ -534,10 +534,11 @@ typedef struct http_conn {
 	unsigned rdlen;         // bytes in rdbuf[]
 	unsigned xlen;          // bytes valid in xbuf[] (see XBUF_SIZE)
 	unsigned xsent;         // of them: the first byte not yet sent
-	hdr_scan_t req_scan;    // header-block scan state of rdbuf[]
-	hdr_scan_t cgi_scan;    // header-block scan state of the CGI's output
-	                        // headers, origin xbuf + XBUF_CGI_OFS
-	char rdbuf[REQ_BUFSIZE];
+	hdr_scan_t req_scan;    // header scan state of rdbuf[]
+//we never scan both in parallel - use one struct for both?
+	hdr_scan_t cgi_scan;    // header scan state of CGI's output headers, in xbuf[XBUF_CGI_OFS]
+	char ipstr[DOTTED_IP_STR_SIZE];
+	char rdbuf[REQ_BUFSIZE] ALIGN8;
 	char xbuf[XBUF_SIZE];
 } http_conn_t;
 
@@ -554,8 +555,9 @@ static void refresh_conn_close_deadline(http_conn_t *c)
 	// (-t also bounds its total runtime, - t 0 disables _that_,
 	// but -t 0 "CGI timeouts off" still has -T SEC between writes.
 //^^^Why? Imagine a CGI which implements a "tail -F logfile"-like
-//functionality. Why do we require it to generate output
+//functionality. Why do we require it to _periodically_ generate output
 //(even if "number of running CGIs" cap is not exceeded)?
+//Why we do not allow it to pause for many minutes?
 	// When only the CGI's buffered output remains
 	// (its pipes are closed, we may just be draining to a slow client),
 	// revert to plain -T.
@@ -1190,37 +1192,54 @@ static void cgi_setup_env(http_conn_t *c,
 #define ENVV(...) do { *e++ = p; p += 1 + sprintf(p, __VA_ARGS__); } while (0)
 #define ENVC(str) do { *e++ = p; p += sizeof(str); } while (0)
 	// CGI vars first: getenv() returns the first match)
+// RFC 3875:
+// This specification does not distinguish between zero-length (NULL)
+// values and missing values.  For example, a script cannot distinguish
+// between the two requests http://host/script and http://host/script?
+// as in both cases the QUERY_STRING meta-variable would be NULL.
+// ...
+// An optional meta-variable may be omitted (left unset) if its value is
+// NULL.
 	// the method is the NUL-terminated string at c->rdbuf[0])
 	ENVV("REQUEST_METHOD=%s", c->rdbuf); // 1
 	ENVV("SCRIPT_NAME=%s", script_name); // 2
 	if (*path_info)
 		ENVV("PATH_INFO=/%s", path_info); // 3
-	else
+	else // (why do we do this?)
 		ENVV("PATH_INFO=");
+// The server MUST set this variable; if the Script-URI does not include
+// a query component, the QUERY_STRING MUST be defined as an empty
+// string ("").
 	ENVV("QUERY_STRING=%s", query); // 4
 	// decoded path + query, not the raw request line
+// Not mentioned in RFC 3875, but common:
 	ENVV("REQUEST_URI=%s%s%s%s%s", script_name,
 			*path_info ? "/" : "", path_info,
 			*query ? "?" : "", query); // 5
 	if (c->content_length_from_peer >= 0)
 		ENVV("CONTENT_LENGTH=%llu", (unsigned long long)c->content_length_from_peer); // 6
+// Not mentioned in RFC 3875, but common:
 	if (G.home_httpd[0] == '/') // required by PHP in CGI mode
 		ENVV("SCRIPT_FILENAME=%s%s", G.home_httpd, script_name); // 7
 	ENVV("SERVER_PROTOCOL=%s", ver); // 8
-	{
-		len_and_sockaddr_large peer;
-		char *addr;
-//FIXME: we already have this data from accept()....
-		peer.len = sizeof(peer.u);
-		if (getpeername(c->f12.read_fd, &peer.u.sa, &peer.len) == 0) {
-			addr = xmalloc_sockaddr2dotted_noport(&peer.u.sa);
-			ENVV("REMOTE_ADDR=%s", addr); // 9
-			free(addr);
-		}
-	}
-	ENVC(CONST_ENVVAR10); // 10
-	ENVC(CONST_ENVVAR11); // 11
+	if (c->ipstr[0])
+		ENVV("REMOTE_ADDR=%s", c->ipstr); // 9
+	ENVC(CONST_ENVVAR10); // SERVER_SOFTWARE=...   10
+	ENVC(CONST_ENVVAR11); // GATEWAY_INTERFACE=... 11
 	BUILD_BUG_ON(FIXED_ENVVAR_COUNT != 11);
+// SERVER_PORT
+// Note that this variable MUST be set, even if the port is the default
+// port for the scheme and could otherwise be omitted from a URI.
+// [How about "no"?]
+// SERVER_NAME
+// The SERVER_NAME variable MUST be set to the name of the server host
+// to which the client request is directed.
+// [RFC says it can be name, IPv4, or [IPv6] - with brackets!]
+// CONTENT_TYPE
+// The server MUST set this meta-variable if an HTTP Content-Type field
+// is present in the client request header.
+// [cgi_setup_env() handles this by special-casing that header]
+
 	// HTTP_* copies of the request headers. The lines are in rdbuf[],
 	// which is discarded after this: transform them in place
 	s = hdr;
@@ -2371,8 +2390,22 @@ static int accept_new_client(void *this)
 {
 	accept_conn_t *a = this;
 	http_conn_t *c;
-	len_and_sockaddr_large peer;
+	// If we would use xmalloc_sockaddr2dotted():
+	//// len_and_sockaddr is big enough for IPv4/6. For the usual unnamed
+	//// AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
+	//// 16-bit sa_family + zero-byte empty peer's name.
+	//// But _named_ AF_UNIX sockets exist: client can bind its socket
+	//// before connecting to us (!!).
+	//// In this case accept() returns LARGER len than we gave it (!!)
+	//// (it says "the socket address len is this big" to us).
+	//// xmalloc_sockaddr2dotted is not ready for this (it trusts the size!).
+	//// Guard against this
+	//// by using len_and_sockaddr_large type for "peer" variable.
+	//len_and_sockaddr_large peer;
+	// We use sockaddr2dotted_noport() which only handles IPv4/6:
+	len_and_sockaddr peer;
 	int fd;
+	int port;
 
 	if (G.nconns >= G.max_conns) {
 		if (!evict_one())
@@ -2383,12 +2416,6 @@ static int accept_new_client(void *this)
 		return 0;
 	}
 
-	// len_and_sockaddr is big enough for IPv4/6. For the usual unnamed
-	// AF_UNIX sockets, linux returns len = 2 here - the sockaddr is only
-	// 16-bit sa_family + zero-byte empty peer's name.
-	// But _named_ AF_UNIX sockets exist: client can bind its socket
-	// before connecting to us (!!). Guard against this
-	// by using len_and_sockaddr_large type for "peer" variable.
 	peer.len = sizeof(peer.u);
 	fd = accept4(a->f12.read_fd, &peer.u.sa, &peer.len, SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (fd < 0) {
@@ -2425,7 +2452,7 @@ static int accept_new_client(void *this)
 		if ( // err == EMFILE // per-process limit: shouldn't happen, we scale back MAXCONNS to make it impossible
 		 err == ENFILE // systemwide open fd limit exceeded
 		) {
-			// Out of fds is "full" too: try to make room
+			// "Out of fds" is "full" too: try to make room
 			//if (evict_one()) // evicted?
 			//	return 0; // yes, probably have free fds now
 			//^^^ No, let's back off even if we did evict someone
@@ -2444,13 +2471,18 @@ static int accept_new_client(void *this)
 	c->cgi_n_idx   = -1;  // -n: we occupy no CGI slot (0 is a valid spec idx)
 	c->f12.read_fd  = fd; // 12: read requests from socket
 	c->f21.write_fd = fd; // 21: write responses to socket
-	//c->peer = peer;
-	if (G.verbose) {
-		char *s = xmalloc_sockaddr2dotted(&peer.u.sa);
-		bb_simple_error_msg(s);
-		free(s);
-	}
 	// state = CS_READ_REQ, rdlen = 0: done by memset
+	port = sockaddr2dotted_noport(c->ipstr, &peer.u.sa);
+	if (G.verbose) {
+		const char *fmt = "connected"; // we want to see AF_UNIX connects too (used in tests)
+		if (port >= 0) {
+			fmt = "connected %s:%u";
+			// my eyes!!!
+			if (peer.u.sa.sa_family == AF_INET6)
+				fmt = "connected [%s]:%u";
+		}
+		bb_error_msg(fmt, c->ipstr, port);
+	}
 
 	// We cork with MSG_MORE ourselves; avoid Nagle delays at response end
 	setsockopt_1(fd, IPPROTO_TCP, TCP_NODELAY);

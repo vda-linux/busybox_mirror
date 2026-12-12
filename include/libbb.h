@@ -1009,6 +1009,20 @@ char* xmalloc_sockaddr2hostonly_noport(const struct sockaddr *sa) FAST_FUNC RETU
 /* inet_[ap]ton on steroids */
 char* xmalloc_sockaddr2dotted(const struct sockaddr *sa) FAST_FUNC RETURNS_MALLOC;
 char* xmalloc_sockaddr2dotted_noport(const struct sockaddr *sa) FAST_FUNC RETURNS_MALLOC;
+#if ENABLE_FEATURE_IPV6
+# ifdef INET6_ADDRSTRLEN
+#  define DOTTED_IP_STR_SIZE INET6_ADDRSTRLEN
+# else
+#  define DOTTED_IP_STR_SIZE 46
+# endif
+/* Longest possible IPv6 are "xxxx:xxxx:xxxx:xxxx:xxxx:ffff:255.255.255.255" */
+#else
+# define DOTTED_IP_STR_SIZE sizeof("255.255.255.255")
+#endif
+/* Non-mallocing (faster) function which prints IPv4[v6] to fixed buffer */
+/* Returns port, or -1 on error, in which case ipstr[0] is set to NUL */
+int FAST_FUNC sockaddr2dotted_noport(char ipstr[DOTTED_IP_STR_SIZE], const struct sockaddr *sa);
+
 // NB: unlike getservbyport, port parameter/retval are in host, NOT network order!
 #define getservbyport dont_use_getservbyport_uses_global_buffer
 char* bb_get_servname_by_port(char **p_etc_services, int port, const char *type) FAST_FUNC RETURNS_MALLOC;
