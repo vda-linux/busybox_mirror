@@ -1,0 +1,115 @@
+#!/bin/sh
+# Manual experiment, not run by "runtest". ~30 sec per run.
+# Run from busybox tree root: sh testsuite/uhttpd-manual/uhttpd-memstress [N]
+# (N = concurrent clients, default 300; 2000 shown to work.
+# Watch out for container process limits (cgroup pids.max): ~3 processes
+# per client. Needs ulimit -n > N*3: the script raises it to 8192.)
+#
+# Memory-under-stress probe for the xbuf[] design:
+# N concurrent conns, each running a CGI which emits ~6k of response
+# headers and then lives a little (sleeps) - pinning its conn, its
+# pipes and its xbuf[]-carrying http_conn (one ~16.5k malloc:
+# rdbuf 8k + xbuf 8k + hdr). Measured per-conn resident: ~12k,
+# or ~4k with tell_kernel_we_dont_need_this() enabled (see its
+# comment in uhttpd.c). Worker memory is snapshotted: before,
+# during, and after - the "after" shows malloc's arena behavior:
+# burst-allocate/ordered-free patterns return everything (glibc trim),
+# so residual growth there is not conns but ioloop's epoll batch.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# 3 fds per conn (socket + 2 CGI pipe ends) -> need >3000 fds for 1000 conns
+ulimit -n 8192 2>/dev/null || true
+
+mkdir -p http/cgi-bin
+# ~6k of response headers, then live for 25 sec (pinnning the conn,
+# the pipes; response goes out in the first xbuf[] chunk)
+cat >http/cgi-bin/hdrs.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n'
+i=0
+while [ $i -lt 80 ]; do
+	printf 'X-Pad-%03d: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n' $i
+	i=$((i+1))
+done
+printf '\r\n'
+echo body
+exec sleep 6
+EOF
+chmod +x http/cgi-bin/hdrs.cgi
+
+uhttpd --workers 1 -vv -f -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.2
+test -S uhttpd.socket || die "No socket??"
+
+# worker's fd count includes ~3 per conn: an independent check of how
+# many conns actually got accepted and CGI pipes opened
+fdcount() { ls /proc/$UHPID/fd 2>/dev/null | wc -l; }
+snap() {
+	echo "== $1 (fds: $(fdcount))"
+	#grep -E 'VmSize|VmRSS|VmData' /proc/$UHPID/status
+	grep RssAnon /proc/$UHPID/status
+	grep -E '\[heap\]' /proc/$UHPID/maps || echo "  (no [heap] region?)"
+}
+
+snap "BEFORE: empty server"
+
+# client count: 3 processes per client (writer subshell, nc - well, 2-3),
+# plus 2 per CGI. Contained environments cap process counts
+# (cgroup pids.max) - stay well under it. Override: uhttpd-memstress 1000
+CLIENTS=${1:-300}
+
+i=0
+while [ $i -lt "$CLIENTS" ]; do
+	{
+		printf 'GET /cgi-bin/hdrs.cgi HTTP/1.1\r\nHost: t\r\n\r\n'
+		#sleep 15
+	} | nc local:uhttpd.socket > /dev/null &
+	i=$((i+1))
+done
+
+sleep 3	# let all clients connect, run their CGIs, emit headers
+snap "DURING1: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING2: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING3: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING4: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING5: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING6: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+snap "DURING7: $CLIENTS conns, $CLIENTS CGIs sleeping"
+sleep 1
+
+echo "waiting for CGIs to finish (~5s)..."
+sleep 5
+# (NOT wait: it would also wait for the server, which never exits)
+snap "AFTER: conns closed, CGIs reaped - malloc arena retention"
+
+kill "$UHPID" 2>/dev/null
+wait 2>/dev/null
+trap - EXIT
+echo done

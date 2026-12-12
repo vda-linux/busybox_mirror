@@ -1,0 +1,76 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir -p http/cgi-bin
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# nph- ("non-parsed headers") CGI scripts speak raw HTTP themselves:
+# their output ("HTTP/1.0 ...") is passed through verbatim. uhttpd builds
+# no head of its own: the output is sent as-is from where it was
+# collected (xbuf's CGI area, no memmove-ing), and the conn closes
+# (no Content-Length of ours to keep it persistent).
+# Assert byte-exact passthrough: what the CGI printed is what we got.
+cat >http/cgi-bin/nph.cgi <<'EOF'
+#!/bin/sh
+printf 'HTTP/1.0 200 OK\r\nServer: nph-test\r\nContent-Length: 3\r\n\r\n'
+printf 'abc'
+EOF
+chmod +x http/cgi-bin/nph.cgi
+
+printf 'GET /cgi-bin/nph.cgi HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+
+printf 'HTTP/1.0 200 OK\r\nServer: nph-test\r\nContent-Length: 3\r\n\r\nabc' >EXPECTED.cmp
+if ! cmp -s EXPECTED.cmp RESPONSE.log; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.log
+	die "FAIL: nph output was not passed through verbatim"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
