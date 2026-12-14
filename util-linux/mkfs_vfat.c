@@ -18,13 +18,62 @@
 //config:	default y
 //config:	help
 //config:	Alias to "mkdosfs".
+//config:
+//config:config MKFS_EXFAT
+//config:	bool "mkfs.exfat (7 kb)"
+//config:	default y
+//config:	help
+//config:	Utility to create exFAT filesystems.
 
-//                    APPLET_ODDNAME:name       main       location     suid_type     help
-//applet:IF_MKDOSFS(  APPLET_ODDNAME(mkdosfs,   mkfs_vfat, BB_DIR_SBIN, BB_SUID_DROP, mkfs_vfat))
-//applet:IF_MKFS_VFAT(APPLET_ODDNAME(mkfs.vfat, mkfs_vfat, BB_DIR_SBIN, BB_SUID_DROP, mkfs_vfat))
+//                     APPLET_ODDNAME:name        main        location     suid_type     help
+//applet:IF_MKDOSFS(   APPLET_ODDNAME(mkdosfs,    mkfs_vfat,  BB_DIR_SBIN, BB_SUID_DROP, mkfs_vfat))
+//applet:IF_MKFS_VFAT( APPLET_ODDNAME(mkfs.vfat,  mkfs_vfat,  BB_DIR_SBIN, BB_SUID_DROP, mkfs_vfat))
+//applet:IF_MKFS_EXFAT(APPLET_ODDNAME(mkfs.exfat, mkfs_exfat, BB_DIR_SBIN, BB_SUID_DROP, mkfs_exfat))
 
 //kbuild:lib-$(CONFIG_MKDOSFS) += mkfs_vfat.o
 //kbuild:lib-$(CONFIG_MKFS_VFAT) += mkfs_vfat.o
+//kbuild:lib-$(CONFIG_MKFS_EXFAT) += mkfs_vfat.o
+
+//compat:
+//mkdosfs 2.11 (12 Mar 2005)
+//Usage: mkdosfs [-A] [-c] [-C] [-v] [-I] [-l bad-block-file]
+//        [-b backup-boot-sector]
+//        [-m boot-msg-file] [-n volume-name] [-i volume-id]
+//        [-s sectors-per-cluster] [-S logical-sector-size]
+//        [-f number-of-FATs]
+//        [-h hidden-sectors] [-F fat-size] [-r root-dir-entries]
+//        [-R reserved-sectors]
+//        /dev/name [blocks]
+
+//usage:#define mkfs_vfat_trivial_usage
+//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
+// Accepted but ignored:
+//     "[-c] [-I] [-l bad-block-file] "
+//     "[-m boot-msg-file] [-i volume-id] "
+//     "[-s sectors-per-cluster] [-f number-of-FATs] "
+//     "[-h hidden-sectors] [-F fat-size] [-r root-dir-entries]"
+//
+//usage:#define mkfs_vfat_full_usage "\n\n"
+//usage:       "Make FAT filesystem\n"
+////usage:   "\n	-c	Check BLOCKDEV for bad blocks"
+//usage:     "\n	-C	Create new FILE"
+//usage:     "\n	-F 12|16|32"
+//usage:     "\n	-b BACKUP_SECT"
+//usage:     "\n	-R FAT_START	FAT start sector"
+// ^^^ even though in FAT lingo it's "reserved sectors", in ordinary language
+// it's the sector where FAT table starts.
+//usage:     "\n	-S SECTOR_SIZE"
+//usage:     "\n	-s SECTORS_PER_CLUSTER"
+////usage:   "\n	-I	Allow to use entire disk device (e.g. /dev/hda)"
+//usage:     "\n	-n LBL	Volume label"
+//usage:     "\n	-v	Verbose"
+//
+//usage:#define mkfs_exfat_trivial_usage
+//usage:       "[-L LABEL] [-U GUID] DEVICE"
+//usage:#define mkfs_exfat_full_usage "\n\n"
+//usage:       "Make exFAT filesystem\n"
+//usage:     "\n	-L LBL	Volume label"
+//usage:     "\n	-U GUID	Volume GUID"
 
 #include "libbb.h"
 
@@ -41,20 +90,25 @@
 #define BLOCK_SIZE_BITS 10
 #define BLOCK_SIZE      (1<<BLOCK_SIZE_BITS)
 
+#define ULL(x) ((unsigned long long)(x))
+
 #if 0
 # define dbg(...) bb_error_msg(__VA_ARGS__)
 #else
 # define dbg(...) ((void)0)
 #endif
 
-#define ULL(x) ((unsigned long long)(x))
+#define EXFAT_SANITY_CHECK 1
+
+#define ENABLE_VFAT (ENABLE_MKFS_VFAT || ENABLE_MKDOSFS)
+#define ENABLE_XFAT (ENABLE_MKFS_EXFAT)
 
 // M$ says the high 4 bits of FAT32 FAT entries are reserved
 
 #define MAX_CLUST_CNT12 0xFF4
 #define MAX_CLUST_CNT16 0xFFF4
 #define MAX_CLUST_CNT32 0x0FFFFFF5
-// The cluster numbers on largest possible FAT32 are 2..MAX_CLUST_CNT32+1.
+// ^^^ The cluster numbers on largest possible FAT32 are 2..MAX_CLUST_CNT32+1.
 // General rules for cluster numbers in FAT table (for all sizes: 12,16,32):
 // 0x0: is "free clister"
 // 0x1: reserved
@@ -67,6 +121,7 @@
 // if cluster size is 512 bytes, 1TB+ if 4k clusters.
 // Example of command creating filesystem with 0x0ffffff5 clusters:
 // mkfs.vfat -F32 -b0 -R3 -s1 -C IMAGE.bin $((130*1024*1024 - 4))
+#define MAX_CLUST_EXFAT 0xFFFFFFF5
 
 #define BAD_FAT32       0x0FFFFFF7
 #define EOF_FAT32       0x0FFFFFF8
@@ -78,6 +133,9 @@
 #define SECTOR_SIZE     512
 
 #define SECTORS_PER_BLOCK	(BLOCK_SIZE / SECTOR_SIZE)
+
+// how many blocks we try to read while testing
+#define TEST_BUFFER_BLOCKS      16
 
 // FAT32 filesystem looks like this:
 // sector -nn...-1: "hidden" sectors, all sectors before this partition
@@ -100,10 +158,6 @@
 // ...(cluster #2)...
 // sector R+fat_size*2+clust_size: cluster #3
 // ...(the rest is filled by clusters till the end)...
-
-// how many blocks we try to read while testing
-#define TEST_BUFFER_BLOCKS      16
-
 struct msdos_dir_entry {
 	char     name[11];       // 000 name and extension
 	uint8_t  attr;           // 00b attribute bits
@@ -180,7 +234,7 @@ struct msdos_boot_sector32 {
 	// end of FAT32-specific fields
 	uint8_t  m_fat32_drive_number;    // 040 BIOS drive number
 	uint8_t  m_fat32_boot_flags;      // 041
-	uint8_t  m_fat32_ext_boot_sign;	// 042 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
+	uint8_t  m_fat32_ext_boot_sign;	  // 042 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
 	uint32_t m_fat32_volume_id32;     // 043 volume serial number
 	char     m_fat32_volume_label[11];// 047 volume label (exists if ext_boot_sign=0x29)
 	char     m_fat32_fs_type[8];      // 052 typically "FATnn" (exists if ext_boot_sign=0x29)
@@ -208,7 +262,147 @@ struct bug_check {
 	char BUG4[sizeof(struct fat32_fsinfo       ) == 0x200 ? 1 : -1];
 };
 
-static const char boot_code[] ALIGN1 =
+#define STORE_BYTE_VALUE(var, val) (((uint8_t*)&(var))[0] = (val))
+
+enum {
+	//-A "make Atari variant": won't be supported - obsolete (early 1990s)
+	//TODO: implement these as needed:
+	//OPT_a = 1 << 0,  // [IGNORED] disable alignment of data structures
+	//OPT_b = 1 << 1,  // location of backup boot sector, 0: none
+	//OPT_c = 1 << 2,  // [IGNORED] check filesystem
+	OPT_C = 1 << 3,    // create new file (fail if exists)
+	//OPT_f = 1 << 4,  // [IGNORED] number of FATs
+	OPT_F = 1 << 5,    // choose FAT size: 12/16/32
+	//OPT_h = 1 << 6,  // [IGNORED] number of hidden sectors
+	//OPT_I = 1 << 7,  // [IGNORED] don't bark at entire disk devices
+	//OPT_i = 1 << 8,  // [IGNORED] volume ID
+	//OPT_l = 1 << 9,  // [IGNORED] bad block filename
+	//OPT_m = 1 << 10, // [IGNORED] message file
+	//OPT_n = 1 << 11, // volume label
+	//OPT_r = 1 << 12, // [IGNORED] root directory entries
+	OPT_R = 1 << 13,   // number of reserved sectors
+	OPT_s = 1 << 14,   // sectors per cluster
+	OPT_S = 1 << 15,   // sector size
+	OPT_v = 1 << 16,   // verbose
+};
+
+// Shared FAT size estimator for mkfs.vfat and mkfs.exfat.
+// The caller fills the struct in, gets back the number of FAT
+// sectors (and the cluster count in ->total_clust). Two values are
+// reserved for reports instead of a filesystem:
+// UINT_MAX - too many clusters, caller should retry with a bigger
+//            FAT (mkfs.vfat: as FAT16 or FAT32)
+// 0        - cluster size would have to grow beyond the limit
+// The cluster size is auto-doubled (->sect_per_clust) while the
+// estimate does not fit.
+typedef struct {
+	uoff_t   volume_size_sect;
+	uint32_t total_clust;
+	unsigned bytes_per_sect;
+	unsigned sect_per_clust;
+	unsigned reserved_sct;
+	unsigned num_fats;
+#if ENABLE_VFAT
+	uint32_t max_clust_cnt;
+	unsigned rootdir_sct;
+	unsigned fat_entry_nibbles;
+#endif
+} fat_estimator_t;
+#define volume_size_sect  FEST.volume_size_sect
+#define total_clust       FEST.total_clust
+#define bytes_per_sect    FEST.bytes_per_sect
+#define sect_per_clust    FEST.sect_per_clust
+#define reserved_sct      FEST.reserved_sct
+#if ENABLE_VFAT
+#define num_fats          FEST.num_fats
+#define max_clust_cnt     FEST.max_clust_cnt
+#define rootdir_sct       FEST.rootdir_sct
+#define fat_entry_nibbles FEST.fat_entry_nibbles
+#else
+#define num_fats          1
+#define max_clust_cnt     MAX_CLUST_EXFAT
+#define rootdir_sct       0
+#define fat_entry_nibbles 8
+#endif
+static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
+{
+#define FEST (*fest)
+	unsigned sect_per_fat;
+
+	// Calculate number of clusters, sectors/cluster, sectors/FAT
+	// (an initial guess for sect_per_clust should already be set)
+	while (1) {
+		dbg("sect_per_clust:%d", sect_per_clust);
+		sect_per_fat = 1;
+		while (1) {
+			int spf_adj;
+			uoff_t total_sect = (volume_size_sect - reserved_sct - rootdir_sct - num_fats * sect_per_fat);
+			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u total_sect:%llu 0x%08llx",
+				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
+				reserved_sct, rootdir_sct,
+				ULL(total_sect), ULL(total_sect));
+			if (total_sect > volume_size_sect) { // subtraction overflowed
+ too_small:
+				bb_error_msg_and_die("image is too small: %d bytes", // common message
+					(int)volume_size_sect * bytes_per_sect);
+			}
+			total_clust = total_sect / sect_per_clust;
+			// "mkfs.vfat -v -F32 -b0 -R2 -s4 -C IMAGE_ZERO_CLUSTERS 3" has total_clust = 0
+			if (total_clust == 0) // Linux would not mount such FS
+				goto too_small;
+			// total_clust may be > max_clust_cnt here, but it may be
+			// because sect_per_fat is underestimated,
+			// and with increased sect_per_fat it still may become
+			// <= max_clust_cnt. Therefore, we do not check
+			// against max_clust_cnt, but against a bigger const:
+			// if total_clust >= 2 * max_clust_cnt
+			if (total_clust / 2 >= max_clust_cnt) // safe wrt overflow
+				goto next;
+			// +2 since FAT has space for non-existent clusters 0 and 1.
+			// Let's see how many sectors that needs.
+#if ENABLE_XFAT
+			spf_adj = ((ULL(total_clust)+2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
+#else
+// 32-bit overflow is impossible since total_clust <= 0x1ffffff0 and fat_entry_nibbles <= 8, 0x1fffffff*8 does not overflow
+			spf_adj = ((    total_clust +2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
+#endif
+					// ...divide by number of half-bytes in one sector:
+					/ (bytes_per_sect*2)
+					+ 1 // round up! instead of "(X + ALIGN1-1)/ALIGN", use "(X-1)/ALIGN + 1", requires X nonzero
+				- sect_per_fat;
+			dbg("adjust to sect_per_fat:%d", spf_adj);
+			if (spf_adj <= 0) {
+				// do not need to adjust sect_per_fat.
+				// so, was total_clust too big after all?
+				if (total_clust <= max_clust_cnt)
+					return sect_per_fat; // no
+				// yes, total_clust is _a bit_ too big
+				goto next;
+			}
+			// adjust sect_per_fat, go back and recalc total_clust
+			// (note: just "sect_per_fat += spf_adj" isn't ok)
+			sect_per_fat += ((unsigned)spf_adj / 2) | 1;
+		} // while (1)
+ next:
+		// We need larger clusters
+#if ENABLE_VFAT
+		if (fat_entry_nibbles != 8 && !(option_mask32 & OPT_F)) {
+			return UINT_MAX; // "retry as FAT16 or FAT32"
+		}
+		if (option_mask32 & OPT_s) // if -s SECTORS was given explicitly, do not auto-adjust
+			// upstream says "Not enough or too many clusters for filesystem - try less or more sectors per cluster"
+			bb_simple_error_msg_and_die("cluster size too small");
+#endif
+		sect_per_clust *= 2;
+		if (sect_per_clust > 0x10000) // EXFAT limit is 32MB = 64K 512-byte sectors
+			return 0; // "cluster too big"
+		// loop back and restart with initial 1-sector FAT size estimate
+	} // while (1)
+#undef FEST
+}
+
+#if 0
+static const char boot_code5A[] ALIGN1 =
 	"\x0e"          // 05a:         push  cs
 	"\x1f"          // 05b:         pop   ds
 	"\xbe\x77\x7c"  //  write_msg:  mov   si, offset message_txt
@@ -227,7 +421,29 @@ static const char boot_code[] ALIGN1 =
 	"\xeb\xfe"      //  foo:        jmp   foo
 	// 077: message_txt:
 	"This is not a bootable disk\r\n";
+#else
+static const char boot_code78[] ALIGN1 =
+	"\x0e"          // 078:         push  cs
+	"\x1f"          // 079:         pop   ds
+	"\xbe\x95\x7c"  //  write_msg:  mov   si, offset message_txt
+	"\xac"          // 07d:         lodsb
+	"\x22\xc0"      // 07e:         and   al, al
+	"\x74\x0b"      // 080:         jz    key_press
+	"\x56"          // 082:         push  si
+	"\xb4\x0e"      // 083:         mov   ah, 0eh
+	"\xbb\x07\x00"  // 085:         mov   bx, 0007h
+	"\xcd\x10"      // 088:         int   10h
+	"\x5e"          // 08a:         pop   si
+	"\xeb\xf0"      // 08b:         jmp   write_msg
+	"\x32\xe4"      //  key_press:  xor   ah, ah
+	"\xcd\x16"      // 08f:         int   16h
+	"\xcd\x19"      // 091:         int   19h
+	"\xeb\xfe"      //  foo:        jmp   foo
+	// 095: message_txt:
+	"This is not a bootable disk\r\n";
+#endif
 
+#if ENABLE_VFAT
 // -S, -s accept hex too, require power-of-2
 static unsigned parse_power2(const char *str, unsigned min_max)
 {
@@ -242,39 +458,6 @@ static unsigned parse_power2(const char *str, unsigned min_max)
 #define parse_power2(str, min, max) \
 	parse_power2((str), ((min) | ((max) << 12)))
 
-//compat:
-//mkdosfs 2.11 (12 Mar 2005)
-//Usage: mkdosfs [-A] [-c] [-C] [-v] [-I] [-l bad-block-file]
-//        [-b backup-boot-sector]
-//        [-m boot-msg-file] [-n volume-name] [-i volume-id]
-//        [-s sectors-per-cluster] [-S logical-sector-size]
-//        [-f number-of-FATs]
-//        [-h hidden-sectors] [-F fat-size] [-r root-dir-entries]
-//        [-R reserved-sectors]
-//        /dev/name [blocks]
-
-//usage:#define mkfs_vfat_trivial_usage
-//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
-// Accepted but ignored:
-//     "[-c] [-I] [-l bad-block-file] "
-//     "[-m boot-msg-file] [-i volume-id] "
-//     "[-s sectors-per-cluster] [-f number-of-FATs] "
-//     "[-h hidden-sectors] [-F fat-size] [-r root-dir-entries]"
-//
-//usage:#define mkfs_vfat_full_usage "\n\n"
-//usage:       "Make FAT filesystem\n"
-////usage:   "\n	-c	Check BLOCKDEV for bad blocks"
-//usage:     "\n	-C	Create new FILE"
-//usage:     "\n	-F 12|16|32"
-//usage:     "\n	-b BACKUP_SECT"
-//usage:     "\n	-R FAT_START	FAT start sector"
-// ^^^ even though in FAT lingo it's "reserved sectors", in ordinary language
-// it's the sector where FAT table starts.
-//usage:     "\n	-S SECTOR_SIZE"
-//usage:     "\n	-s SECTORS_PER_CLUSTER"
-////usage:   "\n	-I	Allow to use entire disk device (e.g. /dev/hda)"
-//usage:     "\n	-n LBL	Volume label"
-//usage:     "\n	-v	Verbose"
 int mkfs_vfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 {
@@ -286,46 +469,29 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	char volume_label11[12];
 	char *buf;
 	uoff_t volume_size_bytes;
-	uoff_t volume_size_sect;
-	uint32_t total_clust;
 	uint32_t volume_id;
 	int dev;
-	unsigned bytes_per_sect;
 	unsigned sect_per_fat;
 	unsigned backup_boot_sct = 6; // match default of mkfs.fat 4.2
-	unsigned reserved_sct = 32;   // match default of mkfs.fat 4.2
 	unsigned opts;
 	uint16_t sect_per_track;
 	uint8_t media_byte;
-	uint8_t sect_per_clust; // must be 8-bit (code expects that 256 won't fit)
 	uint8_t heads_8bit;
-
-	uint32_t max_clust_cnt;
-	unsigned fat_entry_nibbles; // 3, 4 or 8
-	unsigned rootdir_sct;
 	unsigned rootdir_ent = 0;
+	fat_estimator_t FEST;
+	// contains:
+	//uoff_t   volume_size_sect
+	//uint32_t total_clust
+	//uint32_t max_clust_cnt
+	//unsigned bytes_per_sect
+	//unsigned sect_per_clust
+	//unsigned reserved_sct
+	//unsigned rootdir_sct
+	//unsigned num_fats
+	//unsigned fat_entry_nibbles // 3, 4 or 8
 
-	enum {
-		//-A "make Atari variant": won't be supported - obsolete (early 1990s)
-		//TODO: implement these as needed:
-		//OPT_a = 1 << 0,  // [IGNORED] disable alignment of data structures
-		//OPT_b = 1 << 1,  // location of backup boot sector, 0: none
-		//OPT_c = 1 << 2,  // [IGNORED] check filesystem
-		OPT_C = 1 << 3,    // create new file (fail if exists)
-		//OPT_f = 1 << 4,  // [IGNORED] number of FATs
-		OPT_F = 1 << 5,    // choose FAT size: 12/16/32
-		//OPT_h = 1 << 6,  // [IGNORED] number of hidden sectors
-		//OPT_I = 1 << 7,  // [IGNORED] don't bark at entire disk devices
-		//OPT_i = 1 << 8,  // [IGNORED] volume ID
-		//OPT_l = 1 << 9,  // [IGNORED] bad block filename
-		//OPT_m = 1 << 10, // [IGNORED] message file
-		//OPT_n = 1 << 11, // volume label
-		//OPT_r = 1 << 12, // [IGNORED] root directory entries
-		OPT_R = 1 << 13,   // number of reserved sectors
-		OPT_s = 1 << 14,   // sectors per cluster
-		OPT_S = 1 << 15,   // sector size
-		OPT_v = 1 << 16,   // verbose
-	};
+	reserved_sct = 32; // match default of mkfs.fat 4.2
+	num_fats = 2;
 
 	opts = getopt32(argv, "^"
 		"ab:+cCf:F:h:Ii:l:m:n:r:R:+s:S:v"
@@ -571,68 +737,17 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 	// Calculate number of clusters, sectors/cluster, sectors/FAT
 	// (an initial guess for sect_per_clust should already be set)
-	while (1) {
-		dbg("sect_per_clust:%d", sect_per_clust);
-		sect_per_fat = 1;
-		while (1) {
-			int spf_adj;
-			total_clust = (volume_size_sect32 - reserved_sct - rootdir_sct - NUM_FATS * sect_per_fat);
-			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u total_clust:%u 0x%08x",
-				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
-				reserved_sct, rootdir_sct,
-				(unsigned)total_clust, (unsigned)total_clust);
-			if (total_clust > volume_size_sect32) { // subtraction overflowed
- too_small:
-				bb_error_msg_and_die("image is too small: %lld bytes", // common message
-					ULL(volume_size_sect32) * bytes_per_sect);
-			}
-			total_clust /= sect_per_clust;
-			// "mkfs.vfat -v -F32 -b0 -R2 -s4 -C IMAGE_ZERO_CLUSTERS 3" has total_clust = 0
-			if (total_clust == 0) // Linux would not mount such FS
-				goto too_small;
-			// total_clust may be > max_clust_cnt here, but it may be
-			// because sect_per_fat is underestimated,
-			// and with increased sect_per_fat it still may become
-			// <= max_clust_cnt. Therefore, we do not check
-			// against max_clust_cnt, but against a bigger const:
-			if (total_clust >= max_clust_cnt * 2)
-				goto next;
-			// +2 since FAT has space for non-existent clusters 0 and 1.
-			// Let's see how many sectors that needs.
-// 32-bit overflow is impossible since total_clust <= 0x1ffffff0 and fat_entry_nibbles <= 8, 0x1fffffff*8 does not overflow
-			spf_adj = ((total_clust+2)*fat_entry_nibbles + (bytes_per_sect*2)-1) // number of half-bytes needed, rounded up to full sector
-					/ (bytes_per_sect*2) // divide by the number of half-bytes in one sector
-				- sect_per_fat;
-			dbg("adjust to sect_per_fat:%d", spf_adj);
-			if (spf_adj <= 0) {
-				// do not need to adjust sect_per_fat.
-				// so, was total_clust too big after all?
-				if (total_clust <= max_clust_cnt)
-					goto found_total_clust; // no
-				// yes, total_clust is _a bit_ too big
-				goto next;
-			}
-			// adjust sect_per_fat, go back and recalc total_clust
-			// (note: just "sect_per_fat += spf_adj" isn't ok)
-			sect_per_fat += ((unsigned)spf_adj / 2) | 1;
-		} // while (1)
- next:
-		if (fat_entry_nibbles != 8 && !(opts & OPT_F)) {
-			// retry as FAT16 or FAT32
-			if (fat_entry_nibbles == 3)
-				goto make_fat16;
-			opts |= OPT_F; // do not try FAT16 anymore, we now know it does not fit
-			goto make_fat32;
-		}
-		if (opts & OPT_s) // if -s SECTORS was given explicitly, do not auto-adjust
-// upstream says "Not enough or too many clusters for filesystem - try less or more sectors per cluster"
-			bb_error_msg_and_die("too small -s %s", arg_sect_per_clust);
-		sect_per_clust *= 2;
-		if (sect_per_clust == 0) // uint8_t overflowed: 128*2 = 0
-			bb_simple_error_msg_and_die("can't make FAT32 with >128 sectors/cluster");
-		// loop back and restart with initial 1-sector FAT size estimate
-	} // while (1)
- found_total_clust:
+	sect_per_fat = calc_fat_sectors_needed(&FEST);
+	// ^^^ this also sets total_clust, can modify sect_per_clust
+	if (sect_per_fat == UINT_MAX) {
+		// retry as FAT16 or FAT32
+		if (fat_entry_nibbles == 3)
+			goto make_fat16;
+		opts |= OPT_F; // do not try FAT16 anymore, we now know it does not fit
+		goto make_fat32;
+	}
+	if ((uint8_t)sect_per_clust == 0 /*redundant: || sect_per_fat == 0*/ )
+		bb_simple_error_msg_and_die("can't make FAT32 with >128 sectors/cluster");
 
 	if (fat_entry_nibbles == 8) { // FAT32?
 		if (total_clust <= MAX_CLUST_CNT16) { // maybe fits FAT12/16?
@@ -701,12 +816,12 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		buf = xzalloc(bufsize * bytes_per_sect);
 	}
 
-#define STORE_BYTE_VALUE(var, val) ((uint8_t*)(&var))[0] = (val)
 	{
 		// Common for all FATnn
 		struct msdos_boot_sector32 *boot_blk = (void*)buf;
 
-		strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x58\x90" "mkdosfs");
+		//strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x58\x90" "mkdosfs");
+		strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x76\x90" "mkdosfs");
 		STORE_LE(boot_blk->m_bytes_per_sect, bytes_per_sect);
 		boot_blk->m_sect_per_clust = sect_per_clust;
 		// cast is needed on big endian to suppress a warning
@@ -718,7 +833,8 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		//STORE_LE(boot_blk->m_hidden, 0);
 		STORE_LE(boot_blk->m_volume_size_sct32, volume_size_sect32); // field exists in FAT12/16 too
 		// we place boot code at the same offset for all types of FATnn
-		memcpy(boot_blk->m_boot_code, boot_code, sizeof(boot_code));
+		//memcpy(boot_blk->m_boot_code, boot_code5A, sizeof(boot_code5A));
+		memcpy(buf + 0x78, boot_code78, sizeof(boot_code78));
 		boot_blk->m_boot_sign = SWAP_LE16(BOOT_SIGN);
 	}
 	if (fat_entry_nibbles != 8) {
@@ -911,3 +1027,755 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 	return 0;
 }
+#endif // ENABLE_VFAT
+
+#if ENABLE_XFAT
+// Written from scratch, guided by the exFAT on-disk format;
+// not derived from exfatprogs or any other mkfs.exfat implementation.
+// The layout mirrors exfatprogs output for small images:
+// main + backup boot region (12 sectors each), FAT at the 1 MiB
+// boundary, cluster heap at the next 1 MiB boundary, and in the heap:
+// allocation bitmap, upcase table, then the root directory cluster.
+// Untouched areas are assumed zeroed (quick format of a fresh image);
+// only the sectors we really need are written.
+#define XF_BITS_PER_SECT      (8 * SECTOR_SIZE)
+#define XF_EOF_MARK           0xffffffff
+#define XF_FAT_ENT0           0xfffffff8 // media byte 0xf8 | 0xffffff00
+#define XF_FAT_OFS_SCT        (0x100000 / SECTOR_SIZE) // FAT at 1 MiB
+#define XF_ALIGN_SCT          (0x100000 / SECTOR_SIZE) // alignment, sectors
+
+struct xf_boot_sector {
+	char     x_boot_jump_and_fsname[3+8]; // short or near jump instruction
+	//uint8_t x_fsname[8];            // 003 "EXFAT   "
+	uint8_t  x_must_be_zero[0x40-11]; // 00b must be zero
+	uint64_t x_partition_ofs_sct;     // 040 What FAT calls "hidden sectors"
+	uint64_t x_volume_size_sct;       // 048 In sectors
+	uint32_t x_fat_ofs_sct;           // 050 Sector address of 1st FAT (what FAT calls "reserved sector count")
+	uint32_t x_fat_len_sct;           // 054 In sectors
+	uint32_t x_heap_ofs_sct;          // 058 Sector address of data region (IOW: of cluster#2)
+	uint32_t x_cluster_count;         // 05c (feels redundant, volume_size_sct allows calculation of it)
+	uint32_t x_root_dir_clu;          // 060 Cluster where root directory starts
+	uint32_t x_volume_id32;           // 064 Volume ID
+	uint8_t  x_fs_rev_min_maj[2];     // 068 Minor,major version (as of 2026, 1.0 stored as 0x00,0x01). M$ promises future 1.x will not have incompatible changes wrt 1.0
+	uint16_t x_volume_flags;          // 06a bits: 0:active fat 1/2, 1:dirty, 2:I/O error (bad sector scan probably required); excluded from checksumming (both bytes)
+	uint8_t  x_sect_size_shift;       // 06c Power of 2: 9 => 512, 12 => 4096
+	uint8_t  x_sect_per_clu_shift;    // 06d Power of 2
+	uint8_t  x_fats;                  // 06e must be 2 for TexFAT ("Transaction-safe exFAT")
+	uint8_t  x_drive_select;          // 06f 0x80: usual BIOS disk number
+	uint8_t  x_percent_in_use;        // 070 0xff for "unknown percentage". excluded from checksumming.
+	uint8_t  x_unused[7];             // 071 must be zero
+	uint8_t  x_boot_code[0x1fe - 0x78]; // 078
+	uint16_t x_boot_sign;             // 1fe
+} PACKED;
+
+// Root directory: volume label first (written even without -L,
+// with a zero-length label), then volume GUID (0xa0, or 0x20 "deleted"
+// flavor if no -U), then allocation bitmap, then upcase table.
+// Rest of the root cluster is zeroed (end-of-directory marker 0).
+struct xf_label_entry {
+	uint8_t  type;            // 000 0x83
+	uint8_t  char_count;      // 001 0..15
+	uint16_t label[15];       // 002 UTF-16LE, zero padded
+} PACKED;
+struct xf_guid_entry {
+	uint8_t  type;            // 000 0xa0 (0x20 if unused)
+	uint8_t  secondary_cnt;   // 001 0
+	uint16_t set_checksum;    // 002 csum of entry, excluding these 2 bytes
+	uint16_t flags;           // 004 0
+	uint8_t  guid[16];        // 006
+	uint8_t  reserved[10];    // 016
+} PACKED;
+struct xf_bitmap_entry {
+	uint8_t  type;            // 000 0x81
+	uint8_t  flags;           // 001 0: bitmap covers FAT#1
+	uint8_t  reserved[18];    // 002
+	uint32_t first_clu;       // 014
+	uint64_t data_len;        // 018 bitmap size, bytes
+} PACKED;
+struct xf_upcase_entry {
+	uint8_t  type;            // 000 0x82
+	uint8_t  reserved1[3];    // 001
+	uint32_t table_checksum;  // 004 checksum of the compressed table
+	uint8_t  reserved2[12];   // 008
+	uint32_t first_clu;       // 014
+	uint64_t data_len;        // 018 5836
+} PACKED;
+
+struct xf_bug_check {
+	char BUG1[sizeof(struct xf_boot_sector)  == 0x200 ? 1 : -1];
+	char BUG2[sizeof(struct xf_label_entry)  == 0x20 ? 1 : -1];
+	char BUG3[sizeof(struct xf_guid_entry)   == 0x20 ? 1 : -1];
+	char BUG4[sizeof(struct xf_bitmap_entry) == 0x20 ? 1 : -1];
+	char BUG5[sizeof(struct xf_upcase_entry) == 0x20 ? 1 : -1];
+};
+
+// Both exFAT checksums (32-bit) rotate the running sum right one bit,
+// then add the byte
+static NOINLINE uint32_t exfat_csum32_add(uint32_t csum, const uint8_t *p, unsigned len)
+{
+	while (len--) {
+		csum = ((csum & 1) << 31) + (csum >> 1);
+		csum += *p++;
+	}
+	return csum;
+}
+
+// 16-bit and over all 32 bytes of a directory entry, excluding
+// the checksum bytes themselves (exfatprogs calls this "set checksum")
+static unsigned exfat_csum16_entry(const uint8_t *entry)
+{
+	uint16_t csum;
+	unsigned i;
+
+	csum = entry[0];
+	csum = ((csum & 1) << 15) + (csum >> 1); // hopefully compiler realizes it's rotr16()
+	csum += entry[1];
+	for (i = 4; i < 32; i++) {
+		/*if (i != 2 && i != 3)*/ {
+			csum = ((csum & 1) << 15) + (csum >> 1);
+			csum += entry[i];
+		}
+	}
+	return csum;
+}
+
+// The standard 5836-byte compressed upcase table
+// maps Unicode char -> its uppercase char. Decoding (see the exFAT spec
+// and fs/exfat in the Linux kernel): each 16-bit word is either
+// an explicit mapping of the next char, or 0xffff,
+// followed by a word with the count of identity-mapped chars.
+// Last entry must be a single 0xffff word.
+// Instead of a magic 5836-byte blob, the table below stores, in 218
+// steps covering all 2^16 chars, what every char maps to,
+// and the generator reconstructs the byte-exact standard table.
+struct xf_upcase_step {
+	uint16_t diff;
+	int16_t  d0;
+} PACKED;
+#define XU_RANGE 2 // run with no mapping: 2 words: 0xffff + count
+#define XU_ALTER 1 // alternating: char + d0, then identity, ...
+#define XU_DELTA 0 // char + d0 (if d0 = 0: identity entries)
+
+#define UT_PACK(v,ofs,t)  { (v) | ((t)<<14), (ofs) },
+// XU_* in the 2 upper bits of start works only for diff <= 0x3fff.
+// There is only one element with diff > 0x3fff.
+// The generator special-cases it as UT_RANGE.
+#define UT_RANGE(v)     UT_PACK(v,0,XU_RANGE)
+#define UT_DELTA(v,ofs) UT_PACK(v,ofs,XU_DELTA)
+#define UT_ALTER(v,ofs) UT_PACK(v,ofs,XU_ALTER)
+// For some reason, the "canonical" upcase table stored on disk by Microsoft
+// has numerous runs of identity mapped UTF16 chars which are NOT encoded
+// as 0xffff,COUNT pairs. We generate exactly this table by generating
+// DELTA runs with offset 0 for them:
+#define UT_IDENT(v)     UT_DELTA(v,0)
+// If you want to instead write them out as 0xffff,COUNT pairs, use this:
+//#define UT_IDENT(v)     UT_RANGE(v)
+
+static const struct xf_upcase_step exfat_upcase_steps[] ALIGN4 = {
+	UT_IDENT(0x0061 - 0x0000)
+	UT_DELTA(0x007b - 0x0061, -32)
+	UT_IDENT(0x00e0 - 0x007b)
+	UT_DELTA(0x00f7 - 0x00e0, -32)
+	UT_IDENT(0x00f8 - 0x00f7)
+	UT_DELTA(0x00ff - 0x00f8, -32)
+	UT_DELTA(0x0100 - 0x00ff, 121)
+	UT_IDENT(0x0101 - 0x0100)
+	UT_ALTER(0x0131 - 0x0101, -1)
+	UT_IDENT(0x0133 - 0x0131)
+	UT_ALTER(0x0139 - 0x0133, -1)
+	UT_IDENT(0x013a - 0x0139)
+	UT_ALTER(0x014a - 0x013a, -1)
+	UT_IDENT(0x014b - 0x014a)
+	UT_ALTER(0x0179 - 0x014b, -1)
+	UT_IDENT(0x017a - 0x0179)
+	UT_ALTER(0x0180 - 0x017a, -1)
+	UT_DELTA(0x0181 - 0x0180, 195)
+	UT_IDENT(0x0183 - 0x0181)
+	UT_ALTER(0x0187 - 0x0183, -1)
+	UT_IDENT(0x0188 - 0x0187)
+	UT_DELTA(0x0189 - 0x0188, -1)
+	UT_IDENT(0x018c - 0x0189)
+	UT_DELTA(0x018d - 0x018c, -1)
+	UT_IDENT(0x0192 - 0x018d)
+	UT_DELTA(0x0193 - 0x0192, -1)
+	UT_IDENT(0x0195 - 0x0193)
+	UT_DELTA(0x0196 - 0x0195, 97)
+	UT_IDENT(0x0199 - 0x0196)
+	UT_DELTA(0x019a - 0x0199, -1)
+	UT_DELTA(0x019b - 0x019a, 163)
+	UT_IDENT(0x019e - 0x019b)
+	UT_DELTA(0x019f - 0x019e, 130)
+	UT_IDENT(0x01a1 - 0x019f)
+	UT_ALTER(0x01a7 - 0x01a1, -1)
+	UT_IDENT(0x01a8 - 0x01a7)
+	UT_DELTA(0x01a9 - 0x01a8, -1)
+	UT_IDENT(0x01ad - 0x01a9)
+	UT_DELTA(0x01ae - 0x01ad, -1)
+	UT_IDENT(0x01b0 - 0x01ae)
+	UT_DELTA(0x01b1 - 0x01b0, -1)
+	UT_IDENT(0x01b4 - 0x01b1)
+	UT_ALTER(0x01b8 - 0x01b4, -1)
+	UT_IDENT(0x01b9 - 0x01b8)
+	UT_DELTA(0x01ba - 0x01b9, -1)
+	UT_IDENT(0x01bd - 0x01ba)
+	UT_DELTA(0x01be - 0x01bd, -1)
+	UT_IDENT(0x01bf - 0x01be)
+	UT_DELTA(0x01c0 - 0x01bf, 56)
+	UT_IDENT(0x01c6 - 0x01c0)
+	UT_DELTA(0x01c7 - 0x01c6, -2)
+	UT_IDENT(0x01c9 - 0x01c7)
+	UT_DELTA(0x01ca - 0x01c9, -2)
+	UT_IDENT(0x01cc - 0x01ca)
+	UT_DELTA(0x01cd - 0x01cc, -2)
+	UT_IDENT(0x01ce - 0x01cd)
+	UT_ALTER(0x01dd - 0x01ce, -1)
+	UT_DELTA(0x01de - 0x01dd, -79)
+	UT_IDENT(0x01df - 0x01de)
+	UT_ALTER(0x01f1 - 0x01df, -1)
+	UT_IDENT(0x01f3 - 0x01f1)
+	UT_DELTA(0x01f4 - 0x01f3, -2)
+	UT_IDENT(0x01f5 - 0x01f4)
+	UT_DELTA(0x01f6 - 0x01f5, -1)
+	UT_IDENT(0x01f9 - 0x01f6)
+	UT_ALTER(0x0221 - 0x01f9, -1)
+	UT_IDENT(0x0223 - 0x0221)
+	UT_ALTER(0x0235 - 0x0223, -1)
+	UT_IDENT(0x023a - 0x0235)
+	UT_DELTA(0x023b - 0x023a, 10795)
+	UT_IDENT(0x023c - 0x023b)
+	UT_DELTA(0x023d - 0x023c, -1)
+	UT_IDENT(0x023e - 0x023d)
+	UT_DELTA(0x023f - 0x023e, 10792)
+	UT_IDENT(0x0242 - 0x023f)
+	UT_DELTA(0x0243 - 0x0242, -1)
+	UT_IDENT(0x0247 - 0x0243)
+	UT_ALTER(0x0251 - 0x0247, -1)
+	UT_IDENT(0x0253 - 0x0251)
+	UT_DELTA(0x0254 - 0x0253, -210)
+	UT_DELTA(0x0255 - 0x0254, -206)
+	UT_IDENT(0x0256 - 0x0255)
+	UT_DELTA(0x0258 - 0x0256, -205)
+	UT_IDENT(0x0259 - 0x0258)
+	UT_DELTA(0x025a - 0x0259, -202)
+	UT_IDENT(0x025b - 0x025a)
+	UT_DELTA(0x025c - 0x025b, -203)
+	UT_IDENT(0x0260 - 0x025c)
+	UT_DELTA(0x0261 - 0x0260, -205)
+	UT_IDENT(0x0263 - 0x0261)
+	UT_DELTA(0x0264 - 0x0263, -207)
+	UT_IDENT(0x0268 - 0x0264)
+	UT_DELTA(0x0269 - 0x0268, -209)
+	UT_DELTA(0x026a - 0x0269, -211)
+	UT_IDENT(0x026b - 0x026a)
+	UT_DELTA(0x026c - 0x026b, 10743)
+	UT_IDENT(0x026f - 0x026c)
+	UT_DELTA(0x0270 - 0x026f, -211)
+	UT_IDENT(0x0272 - 0x0270)
+	UT_DELTA(0x0273 - 0x0272, -213)
+	UT_IDENT(0x0275 - 0x0273)
+	UT_DELTA(0x0276 - 0x0275, -214)
+	UT_IDENT(0x027d - 0x0276)
+	UT_DELTA(0x027e - 0x027d, 10727)
+	UT_IDENT(0x0280 - 0x027e)
+	UT_DELTA(0x0281 - 0x0280, -218)
+	UT_IDENT(0x0283 - 0x0281)
+	UT_DELTA(0x0284 - 0x0283, -218)
+	UT_IDENT(0x0288 - 0x0284)
+	UT_DELTA(0x0289 - 0x0288, -218)
+	UT_DELTA(0x028a - 0x0289, -69)
+	UT_DELTA(0x028c - 0x028a, -217)
+	UT_DELTA(0x028d - 0x028c, -71)
+	UT_IDENT(0x0292 - 0x028d)
+	UT_DELTA(0x0293 - 0x0292, -219)
+	UT_IDENT(0x037b - 0x0293)
+	UT_DELTA(0x037e - 0x037b, 130)
+	UT_IDENT(0x03ac - 0x037e)
+	UT_DELTA(0x03ad - 0x03ac, -38)
+	UT_DELTA(0x03b0 - 0x03ad, -37)
+	UT_IDENT(0x03b1 - 0x03b0)
+	UT_DELTA(0x03c2 - 0x03b1, -32)
+	UT_DELTA(0x03c3 - 0x03c2, -31)
+	UT_DELTA(0x03cc - 0x03c3, -32)
+	UT_DELTA(0x03cd - 0x03cc, -64)
+	UT_DELTA(0x03cf - 0x03cd, -63)
+	UT_IDENT(0x03d9 - 0x03cf)
+	UT_ALTER(0x03f1 - 0x03d9, -1)
+	UT_IDENT(0x03f2 - 0x03f1)
+	UT_DELTA(0x03f3 - 0x03f2, 7)
+	UT_IDENT(0x03f8 - 0x03f3)
+	UT_DELTA(0x03f9 - 0x03f8, -1)
+	UT_IDENT(0x03fb - 0x03f9)
+	UT_DELTA(0x03fc - 0x03fb, -1)
+	UT_IDENT(0x0430 - 0x03fc)
+	UT_DELTA(0x0450 - 0x0430, -32)
+	UT_DELTA(0x0460 - 0x0450, -80)
+	UT_IDENT(0x0461 - 0x0460)
+	UT_ALTER(0x0483 - 0x0461, -1)
+	UT_IDENT(0x048b - 0x0483)
+	UT_ALTER(0x04c1 - 0x048b, -1)
+	UT_IDENT(0x04c2 - 0x04c1)
+	UT_ALTER(0x04cf - 0x04c2, -1)
+	UT_DELTA(0x04d0 - 0x04cf, -15)
+	UT_IDENT(0x04d1 - 0x04d0)
+	UT_ALTER(0x0515 - 0x04d1, -1)
+	UT_IDENT(0x0561 - 0x0515)
+	UT_DELTA(0x0587 - 0x0561, -48)
+	UT_RANGE(0x1d7d - 0x0587)
+	UT_DELTA(0x1d7e - 0x1d7d, 3814)
+	UT_IDENT(0x1e01 - 0x1d7e)
+	UT_ALTER(0x1e97 - 0x1e01, -1)
+	UT_IDENT(0x1ea1 - 0x1e97)
+	UT_ALTER(0x1efb - 0x1ea1, -1)
+	UT_IDENT(0x1f00 - 0x1efb)
+	UT_DELTA(0x1f08 - 0x1f00, 8)
+	UT_IDENT(0x1f10 - 0x1f08)
+	UT_DELTA(0x1f16 - 0x1f10, 8)
+	UT_IDENT(0x1f20 - 0x1f16)
+	UT_DELTA(0x1f28 - 0x1f20, 8)
+	UT_IDENT(0x1f30 - 0x1f28)
+	UT_DELTA(0x1f38 - 0x1f30, 8)
+	UT_IDENT(0x1f40 - 0x1f38)
+	UT_DELTA(0x1f46 - 0x1f40, 8)
+	UT_IDENT(0x1f51 - 0x1f46)
+	UT_ALTER(0x1f59 - 0x1f51, 8)
+	UT_IDENT(0x1f60 - 0x1f59)
+	UT_DELTA(0x1f68 - 0x1f60, 8)
+	UT_IDENT(0x1f70 - 0x1f68)
+	UT_DELTA(0x1f72 - 0x1f70, 74)
+	UT_DELTA(0x1f76 - 0x1f72, 86)
+	UT_DELTA(0x1f78 - 0x1f76, 100)
+	UT_DELTA(0x1f7a - 0x1f78, 128)
+	UT_DELTA(0x1f7c - 0x1f7a, 112)
+	UT_DELTA(0x1f7e - 0x1f7c, 126)
+	UT_IDENT(0x1f80 - 0x1f7e)
+	UT_DELTA(0x1f88 - 0x1f80, 8)
+	UT_IDENT(0x1f90 - 0x1f88)
+	UT_DELTA(0x1f98 - 0x1f90, 8)
+	UT_IDENT(0x1fa0 - 0x1f98)
+	UT_DELTA(0x1fa8 - 0x1fa0, 8)
+	UT_IDENT(0x1fb0 - 0x1fa8)
+	UT_DELTA(0x1fb2 - 0x1fb0, 8)
+	UT_IDENT(0x1fb3 - 0x1fb2)
+	UT_DELTA(0x1fb4 - 0x1fb3, 9)
+	UT_IDENT(0x1fcc - 0x1fb4)
+	UT_DELTA(0x1fcd - 0x1fcc, -9)
+	UT_IDENT(0x1fd0 - 0x1fcd)
+	UT_DELTA(0x1fd2 - 0x1fd0, 8)
+	UT_IDENT(0x1fe0 - 0x1fd2)
+	UT_DELTA(0x1fe2 - 0x1fe0, 8)
+	UT_IDENT(0x1fe5 - 0x1fe2)
+	UT_DELTA(0x1fe6 - 0x1fe5, 7)
+	UT_IDENT(0x1ffc - 0x1fe6)
+	UT_DELTA(0x1ffd - 0x1ffc, -9)
+	UT_IDENT(0x214e - 0x1ffd)
+	UT_DELTA(0x214f - 0x214e, -28)
+	UT_IDENT(0x2170 - 0x214f)
+	UT_DELTA(0x2180 - 0x2170, -16)
+	UT_IDENT(0x2184 - 0x2180)
+	UT_DELTA(0x2185 - 0x2184, -1)
+	UT_RANGE(0x24d0 - 0x2185)
+	UT_DELTA(0x24ea - 0x24d0, -26)
+	UT_RANGE(0x2c30 - 0x24ea)
+	UT_DELTA(0x2c5f - 0x2c30, -48)
+	UT_IDENT(0x2c61 - 0x2c5f)
+	UT_DELTA(0x2c62 - 0x2c61, -1)
+	UT_IDENT(0x2c68 - 0x2c62)
+	UT_ALTER(0x2c6e - 0x2c68, -1)
+	UT_IDENT(0x2c76 - 0x2c6e)
+	UT_DELTA(0x2c77 - 0x2c76, -1)
+	UT_IDENT(0x2c81 - 0x2c77)
+	UT_ALTER(0x2ce5 - 0x2c81, -1)
+	UT_IDENT(0x2d00 - 0x2ce5)
+	UT_DELTA(0x2d26 - 0x2d00, -7264)
+	UT_RANGE(0xff41 - 0x2d26)	// diff = 0xd21b
+	UT_DELTA(0xff5b - 0xff41, -32)
+	UT_IDENT(0x10000- 0xff5b)
+};
+#define XF_UPCASE_SIZE        0x16cc     // 5836: compressed upcase table size
+#define XF_UPCASE_CSUM        0xe619d30d
+// Regenerate the standard compressed upcase table into buf
+// (must have room for XF_UPCASE_SIZE bytes). Sanity-checks itself:
+// exFAT only documents the exact 5836-byte layout, so anything else
+// is a source data bug and must abort, not corrupt an image.
+static void exfat_gen_upcase(void *buf)
+{
+	const struct xf_upcase_step *u = exfat_upcase_steps;
+	uint16_t *p = buf;
+	uint32_t csum;
+	unsigned start;
+
+	start = 0;
+	while (1) {
+		unsigned diff;
+		unsigned how;
+		unsigned k;
+
+		// XU_* lives in the 2 upper bits of start.
+		// There is one exceptional element.
+		diff = u->diff;
+		how = diff >> 14;
+		if (how == 3) {
+			how = XU_RANGE; // exception
+		} else {
+			diff &= 0x3fff;
+		}
+
+#define XF_PUT_WORD(word) (*p++ = SWAP_LE16(word))
+		switch (how) {
+		case XU_RANGE:
+			XF_PUT_WORD(0xffff);
+			XF_PUT_WORD(diff);
+			start += diff;
+			break;
+		default: // XU_ALTER=1: alternating d0/0; XU_DELTA=0: always d0
+			k = 0;
+			while (1) {
+				unsigned val = start + ((k & 1) ? 0 : u->d0);
+				XF_PUT_WORD(val);
+				k ^= how;
+				start++;
+				if (--diff == 0)
+					break;
+			}
+			break;
+		}
+#undef XF_PUT_WORD
+		u++;
+		if (start >= 0x10000)
+			break;
+	}
+
+#if EXFAT_SANITY_CHECK
+	csum = exfat_csum32_add(0, buf, XF_UPCASE_SIZE);
+	if ((char*)p != (char*)buf + XF_UPCASE_SIZE || csum != XF_UPCASE_CSUM)
+		bb_error_msg_and_die("BUG bad upcase table");
+#endif
+}
+
+// Parse n hex digits, die if anything is wrong. str is kept for messages
+static unsigned exfat_hex_n(const char *str, const char **pp, unsigned n)
+{
+	const char *p = *pp;
+	unsigned v = 0;
+	unsigned i;
+
+	for (i = 0; i < n; i++) {
+		char c = *p++;
+		unsigned d;
+
+		if (c >= '0' && c <= '9')
+			d = c - '0';
+		else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f')
+			d = (c | 0x20) - 'a' + 10;
+		else
+			bb_error_msg_and_die("bad volume GUID '%s'", str);
+		v = (v << 4) | d;
+	}
+	*pp = p;
+	return v;
+}
+
+// Parse GUID in canonical form, e.g.
+// 11112222-3333-4444-5555-666677778888 (as mkfs.exfat prints it)
+static void exfat_parse_guid(const char *str, uint8_t guid[16])
+{
+	const char *p = str;
+	uint32_t v32;
+	uint16_t v16;
+	unsigned i;
+
+	if (strlen(str) != 36
+	 || str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-'
+	) {
+		bb_error_msg_and_die("bad volume GUID '%s', expected form 11112222-3333-4444-5555-666677778888", str);
+	}
+
+	// the first 3 groups are stored little-endian, the last 2 as written
+	v32 = exfat_hex_n(str, &p, 8);
+	guid[0] = v32; guid[1] = v32 >> 8; guid[2] = v32 >> 16; guid[3] = v32 >> 24;
+	p++; // '-'
+	v16 = exfat_hex_n(str, &p, 4);
+	guid[4] = v16; guid[5] = v16 >> 8;
+	p++;
+	v16 = exfat_hex_n(str, &p, 4);
+	guid[6] = v16; guid[7] = v16 >> 8;
+	p++;
+	for (i = 8; i < 16; i++) {
+		guid[i] = exfat_hex_n(str, &p, 2);
+		if (i == 9)
+			p++; // '-' between the last two groups
+	}
+}
+
+int mkfs_exfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
+int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
+{
+	enum {
+		EXOPT_L = 1 << 0, //           -L --volume-label=label                 Set volume label
+		EXOPT_U = 1 << 1, //           -U --volume-guid=guid                   Set volume GUID
+		//EXOPT_i = 1 <<, //           -i --volume-serial=serial               Set volume serial
+		//EXOPT_  = 1 <<, //              --disk-guid=guid                     Set disk GUID (if GPT)
+		//EXOPT_  = 1 <<, //              --part-guid=guid                     Set partition GUID (if GPT)
+		//EXOPT_s = 1 <<, //           -s --sector-size=size[K]                Specify sector size
+		//EXOPT_c = 1 <<, //           -c --cluster-size=size[K|M]             Specify cluster size
+		//EXOPT_b = 1 <<, //           -b --boundary-align=size[K|M]           Specify boundary alignment
+		//EXOPT_  = 1 <<, //              --pack-bitmap                        Move bitmap into FAT segment
+		//EXOPT_  = 1 <<, //              --upcase=file                        Specify up-case table binary file
+		//EXOPT_  = 1 <<, //              --bootcode-msg=message               Specify custom message in MBR bootstrap code
+		//EXOPT_P = 1 <<, //           -P --partition-table=auto|none|mbr|gpt  Specify partition table
+		//EXOPT_f = 1 <<, //           -f --full-format                        Full format
+		//EXOPT_C = 1 <<, //           -C --check-written                      Verify written data by read-back
+		//EXOPT_K = 1 <<, //           -K --no-discard                         Do not discard blocks
+		//EXOPT_V = 1 <<, //           -V --version                            Show version
+		EXOPT_F = 1 << 2, // [IGNORED] -F --force                              Overwrite existing filesystem
+		EXOPT_q = 1 << 3, // [IGNORED] -q --quiet                              Print only errors
+		EXOPT_v = 1 << 4, // [IGNORED] -v --verbose                            Print debug
+	};
+	enum { fd = 0 };
+	const char *arg_label = NULL;
+	const char *arg_guid = NULL;
+	unsigned label_len;
+	uint8_t guid[16];
+	const char *dev_name;
+	mode_t st_mode;
+	unsigned opts;
+//NB: calc_fat_sectors_needed() detects when cluster size is fixed by user
+//and should not be modified, by testing for mkfs.vfat's OPT_s bit.
+//mkfs.exfat's bit will correspond to option -c: "-c | --cluster-size=size[K|M] Specify cluster size"
+//		EXOPT_c = ...
+//but it's value must be kept in sync:
+//	BUILD_BUG_ON(EXOPT_c != OPT_s);
+//for calc_fat_sectors_needed() to work as intended.
+	uoff_t volume_size_bytes;
+	uint32_t heap_sct32;   // only 32-bit wide: stored in 32-bit boot sector field
+	uint32_t volume_id32;
+	unsigned sect_per_fat; // FAT size, sectors
+	unsigned bitmap_len;   // allocation bitmap size, bytes
+	unsigned bitmap_clu_cnt, upcase_clu_cnt;
+	unsigned upcase_clu, root_clu;
+	unsigned used_bits;
+	uint32_t csum;
+	uint8_t *buf;
+	unsigned i;
+	fat_estimator_t FEST;
+	// contains:
+	//uoff_t   volume_size_sect
+	//uint32_t total_clust
+	//uint32_t max_clust_cnt
+	//unsigned bytes_per_sect
+	//unsigned sect_per_clust
+	//unsigned reserved_sct
+	//unsigned rootdir_sct
+	//unsigned num_fats
+	//unsigned fat_entry_nibbles
+
+	bytes_per_sect = SECTOR_SIZE; //TODO: support variable size
+	reserved_sct = XF_FAT_OFS_SCT; //TODO: rename this var to fat_ofs_sct?
+	sect_per_clust = 1; // for now...
+#if ENABLE_VFAT
+	num_fats = 1;
+	rootdir_sct = 0; // what are we, FAT12? NOPE!
+	fat_entry_nibbles = 8;
+	max_clust_cnt = MAX_CLUST_EXFAT;
+#endif
+
+	opts = getopt32(argv, "^" "L:U:Fqv" "\0" "=1", &arg_label, &arg_guid);
+	argv += optind;
+	dev_name = argv[0];
+	label_len = 0;
+	if (opts & EXOPT_L) {
+		label_len = strlen(arg_label);
+		if (label_len > 15)
+			bb_error_msg_and_die("volume label '%s' is too long (max 15 chars)", arg_label);
+		for (i = 0; i < label_len; i++) {
+			if (arg_label[i] & 0x80)
+				bb_error_msg_and_die("volume label '%s' is not ASCII (not supported)", arg_label);
+		}
+	}
+	if (opts & EXOPT_U)
+		exfat_parse_guid(arg_guid, guid);
+
+	xmove_fd(xopen(dev_name, O_RDWR), fd);
+	st_mode = xfstat_mode(fd, dev_name);
+	if (!S_ISREG(st_mode) && !S_ISBLK(st_mode))
+		bb_error_msg_and_die("%s: not a regular file or block device", dev_name);
+
+	volume_size_bytes = get_volume_size_in_bytes(fd, NULL, 1024, 0);
+//wrong
+	if (volume_size_bytes / SECTOR_SIZE > 0xffffffff)
+		bb_error_msg_and_die("%s: too big for exFAT", dev_name);
+	volume_size_sect = volume_size_bytes / SECTOR_SIZE;
+	dbg("volume: %llu sectors", ULL(volume_size_sect));
+
+	// Calculate number of clusters, sectors/cluster, sectors/FAT
+	// (an initial guess for sect_per_clust should already be set)
+	sect_per_fat = calc_fat_sectors_needed(&FEST);
+	// ^^^ this also sets total_clust, can modify sect_per_clust
+	if (sect_per_fat == 0) // "cluster too big"?
+		bb_simple_error_msg_and_die("can't make exFAT with >32M clusters");
+	if (sect_per_clust != 1) // calc_fat_sectors_needed() increased it
+		bb_error_msg_and_die("can't make exFAT with %u sectors/cluster", sect_per_clust);
+
+	// The cluster heap starts at the next 1 MiB
+	// boundary after the FAT, so the heap position (and with it the
+	// cluster count) depends on the FAT size.
+	heap_sct32 = (XF_FAT_OFS_SCT + sect_per_fat + XF_ALIGN_SCT-1) & ~((uint32_t)XF_ALIGN_SCT - 1);
+	if (heap_sct32 >= volume_size_sect)
+		bb_error_msg_and_die("image is too small: %d bytes", (int)volume_size_bytes); // common message
+
+	// clusters 2..root_clu hold the metadata; they all have to fit
+	bitmap_len     = (volume_size_sect - heap_sct32 + 7) / 8;
+	bitmap_clu_cnt = (bitmap_len + SECTOR_SIZE-1) / SECTOR_SIZE;
+	upcase_clu_cnt = (XF_UPCASE_SIZE + SECTOR_SIZE-1) / SECTOR_SIZE;
+	upcase_clu     = 2 + bitmap_clu_cnt;
+	root_clu       = upcase_clu + upcase_clu_cnt;
+	used_bits      = root_clu - 1; // bitmap bits: 0..root_clu-2
+	if (volume_size_sect - heap_sct32 < used_bits)
+		bb_error_msg_and_die("image is too small: %d bytes", (int)volume_size_bytes); // common message
+
+	volume_id32 = (uint32_t)(time(NULL) ^ getpid());
+
+	// boot region: sectors 0..11, then a byte-identical copy at 12..23.
+	// Sector 0: the filesystem fields; sectors 1..10: zeros with 55 AA;
+	// sector 11: the boot checksum repeated 128 times.
+	buf = xzalloc(12 * SECTOR_SIZE); // reused for everything below
+	{
+		struct xf_boot_sector *bs = (void *)buf;
+
+		memcpy(bs->x_boot_jump_and_fsname, "\xeb\x76\x90""EXFAT   ", 3 + 8);
+		//bs->x_partition_ofs_sct = SWAP_LE64(0);
+		bs->x_volume_size_sct         = SWAP_LE64(volume_size_sect);
+		STORE_LE(bs->x_fat_ofs_sct,   XF_FAT_OFS_SCT);
+		STORE_LE(bs->x_fat_len_sct,   sect_per_fat);
+		STORE_LE(bs->x_heap_ofs_sct,  heap_sct32);
+		STORE_LE(bs->x_cluster_count, (uint32_t)(volume_size_sect - heap_sct32));
+		STORE_LE(bs->x_root_dir_clu,  root_clu);
+		bs->x_volume_id32 = volume_id32;
+		//STORE_LE(bs->x_fs_rev_min_maj[0], 0); // filesystem revision 1.00
+		STORE_LE(bs->x_fs_rev_min_maj[1], 1);
+		//STORE_LE(bs->x_volume_flags, 0);
+		bs->x_sect_size_shift    = 9;  // 512
+		//bs->x_sect_per_clu_shift = 0;  // 512
+		bs->x_fats         = 1;
+		bs->x_drive_select = 0x80;
+//write 0 instead?
+		bs->x_percent_in_use = 0xff; // not specified
+		memcpy(bs->x_boot_code, boot_code78, sizeof(boot_code78));
+		STORE_LE(bs->x_boot_sign, BOOT_SIGN);
+
+		// sectors 1..8 (extended boot) carry the 55 AA signature;
+		// OEM parameters (sector 9), reserved (10) and checksum (11)
+		// sectors do not
+		for (i = 1; i <= 8; i++)
+			STORE_LE(*(uint16_t *)(buf + i * SECTOR_SIZE + 510), BOOT_SIGN);
+
+		// checksum covers sectors 0..10, except volume flags
+		// (0x6a..0x6b) and percent used (0x70)
+		csum = exfat_csum32_add(0, buf, 0x6a);
+		csum = exfat_csum32_add(csum, buf + 0x6c, 0x70 - 0x6c);
+		csum = exfat_csum32_add(csum, buf + 0x71, 11 * SECTOR_SIZE - 0x71);
+
+		for (i = 0; i < 128; i++)
+			*(uint32_t *)(buf + 11 * SECTOR_SIZE + 4*i) = SWAP_LE32(csum);
+	}
+	xwrite(fd, buf, 12 * SECTOR_SIZE); // main boot region
+	xwrite(fd, buf, 12 * SECTOR_SIZE); // backup boot region
+
+	// FAT. Only the leading entries are nonzero:
+	// FAT[0]: media byte, FAT[1]: 0xffffffff,
+	// a chain of bitmap clusters, a chain of upcase clusters,
+	// and the single root directory cluster.
+	{
+		unsigned fat_last = root_clu;
+		unsigned fat_sect_cnt = ((fat_last + 1) * 4 + SECTOR_SIZE-1) / SECTOR_SIZE;
+		unsigned entries_per_sect = SECTOR_SIZE / 4;
+
+		xlseek(fd, XF_FAT_OFS_SCT * (uint64_t)SECTOR_SIZE, SEEK_SET);
+		for (i = 0; i < fat_sect_cnt; i++) {
+			uint32_t *fw = (void *)buf;
+			unsigned j0 = i * entries_per_sect;
+			unsigned j;
+
+			memset(buf, 0, SECTOR_SIZE);
+			for (j = j0; j < j0 + entries_per_sect && j <= fat_last; j++) {
+				uint32_t v;
+
+				if (j == 0)
+					v = XF_FAT_ENT0;
+				else
+				if (j == 1 || j == upcase_clu - 1 || j == root_clu - 1 || j == root_clu)
+					v = XF_EOF_MARK;
+				else
+					v = j + 1;
+				fw[j - j0] = SWAP_LE32(v);
+			}
+			xwrite(fd, buf, SECTOR_SIZE);
+		}
+//FIXME?
+		// rest of the FAT stays zero/zeroed (quick format)
+		xlseek(fd, (XF_FAT_OFS_SCT + (uint64_t)sect_per_fat) * SECTOR_SIZE, SEEK_SET);
+	}
+
+	// allocation bitmap: only the used clusters' bits
+	{
+		unsigned bm_sect_cnt = (used_bits + XF_BITS_PER_SECT-1) / XF_BITS_PER_SECT;
+
+		xlseek(fd, heap_sct32 * (uint64_t)SECTOR_SIZE, SEEK_SET);
+		for (i = 0; i < bm_sect_cnt; i++) {
+			unsigned b0 = i * XF_BITS_PER_SECT;
+			unsigned b;
+
+			memset(buf, 0, SECTOR_SIZE);
+			for (b = b0; b < b0 + XF_BITS_PER_SECT && b < used_bits; b++)
+				buf[(b - b0) >> 3] |= 1 << ((b - b0) & 7);
+			xwrite(fd, buf, SECTOR_SIZE);
+		}
+	}
+
+	// upcase table
+	memset(buf, 0, upcase_clu_cnt * SECTOR_SIZE);
+	exfat_gen_upcase(buf);
+	xlseek(fd, (heap_sct32 + (upcase_clu - 2) * (uint64_t)1) * SECTOR_SIZE, SEEK_SET);
+	xwrite(fd, buf, upcase_clu_cnt * SECTOR_SIZE);
+
+	// root directory
+	memset(buf, 0, SECTOR_SIZE);
+	{
+		struct xf_label_entry  *le = (void *)(buf + 0);
+		struct xf_guid_entry   *ge = (void *)(buf + 32);
+		struct xf_bitmap_entry *be = (void *)(buf + 64);
+		struct xf_upcase_entry *ue = (void *)(buf + 96);
+
+		le->type = 0x83;
+		le->char_count = label_len;
+		for (i = 0; i < label_len; i++)
+			STORE_BYTE_VALUE(le->label[i], (uint8_t)arg_label[i]);
+
+		ge->type = 0x20; // unused GUID entry
+		if (opts & EXOPT_U) {
+			ge->type = 0xa0;
+			memcpy(ge->guid, guid, 16);
+			STORE_LE(ge->set_checksum, exfat_csum16_entry((void*)ge));
+		}
+
+		be->type = 0x81;
+		STORE_BYTE_VALUE(be->first_clu, 2);
+		be->data_len = SWAP_LE64(bitmap_len);
+
+		ue->type = 0x82;
+		STORE_LE(ue->table_checksum, XF_UPCASE_CSUM);
+		STORE_LE(ue->first_clu, upcase_clu);
+		ue->data_len = SWAP_LE64(XF_UPCASE_SIZE);
+	}
+	xlseek(fd, (heap_sct32 + (root_clu - 2) * (uint64_t)1) * SECTOR_SIZE, SEEK_SET);
+	xwrite(fd, buf, SECTOR_SIZE);
+
+	// cleanup
+	if (ENABLE_FEATURE_CLEAN_UP) {
+		free(buf);
+		close(fd);
+	}
+
+	return 0;
+}
+#endif // ENABLE_XFAT

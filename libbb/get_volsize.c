@@ -54,8 +54,7 @@ uoff_t FAST_FUNC get_volume_size_in_bytes(int fd,
 	// Setting up swapspace version 1, size = 18446744073709548544 bytes
 	if (result < minsize) {
  insane:
-		/* common message */
-		bb_error_msg_and_die("image is too small: %lld bytes", ULL(result));
+		bb_error_msg_and_die("image is too small: %d bytes", (int)result); // common message
 	}
 
 	return result;

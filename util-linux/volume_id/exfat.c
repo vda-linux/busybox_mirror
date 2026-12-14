@@ -57,7 +57,7 @@ struct exfat_super_block {
 	uint32_t data_ofs_sct;          // 058 Sector address of data region (IOW: of cluster#2)
 	uint32_t cluster_count;         // 05C (feels redundant, volume_size_sct allows calculation of it)
 	uint32_t root_cluster;          // 060 Cluster where root directory starts
-	uint8_t  vol_serial_nr[4];      // 064 Volume ID
+	uint8_t  volume_id32[4];        // 064 Volume ID
 	uint8_t  fs_rev_min_maj[2];     // 068 Minor,major version (as of 2026, 1.0 stored as 0x00,0x01). M$ promises future 1.x will not have incompatible changes wrt 1.0
 	uint16_t vol_flags;             // 06A bits: 0:active fat 1/2, 1:dirty, 2:I/O error (bad sector scan probably required); excluded from checksumming (both bytes)
 	uint8_t  sector_size_shift;     // 06C Power of 2: 9 => 512, 12 => 4096
@@ -234,7 +234,7 @@ int FAST_FUNC volume_id_probe_exfat(struct volume_id *id /*,uint64_t off*/)
 		return -1;
 
 	// Use DOS uuid as fallback, if no GUID set
-	volume_id_set_uuid(id, sb->vol_serial_nr, UUID_DOS);
+	volume_id_set_uuid(id, sb->volume_id32, UUID_DOS);
 
 	if (le32_to_cpu(sb->root_cluster) < 2)
 		return -1;
