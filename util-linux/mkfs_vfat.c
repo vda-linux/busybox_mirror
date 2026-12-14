@@ -128,77 +128,77 @@ struct msdos_dir_entry {
 //0050  20 20 46 41 54 33 32 20  20 20 33 c9 8e d1 bc f4  |  FAT32   3.....|
 struct msdos_boot_sector {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
-	char     boot_jump_and_sys_id[3+8]; // short or near jump instruction
-	//char   system_id[8];          // 003 name - can be used to special case partition manager volumes
-	uint16_t bytes_per_sect;        // 00b bytes per logical sector
-	uint8_t  sect_per_clust;        // 00d sectors/cluster
-	uint16_t reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
-	uint8_t  fats;                  // 010 number of FATs
-	uint16_t dir_entries;           // 011 root directory entries, must be 0 for FAT32
-	uint16_t volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
-	uint8_t  media_byte;            // 015 media code
-	uint16_t fat_size_sct16;        // 016 sectors/FAT, must be 0 for FAT32
-	uint16_t sect_per_track;        // 018 sectors per track
-	uint16_t heads;                 // 01a number of heads
-	uint32_t hidden_sct;            // 01c hidden sectors (sector offset of volume within physical disk)
-	uint32_t volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
+	char     m_boot_jump_and_sys_id[3+8]; // short or near jump instruction
+	//char   m_system_id[8];          // 003 name - can be used to special case partition manager volumes
+	uint16_t m_bytes_per_sect;        // 00b bytes per logical sector
+	uint8_t  m_sect_per_clust;        // 00d sectors/cluster
+	uint16_t m_reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
+	uint8_t  m_fats;                  // 010 number of FATs
+	uint16_t m_dir_entries;           // 011 root directory entries, must be 0 for FAT32
+	uint16_t m_volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
+	uint8_t  m_media_byte;            // 015 media code
+	uint16_t m_fat_size_sct16;        // 016 sectors/FAT, must be 0 for FAT32
+	uint16_t m_sect_per_track;        // 018 sectors per track
+	uint16_t m_heads;                 // 01a number of heads
+	uint32_t m_hidden_sct;            // 01c hidden sectors (sector offset of volume within physical disk)
+	uint32_t m_volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
 	// FAT32 inserts additional fields here - see below
-	uint8_t  drive_number;          // 024 BIOS drive number
-	uint8_t  boot_flags;            // 025
-	uint8_t  ext_boot_sign;         // 026 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
-	uint32_t volume_id32;           // 027 volume serial number
-	char     volume_label[11];      // 02b volume label (exists if ext_boot_sign=0x29)
-	char     fs_type[8];            // 036 typically "FATnn" (exists if ext_boot_sign=0x29)
-	uint8_t  boot_code[0x1fe - 0x3e];//03e
+	uint8_t  m_drive_number;          // 024 BIOS drive number
+	uint8_t  m_boot_flags;            // 025
+	uint8_t  m_ext_boot_sign;         // 026 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
+	uint32_t m_volume_id32;           // 027 volume serial number
+	char     m_volume_label[11];      // 02b volume label (exists if ext_boot_sign=0x29)
+	char     m_fs_type[8];            // 036 typically "FATnn" (exists if ext_boot_sign=0x29)
+	uint8_t  m_boot_code[0x1fe - 0x3e];//03e
 #define BOOT_SIGN 0xAA55
-	uint16_t boot_sign;             // 1fe
+	uint16_t m_boot_sign;             // 1fe
 } PACKED;
 struct msdos_boot_sector32 {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
-	char     boot_jump_and_sys_id[3+8]; // short or near jump instruction
-	//char   system_id[8];          // 003 name - can be used to special case partition manager volumes
-	uint16_t bytes_per_sect;        // 00b bytes per logical sector
-	uint8_t  sect_per_clust;        // 00d sectors/cluster
-	uint16_t reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
-	uint8_t  fats;                  // 010 number of FATs
-	uint16_t dir_entries;           // 011 root directory entries, must be 0 for FAT32
-	uint16_t volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
-	uint8_t  media_byte;            // 015 media code
-	uint16_t fat_size_sct16;        // 016 sectors/FAT, must be 0 for FAT32
-	uint16_t sect_per_track;        // 018 sectors per track
-	uint16_t heads;                 // 01a number of heads
-	uint32_t hidden_sct;            // 01c hidden sectors (sector offset of volume within physical disk)
-	uint32_t volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
+	char     m_boot_jump_and_sys_id[3+8]; // short or near jump instruction
+	//char   m_system_id[8];          // 003 name - can be used to special case partition manager volumes
+	uint16_t m_bytes_per_sect;        // 00b bytes per logical sector
+	uint8_t  m_sect_per_clust;        // 00d sectors/cluster
+	uint16_t m_reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
+	uint8_t  m_fats;                  // 010 number of FATs
+	uint16_t m_dir_entries;           // 011 root directory entries, must be 0 for FAT32
+	uint16_t m_volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
+	uint8_t  m_media_byte;            // 015 media code
+	uint16_t m_fat_size_sct16;        // 016 sectors/FAT, must be 0 for FAT32
+	uint16_t m_sect_per_track;        // 018 sectors per track
+	uint16_t m_heads;                 // 01a number of heads
+	uint32_t m_hidden_sct;            // 01c hidden sectors (sector offset of volume within physical disk)
+	uint32_t m_volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
 	// start of FAT32-specific fields
-	uint32_t fat32_fat_size_sct32;  // 024 sectors/FAT
-	uint16_t fat32_flags;           // 028 bit 8: FAT mirroring, low 4: active FAT
-	uint8_t  fat32_version[2];      // 02a major, minor filesystem version (I see 0,0)
-	uint32_t fat32_root_cluster;    // 02c first cluster in root directory
-	uint16_t fat32_info_sector;     // 030 filesystem info sector (usually 1)
-	uint16_t fat32_backup_boot;     // 032 backup boot sector (usually 6, 0: none)
-	uint8_t	 fat32_boot_file[12];   // 034 Boot file name (boot code may search root dir for this name)
+	uint32_t m_fat32_fat_size_sct32;  // 024 sectors/FAT
+	uint16_t m_fat32_flags;           // 028 bit 8: FAT mirroring, low 4: active FAT
+	uint8_t  m_fat32_version[2];      // 02a major, minor filesystem version (I see 0,0)
+	uint32_t m_fat32_root_cluster;    // 02c first cluster in root directory
+	uint16_t m_fat32_info_sector;     // 030 filesystem info sector (usually 1)
+	uint16_t m_fat32_backup_boot;     // 032 backup boot sector (usually 6, 0: none)
+	uint8_t	 m_fat32_boot_file[12];   // 034 Boot file name (boot code may search root dir for this name)
 	// end of FAT32-specific fields
-	uint8_t  fat32_drive_number;    // 040 BIOS drive number
-	uint8_t  fat32_boot_flags;      // 041
-	uint8_t  fat32_ext_boot_sign;	// 042 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
-	uint32_t fat32_volume_id32;     // 043 volume serial number
-	char     fat32_volume_label[11];// 047 volume label (exists if ext_boot_sign=0x29)
-	char     fat32_fs_type[8];      // 052 typically "FATnn" (exists if ext_boot_sign=0x29)
-	char     boot_code[0x1fe - 0x5a];//05a
-	uint16_t boot_sign;             // 1fe
+	uint8_t  m_fat32_drive_number;    // 040 BIOS drive number
+	uint8_t  m_fat32_boot_flags;      // 041
+	uint8_t  m_fat32_ext_boot_sign;	// 042 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
+	uint32_t m_fat32_volume_id32;     // 043 volume serial number
+	char     m_fat32_volume_label[11];// 047 volume label (exists if ext_boot_sign=0x29)
+	char     m_fat32_fs_type[8];      // 052 typically "FATnn" (exists if ext_boot_sign=0x29)
+	char     m_boot_code[0x1fe - 0x5a];//05a
+	uint16_t m_boot_sign;             // 1fe
 } PACKED;
 
 #define FAT_FSINFO_SIG1 0x41615252
 #define FAT_FSINFO_SIG2 0x61417272
 struct fat32_fsinfo {
-	uint32_t signature1;            // 0x52,0x52,0x41,0x61, "RRaA"
-	uint32_t reserved1[128 - 8];
-	uint32_t signature2;            // 0x72,0x72,0x61,0x41, "rrAa"
-	uint32_t free_clusters;         // free cluster count. -1 if unknown
-	uint32_t next_cluster;          // most recently allocated cluster
-	uint32_t reserved2[3];
-	uint16_t reserved3;             // 1fc
-	uint16_t boot_sign;             // 1fe
+	uint32_t i_signature1;            // 0x52,0x52,0x41,0x61, "RRaA"
+	uint32_t i_reserved1[128 - 8];
+	uint32_t i_signature2;            // 0x72,0x72,0x61,0x41, "rrAa"
+	uint32_t i_free_clusters;         // free cluster count. -1 if unknown
+	uint32_t i_next_cluster;          // most recently allocated cluster
+	uint32_t i_reserved2[3];
+	uint16_t i_reserved3;             // 1fc
+	uint16_t i_boot_sign;             // 1fe
 } PACKED;
 
 struct bug_check {
@@ -518,7 +518,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 // From now on we know it fits 32 bits
-#define volume_size_sect ((uint32_t)volume_size_sect)
+#define volume_size_sect32 ((uint32_t)volume_size_sect)
 
 	if (opts & OPT_s) {
 		// -s must be from 1 to 0x80
@@ -554,7 +554,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// 1200k floppy: 224 entries (standard)
 		// 1201k image:  304 entries (this formula)
 		if (!rootdir_ent)
-			rootdir_ent = volume_size_sect / 8 ? : 1;
+			rootdir_ent = volume_size_sect32 / 8 ? : 1;
 		if (rootdir_ent > 512)
 			rootdir_ent = 512;
 		// Round up rootdir_ent so that rootdir fills its last sector
@@ -576,15 +576,15 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		sect_per_fat = 1;
 		while (1) {
 			int spf_adj;
-			total_clust = (volume_size_sect - reserved_sct - rootdir_sct - NUM_FATS * sect_per_fat);
+			total_clust = (volume_size_sect32 - reserved_sct - rootdir_sct - NUM_FATS * sect_per_fat);
 			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u total_clust:%u 0x%08x",
 				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
 				reserved_sct, rootdir_sct,
 				(unsigned)total_clust, (unsigned)total_clust);
-			if (total_clust > volume_size_sect) { // subtraction overflowed
+			if (total_clust > volume_size_sect32) { // subtraction overflowed
  too_small:
 				bb_error_msg_and_die("image is too small: %lld bytes", // common message
-					ULL(volume_size_sect) * bytes_per_sect);
+					ULL(volume_size_sect32) * bytes_per_sect);
 			}
 			total_clust /= sect_per_clust;
 			// "mkfs.vfat -v -F32 -b0 -R2 -s4 -C IMAGE_ZERO_CLUSTERS 3" has total_clust = 0
@@ -679,7 +679,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			argv[0],
 			heads_8bit, sect_per_track, bytes_per_sect,
 			(unsigned)media_byte,
-			(unsigned)volume_size_sect, (unsigned)total_clust, (unsigned)sect_per_clust,
+			(unsigned)volume_size_sect32, (unsigned)total_clust, (unsigned)sect_per_clust,
 			sect_per_fat,
 			(unsigned)volume_id, volume_label11
 		);
@@ -706,65 +706,65 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// Common for all FATnn
 		struct msdos_boot_sector32 *boot_blk = (void*)buf;
 
-		strcpy(boot_blk->boot_jump_and_sys_id, "\xeb\x58\x90" "mkdosfs");
-		STORE_LE(boot_blk->bytes_per_sect, bytes_per_sect);
-		boot_blk->sect_per_clust = sect_per_clust;
+		strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x58\x90" "mkdosfs");
+		STORE_LE(boot_blk->m_bytes_per_sect, bytes_per_sect);
+		boot_blk->m_sect_per_clust = sect_per_clust;
 		// cast is needed on big endian to suppress a warning
-		STORE_LE(boot_blk->reserved_sect, (uint16_t)reserved_sct);
-		boot_blk->fats = 2;
-		boot_blk->media_byte = media_byte;
-		STORE_LE(boot_blk->sect_per_track, sect_per_track);
-		STORE_BYTE_VALUE(boot_blk->heads, heads_8bit); // even though field is 16-bit, values are always < 256
-		//STORE_LE(boot_blk->hidden, 0);
-		STORE_LE(boot_blk->volume_size_sct32, volume_size_sect); // field exists in FAT12/16 too
+		STORE_LE(boot_blk->m_reserved_sect, (uint16_t)reserved_sct);
+		boot_blk->m_fats = 2;
+		boot_blk->m_media_byte = media_byte;
+		STORE_LE(boot_blk->m_sect_per_track, sect_per_track);
+		STORE_BYTE_VALUE(boot_blk->m_heads, heads_8bit); // even though field is 16-bit, values are always < 256
+		//STORE_LE(boot_blk->m_hidden, 0);
+		STORE_LE(boot_blk->m_volume_size_sct32, volume_size_sect32); // field exists in FAT12/16 too
 		// we place boot code at the same offset for all types of FATnn
-		memcpy(boot_blk->boot_code, boot_code, sizeof(boot_code));
-		boot_blk->boot_sign = SWAP_LE16(BOOT_SIGN);
+		memcpy(boot_blk->m_boot_code, boot_code, sizeof(boot_code));
+		boot_blk->m_boot_sign = SWAP_LE16(BOOT_SIGN);
 	}
 	if (fat_entry_nibbles != 8) {
 		// FAT12/16
 		struct msdos_boot_sector *boot_blk = (void*)buf;
 
-		STORE_LE(boot_blk->dir_entries, rootdir_ent);
-		if (volume_size_sect <= 0xffff)
-			STORE_LE(boot_blk->volume_size_sct16, (uint16_t)volume_size_sect);
-		STORE_LE(boot_blk->fat_size_sct16, sect_per_fat);
-		//STORE_LE(boot_blk->drive_number, 0); ???
-		//STORE_LE(boot_blk->boot_flags, 0);
-		boot_blk->ext_boot_sign = 0x29;
-		boot_blk->volume_id32 = volume_id; // STORE_LE not used here since the id is random anyway, swap does not add anything
-		memcpy(boot_blk->fs_type, "FAT16   ", sizeof(boot_blk->fs_type));
+		STORE_LE(boot_blk->m_dir_entries, rootdir_ent);
+		if (volume_size_sect32 <= 0xffff)
+			STORE_LE(boot_blk->m_volume_size_sct16, (uint16_t)volume_size_sect32);
+		STORE_LE(boot_blk->m_fat_size_sct16, sect_per_fat);
+		//STORE_LE(boot_blk->m_drive_number, 0); ???
+		//STORE_LE(boot_blk->m_boot_flags, 0);
+		boot_blk->m_ext_boot_sign = 0x29;
+		boot_blk->m_volume_id32 = volume_id; // STORE_LE not used here since the id is random anyway, swap does not add anything
+		memcpy(boot_blk->m_fs_type, "FAT16   ", sizeof(boot_blk->m_fs_type));
 		if (fat_entry_nibbles == 3)
-			boot_blk->fs_type[4] = '2';
-		memcpy(boot_blk->volume_label, volume_label11, 11);
+			boot_blk->m_fs_type[4] = '2';
+		memcpy(boot_blk->m_volume_label, volume_label11, 11);
 	} else {
 		// FAT32: boot and fsinfo sectors, and their copies
 		struct msdos_boot_sector32 *boot_blk = (void*)buf;
 		struct fat32_fsinfo *info = (void*)(buf + bytes_per_sect);
 
-		//STORE_LE(boot_blk->dir_entries, 0);
-		//STORE_LE(boot_blk->volume_size_sct16, 0); // for FAT32, stays 0 (Microsoft says must be 0 for FAT32, Linux does not care)
-		//STORE_LE(boot_blk->fat_size_sct16, 0); // for FAT32, stays 0. Linux treats this as FAT32 indicator
-		STORE_LE(boot_blk->fat32_fat_size_sct32, sect_per_fat);
-		//STORE_LE(boot_blk->fat32_flags, 0);
-		//STORE_LE(boot_blk->fat32_version[2], 0,0);
-		STORE_BYTE_VALUE(boot_blk->fat32_root_cluster, 2);
-		STORE_BYTE_VALUE(boot_blk->fat32_info_sector, 1); // we use fixed info_sector_number = 1
-		STORE_LE(boot_blk->fat32_backup_boot, backup_boot_sct);
-		//boot_blk->fat32_boot_file filled with zeros
-		//STORE_LE(boot_blk->fat32_drive_number, 0); ???
-		//STORE_LE(boot_blk->fat32_boot_flags, 0);
-		boot_blk->fat32_ext_boot_sign = 0x29;
-		boot_blk->fat32_volume_id32 = volume_id; // STORE_LE not used here since the id is random anyway, swap does not add anything
-		memcpy(boot_blk->fat32_fs_type, "FAT32   ", sizeof(boot_blk->fat32_fs_type));
-		memcpy(boot_blk->fat32_volume_label, volume_label11, 11);
+		//STORE_LE(boot_blk->m_dir_entries, 0);
+		//STORE_LE(boot_blk->m_volume_size_sct16, 0); // for FAT32, stays 0 (Microsoft says must be 0 for FAT32, Linux does not care)
+		//STORE_LE(boot_blk->m_fat_size_sct16, 0); // for FAT32, stays 0. Linux treats this as FAT32 indicator
+		STORE_LE(boot_blk->m_fat32_fat_size_sct32, sect_per_fat);
+		//STORE_LE(boot_blk->m_fat32_flags, 0);
+		//STORE_LE(boot_blk->m_fat32_version[2], 0,0);
+		STORE_BYTE_VALUE(boot_blk->m_fat32_root_cluster, 2);
+		STORE_BYTE_VALUE(boot_blk->m_fat32_info_sector, 1); // we use fixed info_sector_number = 1
+		STORE_LE(boot_blk->m_fat32_backup_boot, backup_boot_sct);
+		//boot_blk->m_fat32_boot_file filled with zeros
+		//STORE_LE(boot_blk->m_fat32_drive_number, 0); ???
+		//STORE_LE(boot_blk->m_fat32_boot_flags, 0);
+		boot_blk->m_fat32_ext_boot_sign = 0x29;
+		boot_blk->m_fat32_volume_id32 = volume_id; // STORE_LE not used here since the id is random anyway, swap does not add anything
+		memcpy(boot_blk->m_fat32_fs_type, "FAT32   ", sizeof(boot_blk->m_fat32_fs_type));
+		memcpy(boot_blk->m_fat32_volume_label, volume_label11, 11);
 
-		info->signature1 = SWAP_LE32(FAT_FSINFO_SIG1);
-		info->signature2 = SWAP_LE32(FAT_FSINFO_SIG2);
+		info->i_signature1 = SWAP_LE32(FAT_FSINFO_SIG1);
+		info->i_signature2 = SWAP_LE32(FAT_FSINFO_SIG2);
 		// we've allocated cluster 2 for the root dir
-		STORE_LE(info->free_clusters, (total_clust - 1));
-		STORE_BYTE_VALUE(info->next_cluster, 2);
-		info->boot_sign = SWAP_LE16(BOOT_SIGN);
+		STORE_LE(info->i_free_clusters, (total_clust - 1));
+		STORE_BYTE_VALUE(info->i_next_cluster, 2);
+		info->i_boot_sign = SWAP_LE16(BOOT_SIGN);
 
 		if (backup_boot_sct > 1) // if backup should exist, create it
 			memcpy(buf + bytes_per_sect * backup_boot_sct, buf, bytes_per_sect * 2);
