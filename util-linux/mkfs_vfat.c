@@ -288,7 +288,7 @@ enum {
 
 // Shared FAT size estimator for mkfs.vfat and mkfs.exfat.
 // The caller fills the struct in, gets back the number of FAT
-// sectors (and the cluster count in ->total_clust). Two values are
+// sectors (and the cluster count in ->cluster_cnt32). Two values are
 // reserved for reports instead of a filesystem:
 // UINT_MAX - too many clusters, caller should retry with a bigger
 //            FAT (mkfs.vfat: as FAT16 or FAT32)
@@ -297,7 +297,7 @@ enum {
 // estimate does not fit.
 typedef struct {
 	uoff_t   volume_size_sect;
-	uint32_t total_clust;
+	uint32_t cluster_cnt32;
 	unsigned bytes_per_sect;
 	unsigned sect_per_clust;
 	unsigned reserved_sct;
@@ -309,7 +309,7 @@ typedef struct {
 #endif
 } fat_estimator_t;
 #define volume_size_sect  FEST.volume_size_sect
-#define total_clust       FEST.total_clust
+#define cluster_cnt32     FEST.cluster_cnt32
 #define bytes_per_sect    FEST.bytes_per_sect
 #define sect_per_clust    FEST.sect_per_clust
 #define reserved_sct      FEST.reserved_sct
@@ -327,6 +327,11 @@ typedef struct {
 static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 {
 #define FEST (*fest)
+#if ENABLE_XFAT
+	uoff_t cluster_cnt;
+#else
+# define cluster_cnt cluster_cnt32
+#endif
 	unsigned sect_per_fat;
 
 	// Calculate number of clusters, sectors/cluster, sectors/FAT
@@ -336,35 +341,44 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 		sect_per_fat = 1;
 		while (1) {
 			int spf_adj;
-			uoff_t total_sect = (volume_size_sect - reserved_sct - rootdir_sct - num_fats * sect_per_fat);
-			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u total_sect:%llu 0x%08llx",
+			uoff_t data_sect = (volume_size_sect - reserved_sct - rootdir_sct - num_fats * sect_per_fat);
+			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u data_sect:%llu 0x%08llx",
 				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
 				reserved_sct, rootdir_sct,
-				ULL(total_sect), ULL(total_sect));
-			if (total_sect > volume_size_sect) { // subtraction overflowed
+				ULL(data_sect), ULL(data_sect));
+			if (data_sect > volume_size_sect) { // subtraction overflowed
  too_small:
 				bb_error_msg_and_die("image is too small: %d bytes", // common message
 					(int)volume_size_sect * bytes_per_sect);
 			}
-			total_clust = total_sect / sect_per_clust;
-			// "mkfs.vfat -v -F32 -b0 -R2 -s4 -C IMAGE_ZERO_CLUSTERS 3" has total_clust = 0
-			if (total_clust == 0) // Linux would not mount such FS
+			// on VFAT, caller caps volume_size_sect to 32 bits
+			// and cluster_cnt fits into 32 bits here.
+			// On VFAT, it can be larger and we can't just reject it right here:
+			// it can be _just a bit_ too large! Example: 0x1000000ff clusters
+			// may be decreased later in this fn to fit max_clust_cnt.
+			cluster_cnt = data_sect / sect_per_clust;
+
+			// "mkfs.vfat -v -F32 -b0 -R2 -s4 -C IMAGE_ZERO_CLUSTERS 3" has cluster_cnt = 0
+			if (cluster_cnt == 0) { // Linux would not mount such FS
 				goto too_small;
-			// total_clust may be > max_clust_cnt here, but it may be
+			}
+			// cluster_cnt may be > max_clust_cnt here, but it may be
 			// because sect_per_fat is underestimated,
 			// and with increased sect_per_fat it still may become
 			// <= max_clust_cnt. Therefore, we do not check
 			// against max_clust_cnt, but against a bigger const:
-			// if total_clust >= 2 * max_clust_cnt
-			if (total_clust / 2 >= max_clust_cnt) // safe wrt overflow
-				goto next;
+			// if cluster_cnt >= 2 * max_clust_cnt
+			if (cluster_cnt / 2 >= max_clust_cnt) { // safe wrt overflow
+				dbg(">= max_clust_cnt");
+				goto need_bigger_clusters;
+			}
 			// +2 since FAT has space for non-existent clusters 0 and 1.
 			// Let's see how many sectors that needs.
 #if ENABLE_XFAT
-			spf_adj = ((ULL(total_clust)+2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
+			spf_adj = ((ULL(cluster_cnt)+2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
 #else
-// 32-bit overflow is impossible since total_clust <= 0x1ffffff0 and fat_entry_nibbles <= 8, 0x1fffffff*8 does not overflow
-			spf_adj = ((    total_clust +2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
+// 32-bit overflow is impossible since cluster_cnt <= 0x1ffffff0 and fat_entry_nibbles <= 8, 0x1fffffff*8 does not overflow
+			spf_adj = ((    cluster_cnt +2)*fat_entry_nibbles /*+ (bytes_per_sect*2)*/ - 1) // number of half-bytes needed, rounded up to full sector
 #endif
 					// ...divide by number of half-bytes in one sector:
 					/ (bytes_per_sect*2)
@@ -373,17 +387,21 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 			dbg("adjust to sect_per_fat:%d", spf_adj);
 			if (spf_adj <= 0) {
 				// do not need to adjust sect_per_fat.
-				// so, was total_clust too big after all?
-				if (total_clust <= max_clust_cnt)
-					return sect_per_fat; // no
-				// yes, total_clust is _a bit_ too big
-				goto next;
+				// so, was cluster_cnt too big after all?
+				if (cluster_cnt <= max_clust_cnt) {
+#if ENABLE_XFAT
+					cluster_cnt32 = cluster_cnt;
+#endif
+					return sect_per_fat; // no, it fits - success
+				}
+				// yes, cluster_cnt is _a bit_ too big
+				goto need_bigger_clusters;
 			}
-			// adjust sect_per_fat, go back and recalc total_clust
+			// adjust sect_per_fat, go back and recalc cluster_cnt
 			// (note: just "sect_per_fat += spf_adj" isn't ok)
 			sect_per_fat += ((unsigned)spf_adj / 2) | 1;
 		} // while (1)
- next:
+ need_bigger_clusters:
 		// We need larger clusters
 #if ENABLE_VFAT
 		if (fat_entry_nibbles != 8 && !(option_mask32 & OPT_F)) {
@@ -481,7 +499,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	fat_estimator_t FEST;
 	// contains:
 	//uoff_t   volume_size_sect
-	//uint32_t total_clust
+	//uint32_t cluster_cnt32
 	//uint32_t max_clust_cnt
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
@@ -678,7 +696,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// requires explicit -S SECTSIZE.
 		// Example: mkfs.vfat -F32 -C FILE2TB $((1024*1024*1024*2))
 		// should say that one sector is unused:
-		bb_error_msg("target too large, unused sectors: %llu",
+		bb_error_msg("image too large, unused sectors: %llu",
 			ULL(volume_size_sect - 0xFFFFFFFFu));
 		volume_size_sect = 0xFFFFFFFFu;
 	}
@@ -738,7 +756,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	// Calculate number of clusters, sectors/cluster, sectors/FAT
 	// (an initial guess for sect_per_clust should already be set)
 	sect_per_fat = calc_fat_sectors_needed(&FEST);
-	// ^^^ this also sets total_clust, can modify sect_per_clust
+	// ^^^ this also sets cluster_cnt32, can modify sect_per_clust
 	if (sect_per_fat == UINT_MAX) {
 		// retry as FAT16 or FAT32
 		if (fat_entry_nibbles == 3)
@@ -750,10 +768,10 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		bb_simple_error_msg_and_die("can't make FAT32 with >128 sectors/cluster");
 
 	if (fat_entry_nibbles == 8) { // FAT32?
-		if (total_clust <= MAX_CLUST_CNT16) { // maybe fits FAT12/16?
+		if (cluster_cnt32 <= MAX_CLUST_CNT16) { // maybe fits FAT12/16?
 			if (!(opts & OPT_F)) // not explicit -F32?
 				goto make_fat12; // go try to fit into FAT12
-// NB: FATs shrink when you go 32->12/16, increasing new total_clust - this could
+// NB: FATs shrink when you go 32->12/16, increasing new cluster_cnt32 - this could
 // make attempt to go to FAT16 invalid (too many clusters). In this case
 // FAT size calc loop goes back to FAT32 but sets OPT_F, preventing another
 // attempt of trying to fit into FAT16.
@@ -794,7 +812,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			argv[0],
 			heads_8bit, sect_per_track, bytes_per_sect,
 			(unsigned)media_byte,
-			(unsigned)volume_size_sect32, (unsigned)total_clust, (unsigned)sect_per_clust,
+			(unsigned)volume_size_sect32, (unsigned)cluster_cnt32, sect_per_clust,
 			sect_per_fat,
 			(unsigned)volume_id, volume_label11
 		);
@@ -878,7 +896,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		info->i_signature1 = SWAP_LE32(FAT_FSINFO_SIG1);
 		info->i_signature2 = SWAP_LE32(FAT_FSINFO_SIG2);
 		// we've allocated cluster 2 for the root dir
-		STORE_LE(info->i_free_clusters, (total_clust - 1));
+		STORE_LE(info->i_free_clusters, (cluster_cnt32 - 1));
 		STORE_BYTE_VALUE(info->i_next_cluster, 2);
 		info->i_boot_sign = SWAP_LE16(BOOT_SIGN);
 
@@ -924,7 +942,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 	// root directory
 	if (fat_entry_nibbles == 8)
-		rootdir_sct = sect_per_clust;
+		rootdir_sct = sect_per_clust; // size of rootdir
 	dbg("rootdir_sct:%d", rootdir_sct);
 	// empty directory is just zero bytes
 	memset(buf, 0, rootdir_sct * bytes_per_sect);
@@ -1051,18 +1069,18 @@ struct xf_boot_sector {
 	uint64_t x_partition_ofs_sct;     // 040 What FAT calls "hidden sectors"
 	uint64_t x_volume_size_sct;       // 048 In sectors
 	uint32_t x_fat_ofs_sct;           // 050 Sector address of 1st FAT (what FAT calls "reserved sector count")
-	uint32_t x_fat_len_sct;           // 054 In sectors
-	uint32_t x_heap_ofs_sct;          // 058 Sector address of data region (IOW: of cluster#2)
+	uint32_t x_fat_size_sct;          // 054 In sectors
+	uint32_t x_data_ofs_sct;          // 058 Sector address of data region (IOW: of cluster#2)
 	uint32_t x_cluster_count;         // 05c (feels redundant, volume_size_sct allows calculation of it)
-	uint32_t x_root_dir_clu;          // 060 Cluster where root directory starts
+	uint32_t x_root_cluster;          // 060 Cluster where root directory starts
 	uint32_t x_volume_id32;           // 064 Volume ID
 	uint8_t  x_fs_rev_min_maj[2];     // 068 Minor,major version (as of 2026, 1.0 stored as 0x00,0x01). M$ promises future 1.x will not have incompatible changes wrt 1.0
 	uint16_t x_volume_flags;          // 06a bits: 0:active fat 1/2, 1:dirty, 2:I/O error (bad sector scan probably required); excluded from checksumming (both bytes)
 	uint8_t  x_sect_size_shift;       // 06c Power of 2: 9 => 512, 12 => 4096
-	uint8_t  x_sect_per_clu_shift;    // 06d Power of 2
+	uint8_t  x_cluster_sct_shift;     // 06d Power of 2
 	uint8_t  x_fats;                  // 06e must be 2 for TexFAT ("Transaction-safe exFAT")
-	uint8_t  x_drive_select;          // 06f 0x80: usual BIOS disk number
-	uint8_t  x_percent_in_use;        // 070 0xff for "unknown percentage". excluded from checksumming.
+	uint8_t  x_drive_number;          // 06f 0x80: usual BIOS disk number
+	uint8_t  x_percent_used;          // 070 0xff for "unknown percentage". excluded from checksumming.
 	uint8_t  x_unused[7];             // 071 must be zero
 	uint8_t  x_boot_code[0x1fe - 0x78]; // 078
 	uint16_t x_boot_sign;             // 1fe
@@ -1391,8 +1409,8 @@ static const struct xf_upcase_step exfat_upcase_steps[] ALIGN4 = {
 	UT_DELTA(0xff5b - 0xff41, -32)
 	UT_IDENT(0x10000- 0xff5b)
 };
-#define XF_UPCASE_SIZE        0x16cc     // 5836: compressed upcase table size
-#define XF_UPCASE_CSUM        0xe619d30d
+#define XF_UPCASE_SIZE 0x16cc // 5836: compressed upcase table size
+#define XF_UPCASE_CSUM 0xe619d30d
 // Regenerate the standard compressed upcase table into buf
 // (must have room for XF_UPCASE_SIZE bytes). Sanity-checks itself:
 // exFAT only documents the exact 5836-byte layout, so anything else
@@ -1547,10 +1565,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 //	BUILD_BUG_ON(EXOPT_c != OPT_s);
 //for calc_fat_sectors_needed() to work as intended.
 	uoff_t volume_size_bytes;
-	uint32_t heap_sct32;   // only 32-bit wide: stored in 32-bit boot sector field
+	uint32_t heap_start_sct32;   // only 32-bit wide: stored in 32-bit boot sector field
 	uint32_t volume_id32;
-	unsigned sect_per_fat; // FAT size, sectors
-	unsigned bitmap_len;   // allocation bitmap size, bytes
+	unsigned sect_per_fat;       // FAT size, sectors
+	unsigned cluster_byte_size;
+	unsigned bitmap_byte_size;   // allocation bitmap size
 	unsigned bitmap_clu_cnt, upcase_clu_cnt;
 	unsigned upcase_clu, root_clu;
 	unsigned used_bits;
@@ -1560,7 +1579,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	fat_estimator_t FEST;
 	// contains:
 	//uoff_t   volume_size_sect
-	//uint32_t total_clust
+	//uint32_t cluster_cnt32
 	//uint32_t max_clust_cnt
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
@@ -1571,7 +1590,6 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 
 	bytes_per_sect = SECTOR_SIZE; //TODO: support variable size
 	reserved_sct = XF_FAT_OFS_SCT; //TODO: rename this var to fat_ofs_sct?
-	sect_per_clust = 1; // for now...
 #if ENABLE_VFAT
 	num_fats = 1;
 	rootdir_sct = 0; // what are we, FAT12? NOPE!
@@ -1601,44 +1619,66 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		bb_error_msg_and_die("%s: not a regular file or block device", dev_name);
 
 	volume_size_bytes = get_volume_size_in_bytes(fd, NULL, 1024, 0);
-//wrong
-	if (volume_size_bytes / SECTOR_SIZE > 0xffffffff)
-		bb_error_msg_and_die("%s: too big for exFAT", dev_name);
 	volume_size_sect = volume_size_bytes / SECTOR_SIZE;
 	dbg("volume: %llu sectors", ULL(volume_size_sect));
+
+	// Choose cluster size, mimicking upstream
+	sect_per_clust = 1;
+	if (volume_size_sect > 32*1024 * 1024*2) {
+		sect_per_clust = 128 * 2; // >32G: 128k clusters
+	} else {
+		// (it fits in 32 bits here, narrower type can be used)
+		uint32_t volsz32 = volume_size_sect;
+		if (volsz32 > 256 * 1024*2) {
+			sect_per_clust = 32 * 2; // >256M: 32k clusters
+		} else
+		if (volsz32 >= 7 * 1024*2) {
+			sect_per_clust = 4 * 2; // >= 7M: 4k clusters
+		}
+	}
 
 	// Calculate number of clusters, sectors/cluster, sectors/FAT
 	// (an initial guess for sect_per_clust should already be set)
 	sect_per_fat = calc_fat_sectors_needed(&FEST);
-	// ^^^ this also sets total_clust, can modify sect_per_clust
+	// ^^^ this also sets cluster_cnt32 [which we don't use], can modify sect_per_clust.
+	// It _guarantees_ cluster_cnt32 is valid.
+	// IOW: cluster count is not zero and fits into 32 bits, it's <= MAX_CLUST_EXFAT
 	if (sect_per_fat == 0) // "cluster too big"?
 		bb_simple_error_msg_and_die("can't make exFAT with >32M clusters");
-	if (sect_per_clust != 1) // calc_fat_sectors_needed() increased it
-		bb_error_msg_and_die("can't make exFAT with %u sectors/cluster", sect_per_clust);
 
-	// The cluster heap starts at the next 1 MiB
-	// boundary after the FAT, so the heap position (and with it the
-	// cluster count) depends on the FAT size.
-	heap_sct32 = (XF_FAT_OFS_SCT + sect_per_fat + XF_ALIGN_SCT-1) & ~((uint32_t)XF_ALIGN_SCT - 1);
-	if (heap_sct32 >= volume_size_sect)
+	// Cluster heap starts at the next 1 MiB boundary after FAT,
+	// so heap position (and with it cluster count) depends on FAT size
+	heap_start_sct32 = (XF_FAT_OFS_SCT + sect_per_fat + XF_ALIGN_SCT-1) & ~((uint32_t)XF_ALIGN_SCT - 1);
+
+	// Division cannot overflow (calc_fat_sectors_needed() checked for this)
+	// but subtraction _can_ underflow? Example?
+	if (heap_start_sct32 >= volume_size_sect) {
+ too_small:
 		bb_error_msg_and_die("image is too small: %d bytes", (int)volume_size_bytes); // common message
+	}
+	cluster_cnt32 = (volume_size_sect - heap_start_sct32) / sect_per_clust;
+	if (cluster_cnt32 == 0) // can happen if sect_per_clust > 1
+		goto too_small;
+	cluster_byte_size = sect_per_clust * SECTOR_SIZE;
 
 	// clusters 2..root_clu hold the metadata; they all have to fit
-	bitmap_len     = (volume_size_sect - heap_sct32 + 7) / 8;
-	bitmap_clu_cnt = (bitmap_len + SECTOR_SIZE-1) / SECTOR_SIZE;
-	upcase_clu_cnt = (XF_UPCASE_SIZE + SECTOR_SIZE-1) / SECTOR_SIZE;
-	upcase_clu     = 2 + bitmap_clu_cnt;
-	root_clu       = upcase_clu + upcase_clu_cnt;
-	used_bits      = root_clu - 1; // bitmap bits: 0..root_clu-2
-	if (volume_size_sect - heap_sct32 < used_bits)
-		bb_error_msg_and_die("image is too small: %d bytes", (int)volume_size_bytes); // common message
+	bitmap_byte_size = (cluster_cnt32 + 7) / 8; //can't be zero or overflow in +7
+	bitmap_clu_cnt   = ((bitmap_byte_size - 1) / cluster_byte_size) + 1;
+	upcase_clu_cnt   = ((XF_UPCASE_SIZE - 1) / cluster_byte_size) + 1;
+	upcase_clu       = 2 + bitmap_clu_cnt;
+	root_clu         = upcase_clu + upcase_clu_cnt;
+	used_bits        = root_clu - 1; // bitmap bits: 0..root_clu-2
+	if (cluster_cnt32 <= used_bits) // example?
+		goto too_small;
 
 	volume_id32 = (uint32_t)(time(NULL) ^ getpid());
 
 	// boot region: sectors 0..11, then a byte-identical copy at 12..23.
-	// Sector 0: the filesystem fields; sectors 1..10: zeros with 55 AA;
-	// sector 11: the boot checksum repeated 128 times.
-	buf = xzalloc(12 * SECTOR_SIZE); // reused for everything below
+	// reused for everything below
+	buf = xzalloc((12 * SECTOR_SIZE)
+		// we write at least one cluster of bitmap and upcase table, and one cluster can be larger than 12 * SECTOR_SIZE!
+			| cluster_byte_size
+	);
 	{
 		struct xf_boot_sector *bs = (void *)buf;
 
@@ -1646,20 +1686,20 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		//bs->x_partition_ofs_sct = SWAP_LE64(0);
 		bs->x_volume_size_sct         = SWAP_LE64(volume_size_sect);
 		STORE_LE(bs->x_fat_ofs_sct,   XF_FAT_OFS_SCT);
-		STORE_LE(bs->x_fat_len_sct,   sect_per_fat);
-		STORE_LE(bs->x_heap_ofs_sct,  heap_sct32);
-		STORE_LE(bs->x_cluster_count, (uint32_t)(volume_size_sect - heap_sct32));
-		STORE_LE(bs->x_root_dir_clu,  root_clu);
-		bs->x_volume_id32 = volume_id32;
+		STORE_LE(bs->x_fat_size_sct,  sect_per_fat);
+		STORE_LE(bs->x_data_ofs_sct,  heap_start_sct32);
+		STORE_LE(bs->x_cluster_count, cluster_cnt32);
+		STORE_LE(bs->x_root_cluster,  root_clu);
+		bs->x_volume_id32 = volume_id32; // no need for LE conversion, it's random anyway
 		//STORE_LE(bs->x_fs_rev_min_maj[0], 0); // filesystem revision 1.00
 		STORE_LE(bs->x_fs_rev_min_maj[1], 1);
 		//STORE_LE(bs->x_volume_flags, 0);
-		bs->x_sect_size_shift    = 9;  // 512
-		//bs->x_sect_per_clu_shift = 0;  // 512
-		bs->x_fats         = 1;
-		bs->x_drive_select = 0x80;
+		bs->x_sect_size_shift   = 9;  // 512
+		bs->x_cluster_sct_shift = bb_popcnt_32(sect_per_clust - 1);
+		bs->x_fats              = 1;
+		bs->x_drive_number      = 0x80;
 //write 0 instead?
-		bs->x_percent_in_use = 0xff; // not specified
+		bs->x_percent_used = 0xff; // "percentage not specified"
 		memcpy(bs->x_boot_code, boot_code78, sizeof(boot_code78));
 		STORE_LE(bs->x_boot_sign, BOOT_SIGN);
 
@@ -1674,9 +1714,9 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		csum = exfat_csum32_add(0, buf, 0x6a);
 		csum = exfat_csum32_add(csum, buf + 0x6c, 0x70 - 0x6c);
 		csum = exfat_csum32_add(csum, buf + 0x71, 11 * SECTOR_SIZE - 0x71);
-
+		csum = SWAP_LE32(csum);
 		for (i = 0; i < 128; i++)
-			*(uint32_t *)(buf + 11 * SECTOR_SIZE + 4*i) = SWAP_LE32(csum);
+			*(uint32_t *)(buf + 11 * SECTOR_SIZE + 4*i) = csum;
 	}
 	xwrite(fd, buf, 12 * SECTOR_SIZE); // main boot region
 	xwrite(fd, buf, 12 * SECTOR_SIZE); // backup boot region
@@ -1685,66 +1725,74 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	// FAT[0]: media byte, FAT[1]: 0xffffffff,
 	// a chain of bitmap clusters, a chain of upcase clusters,
 	// and the single root directory cluster.
+	xlseek(fd, XF_FAT_OFS_SCT * SECTOR_SIZE, SEEK_SET);
 	{
 		unsigned fat_last = root_clu;
-		unsigned fat_sect_cnt = ((fat_last + 1) * 4 + SECTOR_SIZE-1) / SECTOR_SIZE;
+		unsigned fat_sect_cnt = (((fat_last + 1) * 4 - 1) / SECTOR_SIZE) + 1;
 		unsigned entries_per_sect = SECTOR_SIZE / 4;
 
-		xlseek(fd, XF_FAT_OFS_SCT * (uint64_t)SECTOR_SIZE, SEEK_SET);
 		for (i = 0; i < fat_sect_cnt; i++) {
 			uint32_t *fw = (void *)buf;
-			unsigned j0 = i * entries_per_sect;
-			unsigned j;
+			unsigned idx0 = i * entries_per_sect;
+			unsigned idx;
 
 			memset(buf, 0, SECTOR_SIZE);
-			for (j = j0; j < j0 + entries_per_sect && j <= fat_last; j++) {
+			for (idx = idx0; idx < idx0 + entries_per_sect && idx <= fat_last; idx++) {
 				uint32_t v;
 
-				if (j == 0)
+				v = idx + 1;
+				if (idx == 0)
 					v = XF_FAT_ENT0;
 				else
-				if (j == 1 || j == upcase_clu - 1 || j == root_clu - 1 || j == root_clu)
+				if (idx == 1
+				 || idx == upcase_clu - 1
+				 || idx >= root_clu - 1 // root_clu-1 or root_clu
+				) {
 					v = XF_EOF_MARK;
-				else
-					v = j + 1;
-				fw[j - j0] = SWAP_LE32(v);
+				}
+
+				fw[idx - idx0] = SWAP_LE32(v);
 			}
 			xwrite(fd, buf, SECTOR_SIZE);
 		}
-//FIXME?
 		// rest of the FAT stays zero/zeroed (quick format)
-		xlseek(fd, (XF_FAT_OFS_SCT + (uint64_t)sect_per_fat) * SECTOR_SIZE, SEEK_SET);
+//is this correct? We do not need to zero out entire FAT?
 	}
 
-	// allocation bitmap: only the used clusters' bits
+	// allocation bitmap (full, not only the used clusters' bits)
+	xlseek(fd, heap_start_sct32 * (uoff_t)SECTOR_SIZE, SEEK_SET);
 	{
-		unsigned bm_sect_cnt = (used_bits + XF_BITS_PER_SECT-1) / XF_BITS_PER_SECT;
-
-		xlseek(fd, heap_sct32 * (uint64_t)SECTOR_SIZE, SEEK_SET);
-		for (i = 0; i < bm_sect_cnt; i++) {
-			unsigned b0 = i * XF_BITS_PER_SECT;
-			unsigned b;
-
-			memset(buf, 0, SECTOR_SIZE);
-			for (b = b0; b < b0 + XF_BITS_PER_SECT && b < used_bits; b++)
-				buf[(b - b0) >> 3] |= 1 << ((b - b0) & 7);
-			xwrite(fd, buf, SECTOR_SIZE);
+		unsigned bm_clusters = ((bitmap_byte_size - 1) / cluster_byte_size) + 1;
+		for (i = 0; i < bm_clusters; i++) {
+			uint8_t *b = buf;
+			memset(buf, 0, cluster_byte_size);
+			while (used_bits >= 8) {
+				*b++ = 0xff;
+				used_bits -= 8;
+				if (b == buf + cluster_byte_size)
+					goto next_sect;
+			}
+			*b = (1 << used_bits) - 1; // 0 if used_bits == 0
+			used_bits = 0;
+ next_sect:
+			xwrite(fd, buf, cluster_byte_size);
 		}
 	}
 
 	// upcase table
 	memset(buf, 0, upcase_clu_cnt * SECTOR_SIZE);
 	exfat_gen_upcase(buf);
-	xlseek(fd, (heap_sct32 + (upcase_clu - 2) * (uint64_t)1) * SECTOR_SIZE, SEEK_SET);
-	xwrite(fd, buf, upcase_clu_cnt * SECTOR_SIZE);
+//TODO: check that sector# fits 32 bits
+	xlseek(fd, (heap_start_sct32 + (upcase_clu - 2) * sect_per_clust) * (uoff_t)SECTOR_SIZE, SEEK_SET);
+	xwrite(fd, buf, upcase_clu_cnt * cluster_byte_size);
 
 	// root directory
 	memset(buf, 0, SECTOR_SIZE);
 	{
-		struct xf_label_entry  *le = (void *)(buf + 0);
-		struct xf_guid_entry   *ge = (void *)(buf + 32);
-		struct xf_bitmap_entry *be = (void *)(buf + 64);
-		struct xf_upcase_entry *ue = (void *)(buf + 96);
+		struct xf_label_entry  *le = (void *)(buf + 0x00);
+		struct xf_guid_entry   *ge = (void *)(buf + 0x20);
+		struct xf_bitmap_entry *be = (void *)(buf + 0x40);
+		struct xf_upcase_entry *ue = (void *)(buf + 0x60);
 
 		le->type = 0x83;
 		le->char_count = label_len;
@@ -1760,14 +1808,15 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 
 		be->type = 0x81;
 		STORE_BYTE_VALUE(be->first_clu, 2);
-		be->data_len = SWAP_LE64(bitmap_len);
+		be->data_len = SWAP_LE64(bitmap_byte_size);
 
 		ue->type = 0x82;
 		STORE_LE(ue->table_checksum, XF_UPCASE_CSUM);
 		STORE_LE(ue->first_clu, upcase_clu);
 		ue->data_len = SWAP_LE64(XF_UPCASE_SIZE);
 	}
-	xlseek(fd, (heap_sct32 + (root_clu - 2) * (uint64_t)1) * SECTOR_SIZE, SEEK_SET);
+//TODO: check that sector# fits 32 bits
+	xlseek(fd, (heap_start_sct32 + (root_clu - 2) * sect_per_clust) * (uoff_t)SECTOR_SIZE, SEEK_SET);
 	xwrite(fd, buf, SECTOR_SIZE);
 
 	// cleanup
@@ -1779,3 +1828,61 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	return 0;
 }
 #endif // ENABLE_XFAT
+// Investigative script: what cluster sizes are chosen by mkfs.exfat?
+// I recommend running it on tmpfs: it supports large sparse files, and do not wear
+// from repeated 1G+ fills.
+#if 0
+w() {
+	local k=$1
+	dd bs=1024 count=1 seek=$((k - 1)) </dev/zero >eximage 2>/dev/null || exit 1
+	mkfs.exfat eximage >/dev/null || exit 1
+	o=`dump.exfat eximage | grep 'Sectors per Cluster: *'` || exit 1
+	echo "kb: $i, $o"
+}
+#//7168k (=7M exactly): 4k clusters
+i=$((7 * 1024 - 32))
+while true; do
+	w $i
+	: $((i+=1))
+	test $i -lt 7170 || break
+done;echo
+#//256M + 1K: 32k clusters
+i=$((256 * 1024))
+while true; do
+	w $i
+	: $((i+=1))
+	test $i -lt 262146 || break
+done;echo
+#//32G + 1K: 128k clusters
+i=$(( 32 * 1024 * 1024 ))
+while true; do
+	w $i
+	: $((i+=1))
+	test $i -lt 33554434 || break
+done;echo
+#//"cluster size is too small"
+i=$(( 512 * 1024*1024*1024 + 16 * 1024*1024 - 512 + 127))
+while true; do
+	w $i
+	: $((i+=1))
+	test $i -lt $(( 513 * 1024 * 1024 * 1024 )) || break
+done;echo
+// "dump.exfat eximage" of the last, largest image 512T + 16G - 512K + 127K
+// (mkfs.exfat refuses to create larger images):
+// exfatprogs version : 1.4.5 (2026-11-18)
+// Volume Length(sectors):                  1099545181438 // 0x10001fffcfe
+// FAT Offset(sector offset):               2048
+// FAT Length(sectors):                     33554432    // 0x02000000 - 16G of FAT
+// Cluster Heap Offset (sector offset):     33556480
+// Cluster Count:                           4294967284  // 0xfffffff4
+// Root Cluster (cluster offset):           4099
+// Bytes per Sector:                        512
+// Sectors per Cluster:                     256
+// Upcase table start cluster:              1002
+// Upcase table size:                       5836
+// Bitmap entry position:                   0x420120040
+// Bitmap start cluster:                    2
+// Bitmap size:                             536870911  // 0x1fffffff - 512M bitmap
+// Cluster size:                            131072     // 128K
+// Total Clusters:                          4294967284 // this is the same as "Cluster Count", right?
+#endif

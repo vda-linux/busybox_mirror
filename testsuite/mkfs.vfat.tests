@@ -16,7 +16,7 @@ optional BLKID FEATURE_BLKID_TYPE FEATURE_VOLUMEID_FAT
 # But Linux kernel happily mounts these small FAT32 images.
 testing "mkfs.vfat 32MB image" \
 	"dd if=/dev/zero of=input bs=512 count=65536 2>/dev/null
-	mkfs.vfat input 2>&1 && blkid input | sed 's/\"....-....\"/\"xxxx-xxxx\"/' " \
+	mkfs.vfat -F32 input 2>&1 && blkid input | sed 's/\"....-....\"/\"xxxx-xxxx\"/' " \
 'input: UUID="xxxx-xxxx" TYPE="vfat"
 ' '' ''
 

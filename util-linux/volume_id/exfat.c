@@ -59,11 +59,11 @@ struct exfat_super_block {
 	uint32_t root_cluster;          // 060 Cluster where root directory starts
 	uint8_t  volume_id32[4];        // 064 Volume ID
 	uint8_t  fs_rev_min_maj[2];     // 068 Minor,major version (as of 2026, 1.0 stored as 0x00,0x01). M$ promises future 1.x will not have incompatible changes wrt 1.0
-	uint16_t vol_flags;             // 06A bits: 0:active fat 1/2, 1:dirty, 2:I/O error (bad sector scan probably required); excluded from checksumming (both bytes)
+	uint16_t volume_flags;          // 06A bits: 0:active fat 1/2, 1:dirty, 2:I/O error (bad sector scan probably required); excluded from checksumming (both bytes)
 	uint8_t  sector_size_shift;     // 06C Power of 2: 9 => 512, 12 => 4096
 	uint8_t  cluster_sct_shift;     // 06D Power of 2
 	uint8_t  fats;                  // 06E must be 2 for TexFAT ("Transaction-safe exFAT")
-	uint8_t  BIOS_drive_no;         // 06F usually 0x80
+	uint8_t  drive_number;          // 06F usually 0x80
 	uint8_t  percent_used;          // 070 0xff for "unknown percentage". excluded from checksumming.
 	uint8_t  unused[7];             // 071
 	uint8_t  boot_code[510 - 0x78]; // 078
