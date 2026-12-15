@@ -696,6 +696,7 @@ static void update_num_lines(void)
 			num_lines = NOT_REGULAR_FILE;
 			return;
 		}
+// can use is_fstat_REG(fd) instead, save stack
 		if (fstat(fd, &stbuf) != 0 || !S_ISREG(stbuf.st_mode)) {
 			num_lines = NOT_REGULAR_FILE;
 			goto do_close;

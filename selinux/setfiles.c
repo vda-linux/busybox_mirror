@@ -678,6 +678,7 @@ int setfiles_main(int argc UNUSED_PARAM, char **argv)
 		if (!argv[0])
 			bb_show_usage();
 		xstat(argv[0], &sb);
+// can use is_stat_REG(argv[0]) instead, smaller code
 		if (!S_ISREG(sb.st_mode)) {
 			bb_error_msg_and_die("'%s' is not a regular file", argv[0]);
 		}

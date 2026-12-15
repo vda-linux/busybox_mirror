@@ -156,9 +156,10 @@ static void change_attributes(const char *name, struct globals *gp)
 {
 	unsigned fsflags;
 	int fd;
-	struct stat st;
+	int mode;
 
-	if (lstat(name, &st) != 0) {
+	mode = lstat_mode(name);
+	if (mode == -1) {
 		bb_perror_msg("can't stat '%s'", name);
 		return;
 	}
@@ -167,7 +168,7 @@ static void change_attributes(const char *name, struct globals *gp)
 	 * ought to display an error if the file was explicitly given
 	 * on the command line (whether or not recursive was
 	 * requested).  */
-	if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode))
+	if (!S_ISREG(mode) && !S_ISLNK(mode) && !S_ISDIR(mode))
 		return;
 
 	/* There is no way to run needed ioctls on a symlink.
@@ -212,7 +213,7 @@ static void change_attributes(const char *name, struct globals *gp)
 			/*if (gp->flags & OPT_ADD) - not needed, af is zero otherwise */
 				fsflags |= gp->af;
 // What is this? And why it's not done for SET case?
-			if (!S_ISDIR(st.st_mode))
+			if (!S_ISDIR(mode))
 				fsflags &= ~EXT2_DIRSYNC_FL;
 		}
 		r = ioctl(fd, EXT2_IOC_SETFLAGS, &fsflags);
@@ -222,7 +223,7 @@ static void change_attributes(const char *name, struct globals *gp)
 		close(fd);
 	}
 
-	if (gp->recursive && S_ISDIR(st.st_mode))
+	if (gp->recursive && S_ISDIR(mode))
 		iterate_on_dir(name, chattr_dir_proc, gp);
 }
 

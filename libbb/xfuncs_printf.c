@@ -567,6 +567,27 @@ off_t FAST_FUNC xfstat_size(int fd, const char *file_name)
 	return st.st_size;
 }
 
+int FAST_FUNC lstat_mode(const char *file_name)
+{
+	struct stat stat_buf;
+	int rc = lstat(file_name, &stat_buf);
+	if (rc != 0)
+		return rc; // -1
+	return stat_buf.st_mode;
+}
+
+// Too few users yet for size win (grep fn names to find)
+//int FAST_FUNC is_stat_REG(const char *file_name)
+//{
+//	struct stat stat_buf;
+//	return stat(file_name, &stat_buf) == 0 && S_ISREG(stat_buf.st_mode);
+//}
+//int FAST_FUNC is_fstat_REG(int fd)
+//{
+//	struct stat stat_buf;
+//	return fstat(fd, &stat_buf) == 0 && S_ISREG(stat_buf.st_mode);
+//}
+
 #if ENABLE_SELINUX
 // selinux_or_die() - die if SELinux is disabled.
 void FAST_FUNC selinux_or_die(void)

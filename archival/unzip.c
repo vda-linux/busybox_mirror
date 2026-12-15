@@ -479,17 +479,16 @@ static void my_fgets80(char *buf80)
 
 static int get_lstat_mode(const char *dst_fn)
 {
-	struct stat stat_buf;
-	if (lstat(dst_fn, &stat_buf) == -1) {
+	int mode = lstat_mode(dst_fn);
+	if (mode == -1) {
 		if (errno != ENOENT) {
 			bb_perror_msg_and_die("can't stat '%s'",
 				dst_fn
 			);
 		}
 		/* File does not exist */
-		return -1;
 	}
-	return stat_buf.st_mode;
+	return mode;
 }
 
 int unzip_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;

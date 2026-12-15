@@ -681,10 +681,18 @@ void xsetenv(const char *key, const char *value) FAST_FUNC;
 void bb_unsetenv(const char *key) FAST_FUNC;
 void bb_unsetenv_and_free(char *key) FAST_FUNC;
 void xunlink(const char *pathname) FAST_FUNC;
+
 void xstat(const char *pathname, struct stat *buf) FAST_FUNC;
 void xfstat(int fd, struct stat *buf, const char *errmsg) FAST_FUNC;
+// These are intended to reduce stack use in caller and result in smaller code:
 mode_t FAST_FUNC xfstat_mode(int fd, const char *file_name);
 off_t FAST_FUNC xfstat_size(int fd, const char *file_name);
+// Returns -1 if lstat fails
+int FAST_FUNC lstat_mode(const char *file_name);
+// Returns 0 if file/fd is a regular file
+int FAST_FUNC is_stat_REG(const char *file_name);
+int FAST_FUNC is_fstat_REG(int fd);
+
 int open3_or_warn(const char *pathname, int flags, int mode) FAST_FUNC;
 int open_or_warn(const char *pathname, int flags) FAST_FUNC;
 int xopen3(const char *pathname, int flags, int mode) FAST_FUNC;

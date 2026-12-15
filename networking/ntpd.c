@@ -1387,7 +1387,8 @@ select_and_cluster(void)
 		}
 	}
 
-	if (0) {
+#if 0
+	{
 		/* Combine the offsets of the clustering algorithm survivors
 		 * using a weighted average with weight determined by the root
 		 * distance. Compute the selection jitter as the weighted RMS
@@ -1408,6 +1409,7 @@ select_and_cluster(void)
 		//G.cluster_offset = z / y;
 		//G.cluster_jitter = SQRT(w / y);
 	}
+#endif
 
 	/* Pick the best clock. If the old system peer is on the list
 	 * and at the same stratum as the first survivor on the list,

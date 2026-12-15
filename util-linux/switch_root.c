@@ -176,7 +176,7 @@ int switch_root_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int switch_root_main(int argc UNUSED_PARAM, char **argv)
 {
 	char *newroot, *console = NULL;
-	struct stat st;
+	struct stat sb;
 	struct statfs stfs;
 	unsigned dry_run = 0;
 	dev_t rootdev;
@@ -223,10 +223,10 @@ int switch_root_main(int argc UNUSED_PARAM, char **argv)
 
 	// Change to new root directory and verify it's a different fs
 	xchdir(newroot);
-	xstat("/", &st);
-	rootdev = st.st_dev;
-	xstat(".", &st);
-	if (st.st_dev == rootdev) {
+	xstat("/", &sb);
+	rootdev = sb.st_dev;
+	xstat(".", &sb);
+	if (sb.st_dev == rootdev) {
 		// Show usage, it says new root must be a mountpoint
 		bb_show_usage();
 	}
@@ -238,7 +238,8 @@ int switch_root_main(int argc UNUSED_PARAM, char **argv)
 	// Additional sanity checks: we're about to rm -rf /, so be REALLY SURE
 	// we mean it. I could make this a CONFIG option, but I would get email
 	// from all the people who WILL destroy their filesystems.
-	if (stat("/init", &st) != 0 || !S_ISREG(st.st_mode)) {
+//can use is_stat_REG("/init") instead
+	if (stat("/init", &sb) != 0 || !S_ISREG(sb.st_mode)) {
 		bb_error_msg_and_die("'%s' is not a regular file", "/init");
 	}
 	statfs("/", &stfs); // this never fails
@@ -274,8 +275,7 @@ int switch_root_main(int argc UNUSED_PARAM, char **argv)
 
 	if (dry_run) {
 		// Does NEW_INIT look like it can be executed?
-		//xstat(argv[0], &st);
-		//if (!S_ISREG(st.st_mode))
+		//if (!is_stat_REG(argv[0]))
 		//	bb_perror_msg_and_die("'%s' is not a regular file", argv[0]);
 		if (access(argv[0], X_OK) == 0)
 			return 0;

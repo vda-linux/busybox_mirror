@@ -948,7 +948,8 @@ static void check_zones2(unsigned i)
 		return;
 	inode = Inode2 + i;
 	if (!S_ISDIR(inode->i_mode) && !S_ISREG(inode->i_mode)
-		&& !S_ISLNK(inode->i_mode))
+	 && !S_ISLNK(inode->i_mode)
+	)
 		return;
 	for (i = 0; i < 7; i++)
 		add_zone2(i + inode->i_zone, &changed);

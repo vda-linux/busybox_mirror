@@ -542,10 +542,8 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	//
 	bytes_per_sect = SECTOR_SIZE;
 	if (!S_ISBLK(st_mode)) {
-		if (!S_ISREG(st_mode)) {
-			if (!argv[1])
-				bb_simple_error_msg_and_die("size must be given");
-		}
+		if (!S_ISREG(st_mode))
+			bb_error_msg_and_die("'%s' is not a regular file or block device", argv[0]);
 		// not a block device, skip bad sectors check
 //		opts &= ~OPT_c;
 	} else {
@@ -1562,7 +1560,6 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	const char *arg_guid = NULL;
 	unsigned label_len;
 	uint32_t guid[16/4];
-	const char *dev_name;
 	mode_t st_mode;
 	unsigned opts;
 //NB: calc_fat_sectors_needed() detects when cluster size is fixed by user
@@ -1607,7 +1604,6 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 
 	opts = getopt32(argv, "^" "L:U:Fqv" "\0" "=1", &arg_label, &arg_guid);
 	argv += optind;
-	dev_name = argv[0];
 	label_len = 0;
 	if (opts & EXOPT_L) {
 		label_len = strlen(arg_label);
@@ -1621,10 +1617,10 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	if (opts & EXOPT_U)
 		exfat_parse_guid(arg_guid, guid);
 
-	xmove_fd(xopen(dev_name, O_RDWR), fd);
-	st_mode = xfstat_mode(fd, dev_name);
+	xmove_fd(xopen(argv[0], O_RDWR), fd);
+	st_mode = xfstat_mode(fd, argv[0]);
 	if (!S_ISREG(st_mode) && !S_ISBLK(st_mode))
-		bb_error_msg_and_die("%s: not a regular file or block device", dev_name);
+		bb_error_msg_and_die("'%s' is not a regular file or block device", argv[0]);
 
 	volume_size_bytes = get_volume_size_in_bytes(fd, NULL, 1024, 0);
 	volume_size_sect = volume_size_bytes / SECTOR_SIZE;
