@@ -121,7 +121,12 @@
 // if cluster size is 512 bytes, 1TB+ if 4k clusters.
 // Example of command creating filesystem with 0x0ffffff5 clusters:
 // mkfs.vfat -F32 -b0 -R3 -s1 -C IMAGE.bin $((130*1024*1024 - 4))
+
 #define MAX_CLUST_EXFAT 0xFFFFFFF5
+// TODO: exfatprogs 1.4.5 seems to stop at exactly 0xFFFFFFF4!
+// Do they do this to avoid having a cluster with cluster# 0xFFFFFFF6?
+// (It would be similar to the "reserved" number used by FAT fs.)
+// Do the same? It's a conservative, safe choice when _creating_ fs.
 
 #define BAD_FAT32       0x0FFFFFF7
 #define EOF_FAT32       0x0FFFFFF8
@@ -369,7 +374,7 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 			// against max_clust_cnt, but against a bigger const:
 			// if cluster_cnt >= 2 * max_clust_cnt
 			if (cluster_cnt / 2 >= max_clust_cnt) { // safe wrt overflow
-				dbg(">= max_clust_cnt");
+				dbg("0x%llx >= max_clust_cnt", ULL(cluster_cnt) / 2);
 				goto need_bigger_clusters;
 			}
 			// +2 since FAT has space for non-existent clusters 0 and 1.
@@ -1471,9 +1476,8 @@ static void exfat_gen_upcase(void *buf)
 }
 
 // Parse n hex digits, die if anything is wrong. str is kept for messages
-static unsigned exfat_hex_n(const char *str, const char **pp, unsigned n)
+static unsigned exfat_hex_n(const char *str, const char *p, unsigned n)
 {
-	const char *p = *pp;
 	unsigned v = 0;
 	unsigned i;
 
@@ -1489,14 +1493,14 @@ static unsigned exfat_hex_n(const char *str, const char **pp, unsigned n)
 			bb_error_msg_and_die("bad volume GUID '%s'", str);
 		v = (v << 4) | d;
 	}
-	*pp = p;
 	return v;
 }
 
 // Parse GUID in canonical form, e.g.
 // 11112222-3333-4444-5555-666677778888 (as mkfs.exfat prints it)
-static void exfat_parse_guid(const char *str, uint8_t guid[16])
+static void exfat_parse_guid(const char *str, uint32_t guid32[16/4])
 {
+	uint8_t *guid = (void*)guid32;
 	const char *p = str;
 	uint32_t v32;
 	uint16_t v16;
@@ -1505,21 +1509,22 @@ static void exfat_parse_guid(const char *str, uint8_t guid[16])
 	if (strlen(str) != 36
 	 || str[8] != '-' || str[13] != '-' || str[18] != '-' || str[23] != '-'
 	) {
-		bb_error_msg_and_die("bad volume GUID '%s', expected form 11112222-3333-4444-5555-666677778888", str);
+		bb_error_msg_and_die("bad volume GUID '%s'", str);
 	}
 
 	// the first 3 groups are stored little-endian, the last 2 as written
-	v32 = exfat_hex_n(str, &p, 8);
-	guid[0] = v32; guid[1] = v32 >> 8; guid[2] = v32 >> 16; guid[3] = v32 >> 24;
-	p++; // '-'
-	v16 = exfat_hex_n(str, &p, 4);
-	guid[4] = v16; guid[5] = v16 >> 8;
-	p++;
-	v16 = exfat_hex_n(str, &p, 4);
-	guid[6] = v16; guid[7] = v16 >> 8;
-	p++;
+	v32 = exfat_hex_n(str, p, 8);
+	*((uint32_t*)&guid[0]) = SWAP_LE32(v32);
+	p += 9; // '-'
+	v16 = exfat_hex_n(str, p, 4);
+	*((uint16_t*)&guid[4]) = SWAP_LE16(v16);
+	p += 5;
+	v16 = exfat_hex_n(str, p, 4);
+	*((uint16_t*)&guid[6]) = SWAP_LE16(v16);
+	p += 5;
 	for (i = 8; i < 16; i++) {
-		guid[i] = exfat_hex_n(str, &p, 2);
+		guid[i] = exfat_hex_n(str, p, 2);
+		p += 2;
 		if (i == 9)
 			p++; // '-' between the last two groups
 	}
@@ -1553,7 +1558,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	const char *arg_label = NULL;
 	const char *arg_guid = NULL;
 	unsigned label_len;
-	uint8_t guid[16];
+	uint32_t guid[16/4];
 	const char *dev_name;
 	mode_t st_mode;
 	unsigned opts;
