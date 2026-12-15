@@ -1420,6 +1420,9 @@ static const struct xf_upcase_step exfat_upcase_steps[] ALIGN4 = {
 // (must have room for XF_UPCASE_SIZE bytes). Sanity-checks itself:
 // exFAT only documents the exact 5836-byte layout, so anything else
 // is a source data bug and must abort, not corrupt an image.
+//
+// I thought about bzip2-compressing the table instead, but it generates
+// 3769-byte bz2 stream, whereas our custom-designed table is 872 bytes.
 static void exfat_gen_upcase(void *buf)
 {
 	const struct xf_upcase_step *u = exfat_upcase_steps;
@@ -1785,11 +1788,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	// upcase table
-	memset(buf, 0, upcase_clu_cnt * cluster_byte_size);
+	//memset(buf, 0, XF_UPCASE_SIZE); // unnecessary, fully overwritten by upcase table
 	exfat_gen_upcase(buf);
 //TODO: check that sector# fits 32 bits
 	xlseek(fd, (heap_start_sct32 + (upcase_clu - 2) * sect_per_clust) * (uoff_t)SECTOR_SIZE, SEEK_SET);
-	xwrite(fd, buf, upcase_clu_cnt * cluster_byte_size);
+	xwrite(fd, buf, XF_UPCASE_SIZE);
 
 	// root directory
 	memset(buf, 0, SECTOR_SIZE);
