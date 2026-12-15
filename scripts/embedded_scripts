@@ -117,7 +117,7 @@ then
 	concatenate_scripts | wc -c
 
 	printf '#define PACKED_SCRIPTS \\\n'
-	concatenate_scripts | bzip2 -1 | $DD bs=2 skip=1 2>/dev/null | \
+	concatenate_scripts | bzip2 -9 | $DD bs=2 skip=1 2>/dev/null | \
 	od -v -b \
 	| grep -v '^ ' \
 	| $SED -e 's/^[^ ]*//' \

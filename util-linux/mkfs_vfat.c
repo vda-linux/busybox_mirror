@@ -1785,7 +1785,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	// upcase table
-	memset(buf, 0, upcase_clu_cnt * SECTOR_SIZE);
+	memset(buf, 0, upcase_clu_cnt * cluster_byte_size);
 	exfat_gen_upcase(buf);
 //TODO: check that sector# fits 32 bits
 	xlseek(fd, (heap_start_sct32 + (upcase_clu - 2) * sect_per_clust) * (uoff_t)SECTOR_SIZE, SEEK_SET);

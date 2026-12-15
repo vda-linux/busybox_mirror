@@ -75,7 +75,7 @@ echo "\
 static const char bbconfig_config_bz2[] ALIGN1 = {"
 
 grep -e '^# CONFIG_' -e '^CONFIG_' "$config" \
-| bzip2 -1 | dd bs=2 skip=1 2>/dev/null \
+| bzip2 -9 | dd bs=2 skip=1 2>/dev/null \
 | od -v -b \
 | sed -e 's/^[^ ]*//' \
         -e 's/ //g' \
