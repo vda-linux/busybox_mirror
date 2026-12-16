@@ -69,9 +69,10 @@
 //usage:     "\n	-v	Verbose"
 //
 //usage:#define mkfs_exfat_trivial_usage
-//usage:       "[-L LABEL] [-U GUID] DEVICE"
+//usage:       "[-L LABEL] [-U GUID] [-c CLUSTSIZE] DEVICE"
 //usage:#define mkfs_exfat_full_usage "\n\n"
 //usage:       "Make exFAT filesystem\n"
+//usage:     "\n	-c BYTES_PER_CLUSTER"
 //usage:     "\n	-L LBL	Volume label"
 //usage:     "\n	-U GUID	Volume GUID"
 
@@ -272,21 +273,22 @@ struct bug_check {
 enum {
 	//-A "make Atari variant": won't be supported - obsolete (early 1990s)
 	//TODO: implement these as needed:
-	//OPT_a = 1 << 0,  // [IGNORED] disable alignment of data structures
-	//OPT_b = 1 << 1,  // location of backup boot sector, 0: none
-	//OPT_c = 1 << 2,  // [IGNORED] check filesystem
-	OPT_C = 1 << 3,    // create new file (fail if exists)
-	//OPT_f = 1 << 4,  // [IGNORED] number of FATs
-	OPT_F = 1 << 5,    // choose FAT size: 12/16/32
-	//OPT_h = 1 << 6,  // [IGNORED] number of hidden sectors
-	//OPT_I = 1 << 7,  // [IGNORED] don't bark at entire disk devices
-	//OPT_i = 1 << 8,  // [IGNORED] volume ID
-	//OPT_l = 1 << 9,  // [IGNORED] bad block filename
-	//OPT_m = 1 << 10, // [IGNORED] message file
-	//OPT_n = 1 << 11, // volume label
-	//OPT_r = 1 << 12, // [IGNORED] root directory entries
-	OPT_R = 1 << 13,   // number of reserved sectors
-	OPT_s = 1 << 14,   // sectors per cluster
+	OPT_s = 1 << 0,    // sectors per cluster
+//NB: -s (option which fixes cluster size) _must have_ value 1, to match EXFAT!
+	//OPT_a = 1 << 1,  // [IGNORED] disable alignment of data structures
+	//OPT_b = 1 << 2,  // location of backup boot sector, 0: none
+	//OPT_c = 1 << 3,  // [IGNORED] check filesystem
+	OPT_C = 1 << 4,    // create new file (fail if exists)
+	//OPT_f = 1 << 5,  // [IGNORED] number of FATs
+	OPT_F = 1 << 6,    // choose FAT size: 12/16/32
+	//OPT_h = 1 << 7,  // [IGNORED] number of hidden sectors
+	//OPT_I = 1 << 8,  // [IGNORED] don't bark at entire disk devices
+	//OPT_i = 1 << 9,  // [IGNORED] volume ID
+	//OPT_l = 1 << 10, // [IGNORED] bad block filename
+	//OPT_m = 1 << 11, // [IGNORED] message file
+	//OPT_n = 1 << 12, // volume label
+	//OPT_r = 1 << 13, // [IGNORED] root directory entries
+	OPT_R = 1 << 14,   // number of reserved sectors
 	OPT_S = 1 << 15,   // sector size
 	OPT_v = 1 << 16,   // verbose
 };
@@ -466,21 +468,24 @@ static const char boot_code78[] ALIGN1 =
 	"This is not a bootable disk\r\n";
 #endif
 
-#if ENABLE_VFAT
 // -S, -s accept hex too, require power-of-2
 static unsigned parse_power2(const char *str, unsigned min_max)
 {
 	unsigned n;
-	unsigned min = min_max & 0x3ff;
-	unsigned max = min_max >> 12;
+	unsigned min = 1 << (min_max & 0xf);
+	// "1<<N" encoding is needed: we need to fit 32M into max
+	// for EXFAT. With simply using 12 bits for min and the rest for max,
+	// (32*1024*1024) << 12 overflows 32 bits. "1<<N" needs only 4 bits.
+	unsigned max = 1 << (min_max >> 4);
 	n = bb_strtou(str, NULL, 0);
 	if (n < min || n > max || (n & (n-1)))
 		return 0;
 	return n;
 }
-#define parse_power2(str, min, max) \
-	parse_power2((str), ((min) | ((max) << 12)))
+#define parse_power2(str, pow_min, pow_max) \
+	parse_power2((str), ((pow_min) | ((pow_max) << 4)))
 
+#if ENABLE_VFAT
 int mkfs_vfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 {
@@ -517,14 +522,15 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	num_fats = 2;
 
 	opts = getopt32(argv, "^"
-		"ab:+cCf:F:h:Ii:l:m:n:r:R:+s:S:v"
+		"s:ab:+cCf:F:h:Ii:l:m:n:r:R:+S:v"
 		"\0" "-1", //:b+:f+:F+:h+:r+:R+:s+:S+:vv:c--l:l--c
+		/*s*/&arg_sect_per_clust,
 		/*b*/&backup_boot_sct,
 		/*f*/NULL,
 		/*F*/&arg_F, /*h*/NULL, /*i*/NULL, /*l*/NULL, /*m*/NULL,
 		/*n*/&arg_volume_label, /*r*/NULL,
 		/*R*/&reserved_sct,
-		/*s*/&arg_sect_per_clust, /*S*/&arg_sector_size
+		/*S*/&arg_sector_size
 	);
 	argv += optind;
 
@@ -577,7 +583,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// -S must be from 512 to 0x8000, but sectors >4k emit
 		// "Warning: sector size N > 4096 is non-standard, filesystem may not be usable"
 		// and it's correct: Linux kernel does not support >4k
-		bytes_per_sect = parse_power2(arg_sector_size, 0x200, 0x8000);
+		bytes_per_sect = parse_power2(arg_sector_size, /*512=2^9:*/ 9, /*0x8000=2^15:*/ 15);
 		if (!bytes_per_sect)
 			bb_error_msg_and_die("bad -%c '%s'", 'S', arg_sector_size);
 	}
@@ -709,7 +715,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 	if (opts & OPT_s) {
 		// -s must be from 1 to 0x80
-		sect_per_clust = parse_power2(arg_sect_per_clust, 1, 0x80);
+		sect_per_clust = parse_power2(arg_sect_per_clust, /*1=2^0:*/ 0, /*0x80=2^7:*/ 7);
 		if (!sect_per_clust)
 			bb_error_msg_and_die("bad -%c '%s'", 's', arg_sect_per_clust);
 	}
@@ -1535,13 +1541,14 @@ int mkfs_exfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 {
 	enum {
-		EXOPT_L = 1 << 0, //           -L --volume-label=label                 Set volume label
-		EXOPT_U = 1 << 1, //           -U --volume-guid=guid                   Set volume GUID
+		EXOPT_c = 1 << 0, //           -c --cluster-size=size[K|M]             Specify cluster size
+//NB: -c (option which fixes cluster size) _must have_ value 1, to match VFAT!
+		EXOPT_L = 1 << 1, //           -L --volume-label=label                 Set volume label
+		EXOPT_U = 1 << 2, //           -U --volume-guid=guid                   Set volume GUID
 		//EXOPT_i = 1 <<, //           -i --volume-serial=serial               Set volume serial
 		//EXOPT_  = 1 <<, //              --disk-guid=guid                     Set disk GUID (if GPT)
 		//EXOPT_  = 1 <<, //              --part-guid=guid                     Set partition GUID (if GPT)
 		//EXOPT_s = 1 <<, //           -s --sector-size=size[K]                Specify sector size
-		//EXOPT_c = 1 <<, //           -c --cluster-size=size[K|M]             Specify cluster size
 		//EXOPT_b = 1 <<, //           -b --boundary-align=size[K|M]           Specify boundary alignment
 		//EXOPT_  = 1 <<, //              --pack-bitmap                        Move bitmap into FAT segment
 		//EXOPT_  = 1 <<, //              --upcase=file                        Specify up-case table binary file
@@ -1551,13 +1558,14 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		//EXOPT_C = 1 <<, //           -C --check-written                      Verify written data by read-back
 		//EXOPT_K = 1 <<, //           -K --no-discard                         Do not discard blocks
 		//EXOPT_V = 1 <<, //           -V --version                            Show version
-		EXOPT_F = 1 << 2, // [IGNORED] -F --force                              Overwrite existing filesystem
-		EXOPT_q = 1 << 3, // [IGNORED] -q --quiet                              Print only errors
-		EXOPT_v = 1 << 4, // [IGNORED] -v --verbose                            Print debug
+		//EXOPT_F = 1 <<, // [IGNORED] -F --force                              Overwrite existing filesystem
+		//EXOPT_q = 1 <<, // [IGNORED] -q --quiet                              Print only errors
+		//EXOPT_v = 1 <<, // [IGNORED] -v --verbose                            Print debug
 	};
 	enum { fd = 0 };
-	const char *arg_label = NULL;
-	const char *arg_guid = NULL;
+	const char *arg_label;
+	const char *arg_guid;
+	const char *arg_cluster_size;
 	unsigned label_len;
 	uint32_t guid[16/4];
 	mode_t st_mode;
@@ -1602,7 +1610,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	max_clust_cnt = MAX_CLUST_EXFAT;
 #endif
 
-	opts = getopt32(argv, "^" "L:U:Fqv" "\0" "=1", &arg_label, &arg_guid);
+	opts = getopt32(argv, "^" "c:L:U:Fqv" "\0" "=1",
+			&arg_cluster_size,
+			&arg_label,
+			&arg_guid
+	);
 	argv += optind;
 	label_len = 0;
 	if (opts & EXOPT_L) {
@@ -1628,16 +1640,21 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 
 	// Choose cluster size, mimicking upstream
 	sect_per_clust = 1;
-	if (volume_size_sect > 32*1024 * 1024*2) {
-		sect_per_clust = 128 * 2; // >32G: 128k clusters
+	if (opts & EXOPT_c) {
+		// For now, we only support 512-byte sectors
+		sect_per_clust = parse_power2(arg_cluster_size, /*512=2^9:*/ 9, /*32M=2^25:*/ 25) >> 9;
 	} else {
-		// (it fits in 32 bits here, narrower type can be used)
-		uint32_t volsz32 = volume_size_sect;
-		if (volsz32 > 256 * 1024*2) {
-			sect_per_clust = 32 * 2; // >256M: 32k clusters
-		} else
-		if (volsz32 >= 7 * 1024*2) {
-			sect_per_clust = 4 * 2; // >= 7M: 4k clusters
+		if (volume_size_sect > 32*1024 * 1024*2) {
+			sect_per_clust = 128 * 2; // >32G: 128k clusters
+		} else {
+			// (it fits in 32 bits here, narrower type can be used)
+			uint32_t volsz32 = volume_size_sect;
+			if (volsz32 > 256 * 1024*2) {
+				sect_per_clust = 32 * 2; // >256M: 32k clusters
+			} else
+			if (volsz32 >= 7 * 1024*2) {
+				sect_per_clust = 4 * 2; // >= 7M: 4k clusters
+			}
 		}
 	}
 
@@ -1832,10 +1849,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	return 0;
 }
 #endif // ENABLE_XFAT
+#if 0
+
 // Investigative script: what cluster sizes are chosen by mkfs.exfat?
 // I recommend running it on tmpfs: it supports large sparse files, and do not wear
 // from repeated 1G+ fills.
-#if 0
 w() {
 	local k=$1
 	dd bs=1024 count=1 seek=$((k - 1)) </dev/zero >eximage 2>/dev/null || exit 1
@@ -1889,4 +1907,13 @@ done;echo
 // Bitmap size:                             536870911  // 0x1fffffff - 512M bitmap
 // Cluster size:                            131072     // 128K
 // Total Clusters:                          4294967284 // this is the same as "Cluster Count", right?
-#endif
+
+#// exfatprogs 1.4.5 would not create a FS with 0xfffffff5 clusters (we do):
+k=$(( 2*1024*1024*1024 + 16*1024*1024 + 1018 ))
+dd bs=512 count=1 seek=$((k*2)) </dev/zero >eximage
+mkfs.exfat -c512 eximage
+#// minus one 512-byte sector - and it works: 0xfffffff4 clusters:
+dd bs=512 count=1 seek=$((k*2 - 1)) </dev/zero >eximage
+mkfs.exfat -c512 eximage
+
+#endif // 0
