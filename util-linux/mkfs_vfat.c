@@ -1696,11 +1696,9 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	volume_id32 = (uint32_t)(time(NULL) ^ getpid());
 
 	// boot region: sectors 0..11, then a byte-identical copy at 12..23.
-	// reused for everything below
-	bufsize = (2 * 12 * SECTOR_SIZE)
-		// we write bitmap in cluster-sized chunks, and one cluster can be larger than 12 * SECTOR_SIZE!
-			| cluster_byte_size
-	;
+	// buf is reused for everything below.
+	//bufsize = (2 * 12 * SECTOR_SIZE); // 12K
+	bufsize = (2 * 32 * SECTOR_SIZE); // 32K: reduce number of write() calls during FAT/bitmap fills
 	buf = xzalloc(bufsize);
 	{
 		struct xf_boot_sector *bs = (void *)buf;
@@ -1749,6 +1747,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	// a chain of bitmap clusters (can be big, >4MB in extreme cases),
 	// a chain of upcase clusters,
 	// and the single root directory cluster.
+	//(exfatprogs 1.4.5 does this with _individual_ pwrite(len=4) calls per FAT element...)
 	xlseek(fd, XF_FAT_OFS_SCT * SECTOR_SIZE, SEEK_SET);
 	{
 		unsigned last_idx = root_clu;
@@ -1779,32 +1778,39 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 //is this correct? We do not need to zero out entire FAT?
 	}
 
-	// allocation bitmap (full, not only the used clusters' bits)
-	// we can write in smaller chunks, but for very large fs
-	// bitmap can be up to 512mbytes.
-	// As a nice touch, we ensure the entire slack (unused part
-	// of last cluster) is zeroed too.
+	// Allocation bitmap (full, not only the used clusters' bits).
+	// Can write in smaller chunks, but for very large fs
+	// bitmap can be up to 512mbytes (0xfffffff5 / 8 bytes):
+	//k=$(( 2*1024*1024*1024 + 16*1024*1024 + 1018 ))
+	//dd bs=512 count=1 seek=$((k*2)) </dev/zero >eximage
+	//mkfs.exfat -c512 eximage
+	// Ensure the entire slack (unused part of last cluster) is zeroed.
+	//(exfatprogs 1.4.5 does this with _one_ allocation (potentially 512M big)+write)
 	xlseek(fd, heap_start_sct32 * (uoff_t)SECTOR_SIZE, SEEK_SET);
 	{
-		for (i = 0; i < bitmap_clu_cnt; i++) {
-			uint8_t *b = buf;
-			memset(buf, 0, cluster_byte_size);
-			while (used_bits >= 8) {
-				*b++ = 0xff;
-				used_bits -= 8;
-				if (b == buf + cluster_byte_size)
-					goto next_sect;
-			}
-			*b = (1 << used_bits) - 1; // 0 if used_bits == 0
-			used_bits = 0;
- next_sect:
-			xwrite(fd, buf, cluster_byte_size);
-// TODO:
-//k=$(( 2*1024*1024*1024 + 16*1024*1024 + 1018 ))
-//dd bs=512 count=1 seek=$((k*2)) </dev/zero >eximage
-//mkfs.exfat -c512 eximage
-// writes 512mbytes of 1-sector zeros - a million syscalls
+		unsigned bm_bytes = bitmap_clu_cnt * cluster_byte_size;
+		uint8_t *b;
+		memset(buf, 0xff, bufsize);
+		while (used_bits >= bufsize * 8) {
+			xwrite(fd, buf, bufsize);
+			bm_bytes -= bufsize;
+			used_bits -= bufsize * 8;
 		}
+		b = buf + (used_bits/8); // can't be at end of buf
+		used_bits %= 8;
+		*b++ = (1 << used_bits) - 1; // 01111111 if used_bits=7...00000000 if used_bits=0
+		// Write one partially-111111 buffer, then zeroed buffers
+		memset(b, 0, buf + bufsize - b);
+		do {
+			unsigned sz;
+			sz = bm_bytes > bufsize ? bufsize : bm_bytes;
+			xwrite(fd, buf, sz); // ~16K write() calls in worst case
+			if (b) {
+				memset(buf, 0, bufsize);
+				b = NULL;
+			}
+			bm_bytes -= sz;
+		} while (bm_bytes != 0);
 	}
 
 	// upcase table
