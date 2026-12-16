@@ -1176,7 +1176,7 @@ static unsigned exfat_csum16_entry(const uint8_t *entry)
 // steps covering all 2^16 chars, what every char maps to,
 // and the generator reconstructs the byte-exact standard table.
 struct xf_upcase_step {
-	uint16_t diff;
+	uint16_t count;
 	int16_t  d0;
 } PACKED;
 #define XU_RANGE 2 // run with no mapping: 2 words: 0xffff + count
@@ -1184,8 +1184,8 @@ struct xf_upcase_step {
 #define XU_DELTA 0 // char + d0 (if d0 = 0: identity entries)
 
 #define UT_PACK(v,ofs,t)  { (v) | ((t)<<14), (ofs) },
-// XU_* in the 2 upper bits of start works only for diff <= 0x3fff.
-// There is only one element with diff > 0x3fff.
+// XU_* in the 2 upper bits of start works only for count <= 0x3fff.
+// There is only one element with count > 0x3fff.
 // The generator special-cases it as UT_RANGE.
 #define UT_RANGE(v)     UT_PACK(v,0,XU_RANGE)
 #define UT_DELTA(v,ofs) UT_PACK(v,ofs,XU_DELTA)
@@ -1414,7 +1414,7 @@ static const struct xf_upcase_step exfat_upcase_steps[] ALIGN4 = {
 	UT_ALTER(0x2ce5 - 0x2c81, -1)
 	UT_IDENT(0x2d00 - 0x2ce5)
 	UT_DELTA(0x2d26 - 0x2d00, -7264)
-	UT_RANGE(0xff41 - 0x2d26)	// diff = 0xd21b
+	UT_RANGE(0xff41 - 0x2d26)	// count = 0xd21b
 	UT_DELTA(0xff5b - 0xff41, -32)
 	UT_IDENT(0x10000- 0xff5b)
 };
@@ -1436,35 +1436,35 @@ static void exfat_gen_upcase(void *buf)
 
 	start = 0;
 	while (1) {
-		unsigned diff;
+		unsigned count;
 		unsigned how;
 		unsigned k;
 
-		// XU_* lives in the 2 upper bits of start.
+		// XU_* lives in the 2 upper bits of count.
 		// There is one exceptional element.
-		diff = u->diff;
-		how = diff >> 14;
+		count = u->count;
+		how = count >> 14;
 		if (how == 3) {
 			how = XU_RANGE; // exception
 		} else {
-			diff &= 0x3fff;
+			count &= 0x3fff;
 		}
 
 #define XF_PUT_WORD(word) (*p++ = SWAP_LE16(word))
 		switch (how) {
 		case XU_RANGE:
 			XF_PUT_WORD(0xffff);
-			XF_PUT_WORD(diff);
-			start += diff;
+			XF_PUT_WORD(count);
+			start += count;
 			break;
 		default: // XU_ALTER=1: alternating d0/0; XU_DELTA=0: always d0
 			k = 0;
 			while (1) {
-				unsigned val = start + ((k & 1) ? 0 : u->d0);
+				unsigned val = start + (k ? 0 : u->d0);
 				XF_PUT_WORD(val);
 				k ^= how;
 				start++;
-				if (--diff == 0)
+				if (--count == 0)
 					break;
 			}
 			break;
@@ -1588,6 +1588,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	unsigned used_bits;
 	uint32_t csum;
 	uint8_t *buf;
+	unsigned bufsize;
 	unsigned i;
 	fat_estimator_t FEST;
 	// contains:
@@ -1696,10 +1697,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 
 	// boot region: sectors 0..11, then a byte-identical copy at 12..23.
 	// reused for everything below
-	buf = xzalloc((12 * SECTOR_SIZE)
-		// we write at least one cluster of bitmap and upcase table, and one cluster can be larger than 12 * SECTOR_SIZE!
+	bufsize = (2 * 12 * SECTOR_SIZE)
+		// we write bitmap in cluster-sized chunks, and one cluster can be larger than 12 * SECTOR_SIZE!
 			| cluster_byte_size
-	);
+	;
+	buf = xzalloc(bufsize);
 	{
 		struct xf_boot_sector *bs = (void *)buf;
 
@@ -1739,52 +1741,52 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		for (i = 0; i < 128; i++)
 			*(uint32_t *)(buf + 11 * SECTOR_SIZE + 4*i) = csum;
 	}
-	xwrite(fd, buf, 12 * SECTOR_SIZE); // main boot region
-	xwrite(fd, buf, 12 * SECTOR_SIZE); // backup boot region
+	memcpy(buf + 12 * SECTOR_SIZE, buf, 12 * SECTOR_SIZE); // backup boot region
+	xwrite(fd, buf, 24 * SECTOR_SIZE); // write both
 
 	// FAT. Only the leading entries are nonzero:
-	// FAT[0]: media byte, FAT[1]: 0xffffffff,
-	// a chain of bitmap clusters, a chain of upcase clusters,
+	// FAT[0]: 0xffffff<media byte>, FAT[1]: 0xffffffff,
+	// a chain of bitmap clusters (can be big, >4MB in extreme cases),
+	// a chain of upcase clusters,
 	// and the single root directory cluster.
 	xlseek(fd, XF_FAT_OFS_SCT * SECTOR_SIZE, SEEK_SET);
 	{
-		unsigned fat_last = root_clu;
-		unsigned fat_sect_cnt = (((fat_last + 1) * 4 - 1) / SECTOR_SIZE) + 1;
-		unsigned entries_per_sect = SECTOR_SIZE / 4;
+		unsigned last_idx = root_clu;
+		unsigned idx, idx0;
+		uint32_t *fw = (void *)buf;
 
-		for (i = 0; i < fat_sect_cnt; i++) {
-			uint32_t *fw = (void *)buf;
-			unsigned idx0 = i * entries_per_sect;
-			unsigned idx;
-
-			memset(buf, 0, SECTOR_SIZE);
-			for (idx = idx0; idx < idx0 + entries_per_sect && idx <= fat_last; idx++) {
-				uint32_t v;
-
-				v = idx + 1;
-				if (idx == 0)
-					v = XF_FAT_ENT0;
-				else
-				if (idx == 1
-				 || idx == upcase_clu - 1
-				 || idx >= root_clu - 1 // root_clu-1 or root_clu
+		fw[0] = SWAP_LE32(XF_FAT_ENT0);
+		fw[1] = SWAP_LE32(XF_EOF_MARK);
+		idx = 2;
+		idx0 = idx * 4;
+		do {
+			do {
+				uint32_t v = ++idx;
+				if (v == upcase_clu
+				 || v >= root_clu // = root_clu or root_clu + 1
 				) {
 					v = XF_EOF_MARK;
 				}
-
-				fw[idx - idx0] = SWAP_LE32(v);
-			}
-			xwrite(fd, buf, SECTOR_SIZE);
-		}
-		// rest of the FAT stays zero/zeroed (quick format)
+				// fw[idx0 / 4]:
+				*(uint32_t*)(buf + idx0) = SWAP_LE32(v);
+				idx0 += 4;
+			} while (idx0 < bufsize && idx <= last_idx);
+			// exact write size makes memset(0) unnecessary:
+			xwrite(fd, buf, idx0);
+			idx0 = 0;
+		} while (idx <= last_idx);
+		// rest of the FAT stays uninitialized (quick format)
 //is this correct? We do not need to zero out entire FAT?
 	}
 
 	// allocation bitmap (full, not only the used clusters' bits)
+	// we can write in smaller chunks, but for very large fs
+	// bitmap can be up to 512mbytes.
+	// As a nice touch, we ensure the entire slack (unused part
+	// of last cluster) is zeroed too.
 	xlseek(fd, heap_start_sct32 * (uoff_t)SECTOR_SIZE, SEEK_SET);
 	{
-		unsigned bm_clusters = ((bitmap_byte_size - 1) / cluster_byte_size) + 1;
-		for (i = 0; i < bm_clusters; i++) {
+		for (i = 0; i < bitmap_clu_cnt; i++) {
 			uint8_t *b = buf;
 			memset(buf, 0, cluster_byte_size);
 			while (used_bits >= 8) {
@@ -1797,6 +1799,11 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 			used_bits = 0;
  next_sect:
 			xwrite(fd, buf, cluster_byte_size);
+// TODO:
+//k=$(( 2*1024*1024*1024 + 16*1024*1024 + 1018 ))
+//dd bs=512 count=1 seek=$((k*2)) </dev/zero >eximage
+//mkfs.exfat -c512 eximage
+// writes 512mbytes of 1-sector zeros - a million syscalls
 		}
 	}
 
