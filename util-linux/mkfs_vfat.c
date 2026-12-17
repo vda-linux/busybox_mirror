@@ -46,17 +46,17 @@
 //        /dev/name [blocks]
 
 //usage:#define mkfs_vfat_trivial_usage
-//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
+//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-f 1|2] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
 // Accepted but ignored:
 //     "[-c] [-I] [-l bad-block-file] "
 //     "[-m boot-msg-file] [-i volume-id] "
-//     "[-s sectors-per-cluster] [-f number-of-FATs] "
-//     "[-h hidden-sectors] [-F fat-size] [-r root-dir-entries]"
+//     "[-h hidden-sectors] [-r root-dir-entries]"
 //
 //usage:#define mkfs_vfat_full_usage "\n\n"
 //usage:       "Make FAT filesystem\n"
 ////usage:   "\n	-c	Check BLOCKDEV for bad blocks"
 //usage:     "\n	-C	Create new FILE"
+//usage:     "\n	-f 1|2	Number of FATs"
 //usage:     "\n	-F 12|16|32"
 //usage:     "\n	-b BACKUP_SECT"
 //usage:     "\n	-R FAT_START	FAT start sector"
@@ -69,7 +69,7 @@
 //usage:     "\n	-v	Verbose"
 //
 //usage:#define mkfs_exfat_trivial_usage
-//usage:       "[-L LABEL] [-U GUID] [-c CLUSTSIZE] DEVICE"
+//usage:       "[-L LABEL] [-U GUID] [-c CLUSTSIZE] BLOCKDEV"
 //usage:#define mkfs_exfat_full_usage "\n\n"
 //usage:       "Make exFAT filesystem\n"
 //usage:     "\n	-c BYTES_PER_CLUSTER"
@@ -133,8 +133,6 @@
 #define EOF_FAT32       0x0FFFFFF8
 
 #define ATTR_VOLUME     8
-
-#define NUM_FATS        2
 
 #define SECTOR_SIZE     512
 
@@ -279,7 +277,7 @@ enum {
 	//OPT_b = 1 << 2,  // location of backup boot sector, 0: none
 	//OPT_c = 1 << 3,  // [IGNORED] check filesystem
 	OPT_C = 1 << 4,    // create new file (fail if exists)
-	//OPT_f = 1 << 5,  // [IGNORED] number of FATs
+	OPT_f = 1 << 5,    // number of FATs
 	OPT_F = 1 << 6,    // choose FAT size: 12/16/32
 	//OPT_h = 1 << 7,  // [IGNORED] number of hidden sectors
 	//OPT_I = 1 << 8,  // [IGNORED] don't bark at entire disk devices
@@ -308,8 +306,8 @@ typedef struct {
 	unsigned bytes_per_sect;
 	unsigned sect_per_clust;
 	unsigned reserved_sct;
-	unsigned num_fats;
 #if ENABLE_VFAT
+	unsigned num_fats;
 	uint32_t max_clust_cnt;
 	unsigned rootdir_sct;
 	unsigned fat_entry_nibbles;
@@ -349,9 +347,9 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 		while (1) {
 			int spf_adj;
 			uoff_t data_sect = (volume_size_sect - reserved_sct - rootdir_sct - num_fats * sect_per_fat);
-			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u rootdir_sct:%u data_sect:%llu 0x%08llx",
+			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u root_sct:%u num_fats:%u data_sect:%llu 0x%08llx",
 				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
-				reserved_sct, rootdir_sct,
+				reserved_sct, rootdir_sct, num_fats,
 				ULL(data_sect), ULL(data_sect));
 			if (data_sect > volume_size_sect) { // subtraction overflowed
  too_small:
@@ -494,6 +492,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	const char *arg_sector_size;
 	const char *arg_sect_per_clust;
 	const char *arg_F;
+	const char *arg_num_fats;
 	char volume_label11[12];
 	char *buf;
 	uoff_t volume_size_bytes;
@@ -519,14 +518,13 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	//unsigned fat_entry_nibbles // 3, 4 or 8
 
 	reserved_sct = 32; // match default of mkfs.fat 4.2
-	num_fats = 2;
 
 	opts = getopt32(argv, "^"
 		"s:ab:+cCf:F:h:Ii:l:m:n:r:R:+S:v"
 		"\0" "-1", //:b+:f+:F+:h+:r+:R+:s+:S+:vv:c--l:l--c
 		/*s*/&arg_sect_per_clust,
 		/*b*/&backup_boot_sct,
-		/*f*/NULL,
+		/*f*/&arg_num_fats,
 		/*F*/&arg_F, /*h*/NULL, /*i*/NULL, /*l*/NULL, /*m*/NULL,
 		/*n*/&arg_volume_label, /*r*/NULL,
 		/*R*/&reserved_sct,
@@ -579,6 +577,12 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		}
 	}
 
+	num_fats = 2;
+	if (opts & OPT_f) {
+		num_fats = parse_power2(arg_num_fats, /*1=2^0:*/ 0, /*2=2^1:*/ 1);
+		if (!num_fats)
+			bb_error_msg_and_die("bad -%c '%s'", 'f', arg_num_fats);
+	}
 	if (opts & OPT_S) {
 		// -S must be from 512 to 0x8000, but sectors >4k emit
 		// "Warning: sector size N > 4096 is non-standard, filesystem may not be usable"
@@ -853,7 +857,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		boot_blk->m_sect_per_clust = sect_per_clust;
 		// cast is needed on big endian to suppress a warning
 		STORE_LE(boot_blk->m_reserved_sect, (uint16_t)reserved_sct);
-		boot_blk->m_fats = 2;
+		boot_blk->m_fats = num_fats;
 		boot_blk->m_media_byte = media_byte;
 		STORE_LE(boot_blk->m_sect_per_track, sect_per_track);
 		STORE_BYTE_VALUE(boot_blk->m_heads, heads_8bit); // even though field is 16-bit, values are always < 256
@@ -933,7 +937,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			// mark cluster 2 as EOF (used for root dir)
 			MARK_CLUSTER(2, EOF_FAT32);
 		}
-		for (i = 0; i < NUM_FATS; i++) {
+		for (i = 0; i < num_fats; i++) {
 			xwrite(dev, buf, bytes_per_sect);
 //TODO: this is slow on very large images (FAT tables can be up to 1 GByte).
 //Can try fallocate(FALLOC_FL_PUNCH_HOLE), then try fallocate(FALLOC_FL_ZERO_RANGE).
@@ -1001,7 +1005,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 		volume_size_blocks = (volume_size_bytes >> BLOCK_SIZE_BITS);
 		// N.B. the two following vars are in hard sectors, i.e. SECTOR_SIZE byte sectors!
-		start_data_sector = (reserved_sect + NUM_FATS * sect_per_fat) * (bytes_per_sect / SECTOR_SIZE);
+		start_data_sector = (reserved_sect + num_fats * sect_per_fat) * (bytes_per_sect / SECTOR_SIZE);
 		start_data_block = (start_data_sector + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
 
 		bb_error_msg("searching for bad blocks");
@@ -1778,14 +1782,14 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 //is this correct? We do not need to zero out entire FAT?
 	}
 
-	// Allocation bitmap (full, not only the used clusters' bits).
+	// Allocation bitmap (full, not only used clusters' bits).
 	// Can write in smaller chunks, but for very large fs
 	// bitmap can be up to 512mbytes (0xfffffff5 / 8 bytes):
 	//k=$(( 2*1024*1024*1024 + 16*1024*1024 + 1018 ))
 	//dd bs=512 count=1 seek=$((k*2)) </dev/zero >eximage
 	//mkfs.exfat -c512 eximage
 	// Ensure the entire slack (unused part of last cluster) is zeroed.
-	//(exfatprogs 1.4.5 does this with _one_ allocation (potentially 512M big)+write)
+	//(exfatprogs 1.4.5 does this with _one_ allocation (potentially 512M big) + write)
 	xlseek(fd, heap_start_sct32 * (uoff_t)SECTOR_SIZE, SEEK_SET);
 	{
 		unsigned bm_bytes = bitmap_clu_cnt * cluster_byte_size;
@@ -1796,7 +1800,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 			bm_bytes -= bufsize;
 			used_bits -= bufsize * 8;
 		}
-		b = buf + (used_bits/8); // can't be at end of buf
+		b = buf + (used_bits / 8); // can't be at end of buf
 		used_bits %= 8;
 		*b++ = (1 << used_bits) - 1; // 01111111 if used_bits=7...00000000 if used_bits=0
 		// Write one partially-111111 buffer, then zeroed buffers
