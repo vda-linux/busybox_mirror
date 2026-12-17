@@ -46,7 +46,7 @@
 //        /dev/name [blocks]
 
 //usage:#define mkfs_vfat_trivial_usage
-//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-f 1|2] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
+//usage:       "[-Cv] [-n LABEL] [-F12|16|32] [-f1|2] [-b NUM] [-R NUM] [-S SECTSIZE] [-s SECTCLUST] FILE|BLOCKDEV [KBYTES]"
 // Accepted but ignored:
 //     "[-c] [-I] [-l bad-block-file] "
 //     "[-m boot-msg-file] [-i volume-id] "

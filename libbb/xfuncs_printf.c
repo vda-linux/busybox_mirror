@@ -145,24 +145,6 @@ FILE* FAST_FUNC xfopen(const char *path, const char *mode)
 	return fp;
 }
 
-// Die if we can't open a file and return a fd.
-int FAST_FUNC xopen3(const char *pathname, int flags, int mode)
-{
-	int ret;
-
-	ret = open(pathname, flags, mode);
-	if (ret < 0) {
-		bb_perror_msg_and_die("can't open '%s'", pathname);
-	}
-	return ret;
-}
-
-// Die if we can't open a file and return a fd.
-int FAST_FUNC xopen(const char *pathname, int flags)
-{
-	return xopen3(pathname, flags, 0666);
-}
-
 // Warn if we can't open a file and return a fd.
 int FAST_FUNC open3_or_warn(const char *pathname, int flags, int mode)
 {
@@ -170,7 +152,13 @@ int FAST_FUNC open3_or_warn(const char *pathname, int flags, int mode)
 
 	ret = open(pathname, flags, mode);
 	if (ret < 0) {
-		bb_perror_msg("can't open '%s'", pathname);
+		const char *msg = "can't open '%s'";
+		if (errno == EEXIST) { // probably O_CREAT|O_EXCL open?
+			msg = "can't create '%s'";
+			// "can't open FOO: File exists" - confusing
+			// "can't create FOO: File exists" - much better
+		}
+		bb_perror_msg(msg, pathname);
 	}
 	return ret;
 }
@@ -179,6 +167,24 @@ int FAST_FUNC open3_or_warn(const char *pathname, int flags, int mode)
 int FAST_FUNC open_or_warn(const char *pathname, int flags)
 {
 	return open3_or_warn(pathname, flags, 0666);
+}
+
+// Die if we can't open a file and return a fd.
+int FAST_FUNC xopen3(const char *pathname, int flags, int mode)
+{
+	int ret;
+
+	ret = open3_or_warn(pathname, flags, mode);
+	if (ret < 0) {
+		xfunc_die();
+	}
+	return ret;
+}
+
+// Die if we can't open a file and return a fd.
+int FAST_FUNC xopen(const char *pathname, int flags)
+{
+	return xopen3(pathname, flags, 0666);
 }
 
 /* Die if we can't open an existing file readonly with O_NONBLOCK
