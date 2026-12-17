@@ -472,6 +472,9 @@ img_sct13_23=$(cat <<'EOF'
 *
 00002e00  chksum
 *
+EOF
+)
+img_pad_before_fat=$(cat <<'EOF'
 00003000  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
 *
 EOF
@@ -518,9 +521,95 @@ $img_sct0
 $img_sct1_11
 $img_sct12
 $img_sct13_23
+$img_pad_before_fat
 $img_fat
 $img_bitmap
 $upcase_std
+$img_bottom
+" \
+'' ''
+
+img_sct0=$(cat <<'EOF'
+00000000  eb 76 90 45 58 46 41 54  20 20 20 00 00 00 00 00  |.v.EXFAT   .....|
+00000010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+00000040  00 00 00 00 00 00 00 00  28 00 00 00 00 00 00 00  |........(.......|
+00000050  18 00 00 00 01 00 00 00  19 00 00 00 0f 00 00 00  |................|
+00000060  0f 00 00 00 xx xx xx xx  00 01 00 00 09 00 01 80
+00000070  ff 00 00 00 00 00 00 00  0e 1f be 95 7c ac 22 c0  |............|.".|
+00000080  74 0b 56 b4 0e bb 07 00  cd 10 5e eb f0 32 e4 cd  |t.V.......^..2..|
+00000090  16 cd 19 eb fe 54 68 69  73 20 69 73 20 6e 6f 74  |.....This is not|
+000000a0  20 61 20 62 6f 6f 74 61  62 6c 65 20 64 69 73 6b  | a bootable disk|
+000000b0  0d 0a 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000000c0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+000001f0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 55 aa  |..............U.|
+EOF
+)
+img_sct12=$(cat <<'EOF'
+00001800  eb 76 90 45 58 46 41 54  20 20 20 00 00 00 00 00  |.v.EXFAT   .....|
+00001810  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+00001840  00 00 00 00 00 00 00 00  28 00 00 00 00 00 00 00  |........(.......|
+00001850  18 00 00 00 01 00 00 00  19 00 00 00 0f 00 00 00  |................|
+00001860  0f 00 00 00 xx xx xx xx  00 01 00 00 09 00 01 80
+00001870  ff 00 00 00 00 00 00 00  0e 1f be 95 7c ac 22 c0  |............|.".|
+00001880  74 0b 56 b4 0e bb 07 00  cd 10 5e eb f0 32 e4 cd  |t.V.......^..2..|
+00001890  16 cd 19 eb fe 54 68 69  73 20 69 73 20 6e 6f 74  |.....This is not|
+000018a0  20 61 20 62 6f 6f 74 61  62 6c 65 20 64 69 73 6b  | a bootable disk|
+000018b0  0d 0a 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+000018c0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+000019f0  00 00 00 00 00 00 00 00  00 00 00 00 00 00 55 aa  |..............U.|
+EOF
+)
+img_fat=$(cat <<'EOF'
+00003000  f8 ff ff ff ff ff ff ff  ff ff ff ff 04 00 00 00  |................|
+00003010  05 00 00 00 06 00 00 00  07 00 00 00 08 00 00 00  |................|
+00003020  09 00 00 00 0a 00 00 00  0b 00 00 00 0c 00 00 00  |................|
+00003030  0d 00 00 00 0e 00 00 00  ff ff ff ff ff ff ff ff  |................|
+00003040  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+EOF
+)
+img_bitmap=$(cat <<'EOF'
+00003200  ff 3f 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |.?..............|
+00003210  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+EOF
+)
+img_bottom=$(cat <<'EOF'
+00004c00  83 07 46 00 53 00 4c 00  41 00 42 00 45 00 4c 00  |..F.S.L.A.B.E.L.|
+00004c10  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00004c20  a0 00 2a a7 00 00 22 22  11 11 33 33 44 44 55 55  |..*...""..33DDUU|
+00004c30  66 66 77 77 88 88 00 00  00 00 00 00 00 00 00 00  |ffww............|
+00004c40  81 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+00004c50  00 00 00 00 02 00 00 00  02 00 00 00 00 00 00 00  |................|
+00004c60  82 00 00 00 0d d3 19 e6  00 00 00 00 00 00 00 00  |................|
+00004c70  00 00 00 00 03 00 00 00  cc 16 00 00 00 00 00 00  |................|
+00004c80  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+*
+00005000
+EOF
+)
+#"#'# stop improper coloring in editors past heredoc
+top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_fat" "$img_bitmap" | wc -l`
+testing "mkfs.exfat -b512 20K image" \
+	"dd if=/dev/zero >input bs=512 count=40 2>/dev/null
+	mkfs.exfat -b512 -L FSLABEL -U 11112222-3333-4444-5555-666677778888 input 2>&1 && hexdump -C input >input.hex
+	head -n $top_lines <input.hex \
+	| sed 's/^00000060  0f 00 00 00 .. .. .. .. \(.*\)  |.*/00000060  0f 00 00 00 xx xx xx xx \1/' \
+	| sed 's/^00001860  0f 00 00 00 .. .. .. .. \(.*\)  |.*/00001860  0f 00 00 00 xx xx xx xx \1/' \
+	| sed 's/^00001600  .*/00001600  chksum/' \
+	| sed 's/^00002e00  .*/00002e00  chksum/'
+	tail -n 11 <input.hex \
+" "\
+$img_sct0
+$img_sct1_11
+$img_sct12
+$img_sct13_23
+$img_fat
+$img_bitmap
 $img_bottom
 " \
 '' ''
@@ -573,7 +662,7 @@ img_bitmap=$(cat <<'EOF'
 EOF
 )
 #"#'# stop improper coloring in editors past heredoc
-top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_fat" "$img_bitmap" | wc -l`
+top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_pad_before_fat" "$img_fat" "$img_bitmap" | wc -l`
 c=$(( 256 * 1024 ))
 testing "mkfs.exfat 256MB image should have 4k clusters" \
 	"dd if=/dev/zero of=input bs=1024 count=$c 2>/dev/null
@@ -588,6 +677,7 @@ $img_sct0
 $img_sct1_11
 $img_sct12
 $img_sct13_23
+$img_pad_before_fat
 $img_fat
 $img_bitmap
 " \
@@ -631,7 +721,7 @@ EOF
 )
 #"#'# stop improper coloring in editors past heredoc
 # Option -c prevents the jump to 32k cluster size
-top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_fat" "$img_bitmap" | wc -l`
+top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_pad_before_fat" "$img_fat" "$img_bitmap" | wc -l`
 c=$(( 256 * 1024 + 1 ))
 testing "mkfs.exfat -c4096 256MB+1K image should have 4k clusters" \
 	"dd if=/dev/zero of=input bs=1024 count=$c 2>/dev/null
@@ -646,6 +736,7 @@ $img_sct0
 $img_sct1_11
 $img_sct12
 $img_sct13_23
+$img_pad_before_fat
 $img_fat
 $img_bitmap
 " \
@@ -699,7 +790,7 @@ img_bitmap=$(cat <<'EOF'
 EOF
 )
 #"#'# stop improper coloring in editors past heredoc
-top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_fat" "$img_bitmap" | wc -l`
+top_lines=`printf "%s\n" "$img_sct0" "$img_sct1_11" "$img_sct12" "$img_sct13_23" "$img_pad_before_fat" "$img_fat" "$img_bitmap" | wc -l`
 c=$(( 256 * 1024 + 1 ))
 testing "mkfs.exfat 256MB+1K image should have 32k clusters" \
 	"dd if=/dev/zero of=input bs=1024 count=$c 2>/dev/null
@@ -714,6 +805,7 @@ $img_sct0
 $img_sct1_11
 $img_sct12
 $img_sct13_23
+$img_pad_before_fat
 $img_fat
 $img_bitmap
 " \

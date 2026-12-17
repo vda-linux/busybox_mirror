@@ -54,9 +54,9 @@
 //
 //usage:#define mkfs_vfat_full_usage "\n\n"
 //usage:       "Make FAT filesystem\n"
-////usage:   "\n	-c	Check BLOCKDEV for bad blocks"
-//usage:     "\n	-C	Create new FILE"
-//usage:     "\n	-f 1|2	Number of FATs"
+////usage:   "\n	-c		Check BLOCKDEV for bad blocks"
+//usage:     "\n	-C		Create new FILE"
+//usage:     "\n	-f 1|2		Number of FATs"
 //usage:     "\n	-F 12|16|32"
 //usage:     "\n	-b BACKUP_SECT"
 //usage:     "\n	-R FAT_START	FAT start sector"
@@ -64,17 +64,19 @@
 // it's the sector where FAT table starts.
 //usage:     "\n	-S SECTOR_SIZE"
 //usage:     "\n	-s SECTORS_PER_CLUSTER"
-////usage:   "\n	-I	Allow to use entire disk device (e.g. /dev/hda)"
-//usage:     "\n	-n LBL	Volume label"
-//usage:     "\n	-v	Verbose"
+////usage:   "\n	-I		Allow to use entire disk device (e.g. /dev/hda)"
+//usage:     "\n	-n LBL		Volume label"
+//usage:     "\n	-v		Verbose"
 //
 //usage:#define mkfs_exfat_trivial_usage
-//usage:       "[-L LABEL] [-U GUID] [-c CLUSTSIZE] BLOCKDEV"
+//usage:       "[-L LABEL] [-U GUID] [-c CLUSTSIZE] [-b ALIGN_BYTES] BLOCKDEV"
 //usage:#define mkfs_exfat_full_usage "\n\n"
 //usage:       "Make exFAT filesystem\n"
 //usage:     "\n	-c BYTES_PER_CLUSTER"
-//usage:     "\n	-L LBL	Volume label"
-//usage:     "\n	-U GUID	Volume GUID"
+//redundant:
+////usage:   "\n	-b ALIGN_BYTES"
+//usage:     "\n	-L LBL		Volume label"
+//usage:     "\n	-U GUID		Volume GUID"
 
 #include "libbb.h"
 
@@ -466,6 +468,7 @@ static const char boot_code78[] ALIGN1 =
 	"This is not a bootable disk\r\n";
 #endif
 
+#if ENABLE_VFAT
 // -S, -s accept hex too, require power-of-2
 static unsigned parse_power2(const char *str, unsigned min_max)
 {
@@ -483,7 +486,6 @@ static unsigned parse_power2(const char *str, unsigned min_max)
 #define parse_power2(str, pow_min, pow_max) \
 	parse_power2((str), ((pow_min) | ((pow_max) << 4)))
 
-#if ENABLE_VFAT
 int mkfs_vfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 {
@@ -1080,7 +1082,6 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 #define XF_BITS_PER_SECT      (8 * SECTOR_SIZE)
 #define XF_EOF_MARK           0xffffffff
 #define XF_FAT_ENT0           0xfffffff8 // media byte 0xf8 | 0xffffff00
-#define XF_FAT_OFS_SCT        (0x100000 / SECTOR_SIZE) // FAT at 1 MiB
 #define XF_ALIGN_SCT          (0x100000 / SECTOR_SIZE) // alignment, sectors
 
 struct xf_boot_sector {
@@ -1147,6 +1148,17 @@ struct xf_bug_check {
 	char BUG4[sizeof(struct xf_bitmap_entry) == 0x20 ? 1 : -1];
 	char BUG5[sizeof(struct xf_upcase_entry) == 0x20 ? 1 : -1];
 };
+
+static NOINLINE unsigned parse_power2_km(const char *str, unsigned min, unsigned max, char ch)
+{
+	unsigned n;
+	n = xatoul_range_sfx(str, min, max, km_suffixes);
+	n /= min;
+	if (n & (n-1)) { // Not power-of-2
+		bb_error_msg_and_die("bad -%c '%s'", ch, str);
+	}
+	return n;
+}
 
 // Both exFAT checksums (32-bit) rotate the running sum right one bit,
 // then add the byte
@@ -1553,15 +1565,15 @@ int mkfs_exfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 {
 	enum {
-		EXOPT_c = 1 << 0, //           -c --cluster-size=size[K|M]             Specify cluster size
+		EXOPT_c = 1 << 0, // [works]   -c --cluster-size=size[K|M]             Specify cluster size
 //NB: -c (option which fixes cluster size) _must have_ value 1, to match VFAT!
-		EXOPT_L = 1 << 1, //           -L --volume-label=label                 Set volume label
-		EXOPT_U = 1 << 2, //           -U --volume-guid=guid                   Set volume GUID
+		EXOPT_b = 1 << 1, // [works]   -b --boundary-align=size[K|M]           Specify boundary alignment
+		EXOPT_L = 1 << 2, // [works]   -L --volume-label=label                 Set volume label
+		EXOPT_U = 1 << 3, // [works]   -U --volume-guid=guid                   Set volume GUID
 		//EXOPT_i = 1 <<, //           -i --volume-serial=serial               Set volume serial
 		//EXOPT_  = 1 <<, //              --disk-guid=guid                     Set disk GUID (if GPT)
 		//EXOPT_  = 1 <<, //              --part-guid=guid                     Set partition GUID (if GPT)
 		//EXOPT_s = 1 <<, //           -s --sector-size=size[K]                Specify sector size
-		//EXOPT_b = 1 <<, //           -b --boundary-align=size[K|M]           Specify boundary alignment
 		//EXOPT_  = 1 <<, //              --pack-bitmap                        Move bitmap into FAT segment
 		//EXOPT_  = 1 <<, //              --upcase=file                        Specify up-case table binary file
 		//EXOPT_  = 1 <<, //              --bootcode-msg=message               Specify custom message in MBR bootstrap code
@@ -1578,6 +1590,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	const char *arg_label;
 	const char *arg_guid;
 	const char *arg_cluster_size;
+	const char *arg_alignment;
 	unsigned label_len;
 	uint32_t guid[16/4];
 	mode_t st_mode;
@@ -1593,6 +1606,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	uint32_t heap_start_sct32;   // only 32-bit wide: stored in 32-bit boot sector field
 	uint32_t volume_id32;
 	unsigned sect_per_fat;       // FAT size, sectors
+	unsigned alignment;
 	unsigned cluster_byte_size;
 	unsigned bitmap_byte_size;   // allocation bitmap size
 	unsigned bitmap_clu_cnt, upcase_clu_cnt;
@@ -1615,7 +1629,6 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	//unsigned fat_entry_nibbles
 
 	bytes_per_sect = SECTOR_SIZE; //TODO: support variable size
-	fat_ofs_sct = XF_FAT_OFS_SCT;
 #if ENABLE_VFAT
 	num_fats = 1;
 	rootdir_size_sct = 0; // what are we, FAT12? NOPE!
@@ -1623,12 +1636,19 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	max_clust_cnt = MAX_CLUST_EXFAT;
 #endif
 
-	opts = getopt32(argv, "^" "c:L:U:Fqv" "\0" "=1",
+	opts = getopt32(argv, "^" "c:b:L:U:Fqv" "\0" "=1",
 			&arg_cluster_size,
+			&arg_alignment,
 			&arg_label,
 			&arg_guid
 	);
 	argv += optind;
+	alignment = XF_ALIGN_SCT;
+	if (opts & EXOPT_b) {
+		alignment = parse_power2_km(arg_alignment, SECTOR_SIZE, INT_MAX, 'b');
+	}
+	fat_ofs_sct = (((24 - 1) / alignment) + 1) * alignment;
+
 	label_len = 0;
 	if (opts & EXOPT_L) {
 		label_len = strlen(arg_label);
@@ -1647,15 +1667,18 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	if (!S_ISREG(st_mode) && !S_ISBLK(st_mode))
 		bb_error_msg_and_die("'%s' is not a regular file or block device", argv[0]);
 
-	volume_size_bytes = get_volume_size_in_bytes(fd, NULL, 1024, 0);
+	volume_size_bytes = get_volume_size_in_bytes(fd, /*override string:*/ NULL,
+			(24 + 1 + 1 + 1 + 1) // minimum sectors for: header + FAT + bitmap + uptable + rootdir
+			* SECTOR_SIZE,
+			/*extend:*/0
+	);
 	volume_size_sect = volume_size_bytes / SECTOR_SIZE;
 	dbg("volume: %llu sectors", ULL(volume_size_sect));
 
 	// Choose cluster size, mimicking upstream
 	sect_per_clust = 1;
 	if (opts & EXOPT_c) {
-		// For now, we only support 512-byte sectors
-		sect_per_clust = parse_power2(arg_cluster_size, /*512=2^9:*/ 9, /*32M=2^25:*/ 25) >> 9;
+		sect_per_clust = parse_power2_km(arg_cluster_size, SECTOR_SIZE, 32*1024*1024, 'c');
 	} else {
 		if (volume_size_sect > 32*1024 * 1024*2) {
 			sect_per_clust = 128 * 2; // >32G: 128k clusters
@@ -1680,9 +1703,9 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	if (sect_per_fat == 0) // "cluster too big"?
 		bb_simple_error_msg_and_die("can't make exFAT with >32M clusters");
 
-	// Cluster heap starts at the next 1 MiB boundary after FAT,
+	// Cluster heap starts at the next alignment boundary after FAT,
 	// so heap position (and with it cluster count) depends on FAT size
-	heap_start_sct32 = (XF_FAT_OFS_SCT + sect_per_fat + XF_ALIGN_SCT-1) & ~((uint32_t)XF_ALIGN_SCT - 1);
+	heap_start_sct32 = (((fat_ofs_sct + sect_per_fat - 1) / alignment) + 1) * alignment;
 
 	// Division cannot overflow (calc_fat_sectors_needed() checked for this)
 	// but subtraction _can_ underflow? Example?
@@ -1718,7 +1741,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 		memcpy(bs->x_boot_jump_and_fsname, "\xeb\x76\x90""EXFAT   ", 3 + 8);
 		//bs->x_partition_ofs_sct = SWAP_LE64(0);
 		bs->x_volume_size_sct         = SWAP_LE64(volume_size_sect);
-		STORE_LE(bs->x_fat_ofs_sct,   XF_FAT_OFS_SCT);
+		STORE_LE(bs->x_fat_ofs_sct,   fat_ofs_sct);
 		STORE_LE(bs->x_fat_size_sct,  sect_per_fat);
 		STORE_LE(bs->x_data_ofs_sct,  heap_start_sct32);
 		STORE_LE(bs->x_cluster_count, cluster_cnt32);
@@ -1760,7 +1783,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	// a chain of upcase clusters,
 	// and the single root directory cluster.
 	//(exfatprogs 1.4.5 does this with _individual_ pwrite(len=4) calls per FAT element...)
-	xlseek(fd, XF_FAT_OFS_SCT * SECTOR_SIZE, SEEK_SET);
+	xlseek(fd, fat_ofs_sct * SECTOR_SIZE, SEEK_SET);
 	{
 		unsigned last_idx = root_clu;
 		unsigned idx, idx0;

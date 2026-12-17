@@ -72,6 +72,9 @@ const struct suffix_mult bkm_suffixes[] ALIGN_SUFFIX = {
 	{ "b", 512 },
 	{ "k", 1024 },
 	{ "m", 1024*1024 },
+	// uppercase K/M used by mkfs.exfat
+	{ "K", 1024 },
+	{ "M", 1024*1024 },
 	{ "", 0 }
 };
 
