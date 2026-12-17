@@ -309,7 +309,7 @@ typedef struct {
 #if ENABLE_VFAT
 	unsigned num_fats;
 	uint32_t max_clust_cnt;
-	unsigned rootdir_sct;
+	unsigned rootdir_size_sct;
 	unsigned fat_entry_nibbles;
 #endif
 } fat_estimator_t;
@@ -321,12 +321,12 @@ typedef struct {
 #if ENABLE_VFAT
 #define num_fats          FEST.num_fats
 #define max_clust_cnt     FEST.max_clust_cnt
-#define rootdir_sct       FEST.rootdir_sct
+#define rootdir_size_sct  FEST.rootdir_size_sct
 #define fat_entry_nibbles FEST.fat_entry_nibbles
 #else
 #define num_fats          1
 #define max_clust_cnt     MAX_CLUST_EXFAT
-#define rootdir_sct       0
+#define rootdir_size_sct  0
 #define fat_entry_nibbles 8
 #endif
 static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
@@ -346,10 +346,10 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 		sect_per_fat = 1;
 		while (1) {
 			int spf_adj;
-			uoff_t data_sect = (volume_size_sect - reserved_sct - rootdir_sct - num_fats * sect_per_fat);
+			uoff_t data_sect = (volume_size_sect - reserved_sct - rootdir_size_sct - num_fats * sect_per_fat);
 			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u root_sct:%u num_fats:%u data_sect:%llu 0x%08llx",
 				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
-				reserved_sct, rootdir_sct, num_fats,
+				reserved_sct, rootdir_size_sct, num_fats,
 				ULL(data_sect), ULL(data_sect));
 			if (data_sect > volume_size_sect) { // subtraction overflowed
  too_small:
@@ -488,7 +488,7 @@ int mkfs_vfat_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 {
 	mode_t st_mode;
-	const char *arg_volume_label = bb_NO_NAME_11; //default
+	const char *arg_volume_label;
 	const char *arg_sector_size;
 	const char *arg_sect_per_clust;
 	const char *arg_F;
@@ -499,12 +499,12 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	uint32_t volume_id;
 	int dev;
 	unsigned sect_per_fat;
-	unsigned backup_boot_sct = 6; // match default of mkfs.fat 4.2
+	unsigned backup_boot_sct;
 	unsigned opts;
 	uint16_t sect_per_track;
 	uint8_t media_byte;
 	uint8_t heads_8bit;
-	unsigned rootdir_ent = 0;
+	unsigned rootdir_ent_cnt;
 	fat_estimator_t FEST;
 	// contains:
 	//uoff_t   volume_size_sect
@@ -513,10 +513,13 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
 	//unsigned reserved_sct
-	//unsigned rootdir_sct
+	//unsigned rootdir_size_sct
 	//unsigned num_fats
 	//unsigned fat_entry_nibbles // 3, 4 or 8
 
+	arg_volume_label = bb_NO_NAME_11; //default
+	backup_boot_sct = 6; // match default of mkfs.fat 4.2
+	rootdir_ent_cnt = 0;
 	reserved_sct = 32; // match default of mkfs.fat 4.2
 
 	opts = getopt32(argv, "^"
@@ -660,17 +663,17 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			switch (volume_size_sect) {
 			case 2*360:	// 5.25", 2, 9, 40 - 360K
 				media_byte = 0xfd;
-				rootdir_ent = 112;
+				rootdir_ent_cnt = 112;
 				sect_per_clust = 2; // dosfstools-4.2
 				break;
 			case 2*720:	// 3.5", 2, 9, 80 - 720K
 				media_byte = 0xf9;
-				rootdir_ent = 112;
+				rootdir_ent_cnt = 112;
 				sect_per_clust = 2; // dosfstools-4.2
 				break;
 			case 2*1200:	// 5.25", 2, 15, 80 - 1200K
 				media_byte = 0xf9;
-				rootdir_ent = 224;
+				rootdir_ent_cnt = 224;
 				//sect_per_clust = 1; // dosfstools-4.2
 				break;
 			default:	// anything else
@@ -683,7 +686,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			case 2*1440:	// 3.5", 2, 18, 80 - 1440K
 				//sect_per_clust = 1; // dosfstools-4.2
 				media_byte = 0xf0;
-				rootdir_ent = 224;
+				rootdir_ent_cnt = 224;
 				break;
 			}
 			// not floppy, but size matches floppy exactly.
@@ -741,7 +744,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			fat_entry_nibbles = 4;
 			max_clust_cnt = MAX_CLUST_CNT16;
 		}
-		// mkfs.fat 4.2 simply sets rootdir_ent = 512. For small images,
+		// mkfs.fat 4.2 simply sets rootdir_ent_cnt = 512. For small images,
 		// we use rootdir size which is close to what "standard floppy" has.
 		// The formula generates rootdirs as follows:
 		//  360k floppy: 112 entries (standard, see code above)
@@ -750,20 +753,21 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		//  721k image:  192 entries (this formula)
 		// 1200k floppy: 224 entries (standard)
 		// 1201k image:  304 entries (this formula)
-		if (!rootdir_ent)
-			rootdir_ent = volume_size_sect32 / 8 ? : 1;
-		if (rootdir_ent > 512)
-			rootdir_ent = 512;
-		// Round up rootdir_ent so that rootdir fills its last sector
-		while ((rootdir_ent * sizeof(struct msdos_dir_entry)) & (bytes_per_sect-1))
-			rootdir_ent++;
-		rootdir_sct = (rootdir_ent * sizeof(struct msdos_dir_entry)) / bytes_per_sect;
+		if (!rootdir_ent_cnt) {
+			rootdir_ent_cnt = volume_size_sect32 / 8 ? : 1;
+			if (rootdir_ent_cnt > 512)
+				rootdir_ent_cnt = 512;
+		}
+		// Round up rootdir_ent_cnt so that rootdir fills its last sector
+		while ((rootdir_ent_cnt * sizeof(struct msdos_dir_entry)) & (bytes_per_sect-1))
+			rootdir_ent_cnt++;
+		rootdir_size_sct = (rootdir_ent_cnt * sizeof(struct msdos_dir_entry)) / bytes_per_sect;
 	} else {
  make_fat32:
 		dbg("trying FAT32");
 		fat_entry_nibbles = 8;
 		max_clust_cnt = MAX_CLUST_CNT32;
-		rootdir_sct = 0;
+		rootdir_size_sct = 0;
 	}
 
 	// Calculate number of clusters, sectors/cluster, sectors/FAT
@@ -831,7 +835,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		);
 		//fprintf(stderr,
 		//	"root directory:%u slots\n",
-		//	rootdir_ent
+		//	rootdir_ent_cnt
 		//);
 	}
 
@@ -842,7 +846,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		unsigned bufsize = reserved_sct;
 		// (a | b) is poor man's max(a, b)
 		bufsize |= sect_per_clust;
-		bufsize |= rootdir_sct;
+		bufsize |= rootdir_size_sct;
 		bufsize |= 2; // FAT writing code uses 2 sectors
 		buf = xzalloc(bufsize * bytes_per_sect);
 	}
@@ -872,7 +876,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// FAT12/16
 		struct msdos_boot_sector *boot_blk = (void*)buf;
 
-		STORE_LE(boot_blk->m_dir_entries, rootdir_ent);
+		STORE_LE(boot_blk->m_dir_entries, rootdir_ent_cnt);
 		if (volume_size_sect32 <= 0xffff)
 			STORE_LE(boot_blk->m_volume_size_sct16, (uint16_t)volume_size_sect32);
 		STORE_LE(boot_blk->m_fat_size_sct16, sect_per_fat);
@@ -955,10 +959,10 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 	// root directory
 	if (fat_entry_nibbles == 8)
-		rootdir_sct = sect_per_clust; // size of rootdir
-	dbg("rootdir_sct:%d", rootdir_sct);
+		rootdir_size_sct = sect_per_clust; // size of rootdir
+	dbg("rootdir_size_sct:%d", rootdir_size_sct);
 	// empty directory is just zero bytes
-	memset(buf, 0, rootdir_sct * bytes_per_sect);
+	memset(buf, 0, rootdir_size_sct * bytes_per_sect);
 	// mkfs.fat 4.1 won't create dir entry even with explicit -n 'NO NAME',
 	// but will create one with e.g. -n '', -n '  zZz'
 	// We _will_ create a 'NO NAME' volume label in root directory
@@ -990,7 +994,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	// no need to clear rootdir. Else:
 	if (!(opts & OPT_C)) {
  write_rootdir:
-		xwrite(dev, buf, rootdir_sct * bytes_per_sect);
+		xwrite(dev, buf, rootdir_size_sct * bytes_per_sect);
 	}
 
 #if 0
@@ -1602,7 +1606,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
 	//unsigned reserved_sct
-	//unsigned rootdir_sct
+	//unsigned rootdir_size_sct
 	//unsigned num_fats
 	//unsigned fat_entry_nibbles
 
@@ -1610,7 +1614,7 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	reserved_sct = XF_FAT_OFS_SCT; //TODO: rename this var to fat_ofs_sct?
 #if ENABLE_VFAT
 	num_fats = 1;
-	rootdir_sct = 0; // what are we, FAT12? NOPE!
+	rootdir_size_sct = 0; // what are we, FAT12? NOPE!
 	fat_entry_nibbles = 8;
 	max_clust_cnt = MAX_CLUST_EXFAT;
 #endif
