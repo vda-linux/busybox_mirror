@@ -151,11 +151,11 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 #define fat_partition_off ((uint64_t)0)
 	struct vfat_super_block *vs;
 	struct vfat_dir_entry *dir;
-	uint16_t sector_size;
-	uint32_t rootdir_entries; /* 16 bits really, but wider type works better */
+	unsigned sector_size;     /* 16 bits really, but wider type works better */
+	unsigned rootdir_entries; /* 16 bits really, but wider type works better */
 	uint32_t rootdir_size_sct;
 	uint32_t sect_count;
-	uint32_t reserved_sct; /* 16 bits really, but wider type works better */
+	unsigned reserved_sct; /* 16 bits really, but wider type works better */
 	uint32_t fat_size_sct;
 	uint32_t cluster_count;
 	uint32_t max_cluster_count_in_fat32;
@@ -231,7 +231,7 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 	if (fat_size_sct == 0)
 		fat_size_sct = le32_to_cpu(vs->type.fat32.fat_size_sct32); /* not unaligned */
 	// Zero here means it's not a FAT volume (FAT table can't have zero sectors).
-	// Maximum size of FAT32 table is fewer than 0x10000000 32-bit elements
+	// Maximum size of FAT32 table is fewer than 0x10000000 32-bit elements.
 	// 512-byte sector contains 0x200/4=0x80 32-bit elements.
 	// 0x10000000/0x80=0x00200000 sectors.
 	// A real FAT32 filesystem should not have more than that sectors per FAT.
@@ -314,8 +314,8 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 
 	// FATs can be too small to address the entire data area -
 	// in this case decrease cluster_count
-// limits (checked above): 0x00200000 * 4K/4 = 0x80000000
-	max_cluster_count_in_fat32 = (uint64_t)fat_size_sct * (sector_size/4) - 2;
+// limits (checked above): 0x00200000 * 4K/4 = 0x80000000 - fits 32 bits
+	max_cluster_count_in_fat32 = fat_size_sct * (sector_size/4) - 2;
 	if (cluster_count > max_cluster_count_in_fat32)
 		cluster_count = max_cluster_count_in_fat32;
 
@@ -341,9 +341,10 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 			break;
 
 		next_off_sct = (uint64_t)(next_cluster - 2) * vs->cluster_size_sct;
-		if (next_off_sct > 0xffffffff) // FAT filesystmes have less than 2^32 sectors
-			break;
-		next_off = (after_fat_sct + (uint32_t)next_off_sct) * (uint64_t)sector_size;
+		next_off_sct += after_fat_sct;
+		if (next_off_sct > 0xFFFFFFFFu) // FAT filesystems have less than 2^32 sectors,
+			break; // if we get this result, the on-disk data is corrupt
+		next_off = (uint32_t)next_off_sct * (uint64_t)sector_size; // 32x32->64 wide mul
 		dbg("cluster offset 0x%llx", (unsigned long long) next_off);
 
 		/* get cluster */
