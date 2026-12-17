@@ -305,7 +305,7 @@ typedef struct {
 	uint32_t cluster_cnt32;
 	unsigned bytes_per_sect;
 	unsigned sect_per_clust;
-	unsigned reserved_sct;
+	unsigned fat_ofs_sct;
 #if ENABLE_VFAT
 	unsigned num_fats;
 	uint32_t max_clust_cnt;
@@ -317,7 +317,7 @@ typedef struct {
 #define cluster_cnt32     FEST.cluster_cnt32
 #define bytes_per_sect    FEST.bytes_per_sect
 #define sect_per_clust    FEST.sect_per_clust
-#define reserved_sct      FEST.reserved_sct
+#define fat_ofs_sct       FEST.fat_ofs_sct
 #if ENABLE_VFAT
 #define num_fats          FEST.num_fats
 #define max_clust_cnt     FEST.max_clust_cnt
@@ -346,10 +346,10 @@ static unsigned calc_fat_sectors_needed(fat_estimator_t *fest)
 		sect_per_fat = 1;
 		while (1) {
 			int spf_adj;
-			uoff_t data_sect = (volume_size_sect - reserved_sct - rootdir_size_sct - num_fats * sect_per_fat);
-			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u reserved_sct:%u root_sct:%u num_fats:%u data_sect:%llu 0x%08llx",
+			uoff_t data_sect = (volume_size_sect - fat_ofs_sct - rootdir_size_sct - num_fats * sect_per_fat);
+			dbg("FAT%d sect_per_clust:%u sect_per_fat:%u fat_ofs_sct:%u root_sct:%u num_fats:%u data_sect:%llu 0x%08llx",
 				fat_entry_nibbles * 4, sect_per_clust, sect_per_fat,
-				reserved_sct, rootdir_size_sct, num_fats,
+				fat_ofs_sct, rootdir_size_sct, num_fats,
 				ULL(data_sect), ULL(data_sect));
 			if (data_sect > volume_size_sect) { // subtraction overflowed
  too_small:
@@ -512,7 +512,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	//uint32_t max_clust_cnt
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
-	//unsigned reserved_sct
+	//unsigned fat_ofs_sct
 	//unsigned rootdir_size_sct
 	//unsigned num_fats
 	//unsigned fat_entry_nibbles // 3, 4 or 8
@@ -520,7 +520,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	arg_volume_label = bb_NO_NAME_11; //default
 	backup_boot_sct = 6; // match default of mkfs.fat 4.2
 	rootdir_ent_cnt = 0;
-	reserved_sct = 32; // match default of mkfs.fat 4.2
+	fat_ofs_sct = 32; // match default of mkfs.fat 4.2
 
 	opts = getopt32(argv, "^"
 		"s:ab:+cCf:F:h:Ii:l:m:n:r:R:+S:v"
@@ -530,7 +530,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		/*f*/&arg_num_fats,
 		/*F*/&arg_F, /*h*/NULL, /*i*/NULL, /*l*/NULL, /*m*/NULL,
 		/*n*/&arg_volume_label, /*r*/NULL,
-		/*R*/&reserved_sct,
+		/*R*/&fat_ofs_sct,
 		/*S*/&arg_sector_size
 	);
 	argv += optind;
@@ -596,11 +596,10 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	volume_size_bytes = get_volume_size_in_bytes(dev, argv[1], 1024,
-			/*minsize:*/ 4 * bytes_per_sect | /*extend:*/ 1
+			/*minsize:*/ 3 * bytes_per_sect | /*extend:*/ 1
 		);
 	volume_size_sect = volume_size_bytes / bytes_per_sect;
 	dbg("volume_size_sect:%llu", ULL(volume_size_sect));
-
 	//
 	// Find out or guess media parameters
 	//
@@ -698,12 +697,12 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			if (sect_per_track < 9)
 				sect_per_track = 9;
 			if (!(opts & OPT_R))
-				reserved_sct = 1;
+				fat_ofs_sct = 1;
 		}
 	}
 
-	if (reserved_sct < 1 || reserved_sct > 0xffff /* won't fit in header field */)
-		bb_error_msg_and_die("bad -R %u", reserved_sct);
+	if (fat_ofs_sct < 1 || fat_ofs_sct > 0xffff /* won't fit in header field */)
+		bb_error_msg_and_die("bad -R %u", fat_ofs_sct);
 
 	if (volume_size_sect > 0xFFFFFFFFu) {
 		// FAT32 can't store this (modulo sparsely supported DR-DOS extension).
@@ -795,9 +794,10 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		}
 
 		// Ok, we have to be FAT32. A few additional sanity checks...
-		if (reserved_sct < 2)
-			bb_error_msg_and_die("-R %u is invalid", reserved_sct);
-		if (backup_boot_sct >= reserved_sct - 1)
+//		if (fat_ofs_sct < 2)
+//			bb_error_msg_and_die("bad -R %u", fat_ofs_sct);
+//We do support -b0 -R1 for FAT32: we write 0 as its sector number in the superblock
+		if (backup_boot_sct != 0 && backup_boot_sct >= fat_ofs_sct - 1)
 			bb_error_msg_and_die("-b %u is too large", backup_boot_sct);
 		// We allow -b1 (will write the value to header) but treat it as 0.
 		// mkfs.fat 4.2 allows "-b N -R N+1" (meaning: backup of only bootsect,
@@ -843,7 +843,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	// Write filesystem image sequentially (no seeking)
 	//
 	{
-		unsigned bufsize = reserved_sct;
+		unsigned bufsize = fat_ofs_sct;
 		// (a | b) is poor man's max(a, b)
 		bufsize |= sect_per_clust;
 		bufsize |= rootdir_size_sct;
@@ -860,7 +860,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		STORE_LE(boot_blk->m_bytes_per_sect, bytes_per_sect);
 		boot_blk->m_sect_per_clust = sect_per_clust;
 		// cast is needed on big endian to suppress a warning
-		STORE_LE(boot_blk->m_reserved_sect, (uint16_t)reserved_sct);
+		STORE_LE(boot_blk->m_reserved_sect, (uint16_t)fat_ofs_sct);
 		boot_blk->m_fats = num_fats;
 		boot_blk->m_media_byte = media_byte;
 		STORE_LE(boot_blk->m_sect_per_track, sect_per_track);
@@ -900,7 +900,11 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		//STORE_LE(boot_blk->m_fat32_flags, 0);
 		//STORE_LE(boot_blk->m_fat32_version[2], 0,0);
 		STORE_BYTE_VALUE(boot_blk->m_fat32_root_cluster, 2);
-		STORE_BYTE_VALUE(boot_blk->m_fat32_info_sector, 1); // we use fixed info_sector_number = 1
+		// Normally fsinfo is sector 1, but with -R1 it does not exist ("sector 0")
+		// Linux kernel supports this, barely: treats 0 as 1,
+		// emits "Invalid FSINFO signature" warning
+		// after trying to interpret sector 1 (FAT first sector) as fsinfo.
+		STORE_BYTE_VALUE(boot_blk->m_fat32_info_sector, (fat_ofs_sct > 1));
 		STORE_LE(boot_blk->m_fat32_backup_boot, backup_boot_sct);
 		//boot_blk->m_fat32_boot_file filled with zeros
 		//STORE_LE(boot_blk->m_fat32_drive_number, 0); ???
@@ -922,7 +926,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 	}
 
 	// fill entire area up to start of FATs
-	xwrite(dev, buf, bytes_per_sect * reserved_sct);
+	xwrite(dev, buf, bytes_per_sect * fat_ofs_sct);
 
 	{ // file allocation tables
 		unsigned i, j;
@@ -1605,13 +1609,13 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	//uint32_t max_clust_cnt
 	//unsigned bytes_per_sect
 	//unsigned sect_per_clust
-	//unsigned reserved_sct
+	//unsigned fat_ofs_sct
 	//unsigned rootdir_size_sct
 	//unsigned num_fats
 	//unsigned fat_entry_nibbles
 
 	bytes_per_sect = SECTOR_SIZE; //TODO: support variable size
-	reserved_sct = XF_FAT_OFS_SCT; //TODO: rename this var to fat_ofs_sct?
+	fat_ofs_sct = XF_FAT_OFS_SCT;
 #if ENABLE_VFAT
 	num_fats = 1;
 	rootdir_size_sct = 0; // what are we, FAT12? NOPE!
