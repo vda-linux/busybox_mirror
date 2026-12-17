@@ -252,6 +252,8 @@ static const char wget_user_headers[] ALIGN1 =
 /* Globals */
 struct globals {
 	off_t content_len;        /* Content-length of the file */
+	// NB: content_len must be used _only_ if got_clen == 1
+	// (but can be spuriously updated even if !got_clen)
 	off_t beg_range;          /* Range at which continue begins */
 	off_t transferred;        /* Number of bytes transferred so far */
 	off_t reset_pos;          /* Where to seek to if server refuses to continue (usually 0) */
@@ -884,6 +886,11 @@ static FILE* prepare_ftp_session(FILE **dfpp, struct host_info *target, len_and_
 		if (G.content_len < 0 || errno) {
 			bb_error_msg_and_die("bad SIZE value '%s'", G.wget_buf + 4);
 		}
+		if (G.content_len <= G.beg_range) {
+			// The file on server is same (or smaller) size than our restart point
+			*dfpp = NULL;
+			return sfp;
+		}
 		G.got_clen = 1;
 	}
 
@@ -917,6 +924,7 @@ static FILE* prepare_ftp_session(FILE **dfpp, struct host_info *target, len_and_
 		sprintf(G.wget_buf, "REST %"OFF_FMT"u", G.beg_range);
 		if (ftpcmd(G.wget_buf, NULL, sfp) == 350)
 			G.content_len -= G.beg_range;
+			//this can go negative if !G.got_clen, but G.content_len is never used in this case
 		else
 			reset_beg_range_to_zero();
 	}
@@ -951,7 +959,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 			fprintf(stderr, "saving to '%s'\n", G.fname_out);
 	}
 
-	G.transferred = 0;
+	//G.transferred = 0; // already is
 	progress_meter(PROGRESS_START);
 
 	if (G.chunked)
@@ -989,7 +997,8 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 			rdsz = sizeof(G.wget_buf);
 			if (G.got_clen) {
 				if (G.content_len < (off_t)sizeof(G.wget_buf)) {
-					if ((int)G.content_len <= 0)
+					// < 0 can't happen, == 0 is possible (zero-length file on server)
+					if (G.content_len == 0)
 						break;
 					rdsz = (unsigned)G.content_len;
 				}
@@ -1003,6 +1012,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 					G.content_len -= n;
 					if (G.content_len == 0)
 						break;
+					// NB: the read size is chosen to make < 0 impossible here
 				}
 #if ENABLE_FEATURE_WGET_TIMEOUT
 				second_cnt = G.timeout_seconds;
@@ -1093,7 +1103,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 	G.got_clen = 1; /* makes it show 100% even for download of (formerly) unknown size */
 	progress_meter(PROGRESS_END);
  EOF_err:
-	if (G.content_len != 0) {
+	if (G.got_clen && G.content_len != 0) {
 		/* GNU wget says "DATE TIME (NN MB/s) - Connection closed at byte NNN. Retrying." */
 		bb_error_msg("connection closed at byte %llu", (unsigned long long)G.transferred);
 		return 1; /* "partial download" */
@@ -1440,7 +1450,7 @@ However, in real world it was observed that some web servers
 			if (key == KEY_content_length) {
 				G.content_len = BB_STRTOOFF(str, NULL, 10);
 				if (G.content_len < 0 || errno) {
-					bb_error_msg_and_die("content-length %s is garbage", str);
+					bb_error_msg_and_die("content-length '%s' is garbage", str);
 				}
 				G.got_clen = 1;
 				continue;
@@ -1488,6 +1498,8 @@ However, in real world it was observed that some web servers
 		 *  FTP session
 		 */
 		sfp = prepare_ftp_session(&dfp, &target, lsa);
+		// if dfp is NULL, the file is already fully downloaded:
+		// data connection was not even opened.
 	}
 #endif
 
@@ -1496,7 +1508,8 @@ However, in real world it was observed that some web servers
 	if (!(option_mask32 & WGET_OPT_SPIDER)) {
 		if (G.output_fd < 0)
 			G.output_fd = xopen(G.fname_out, G.o_flags);
-		if (retrieve_file_data(dfp) != 0) {
+		G.transferred = 0;
+		if (dfp && retrieve_file_data(dfp) != 0) {
 			/* Partial download */
 			if (G.tries == 0 || retry_cnt-- != 0) {
 				G.beg_range += G.transferred;
@@ -1522,7 +1535,8 @@ However, in real world it was observed that some web servers
 #if ENABLE_FEATURE_WGET_FTP
 	if (dfp != sfp) {
 		/* It's ftp. Close data connection properly */
-		fclose(dfp);
+		if (dfp)
+			fclose(dfp);
 		if (ftpcmd(NULL, NULL, sfp) != 226)
 			bb_error_msg_and_die("ftp error: %s", G.wget_buf);
 		/* ftpcmd("QUIT", NULL, sfp); - why bother? */
