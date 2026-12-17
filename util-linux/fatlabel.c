@@ -75,7 +75,7 @@ struct msdos_dir_entry {
 */
 struct msdos_volume_info { // (offsets are relative to start of boot sector)
 	uint8_t  drive_number;    // 040 BIOS drive number
-	uint8_t  reserved;        // 041 'unused'. Linux uses this for 0x01 'mounted now' bit, some WinNT too?
+	uint8_t  boot_flags;      // 041 WinNT: bits: 0:dirty, 1:I/O error (bad sector scan probably required)
 	uint8_t  ext_boot_sign;	  // 042 0x28 (40) if volume_id32 exists, 0x29 (41) if all three fields below exist (0x29 is 'standard' since DOS 4.0).
 	uint32_t volume_id32;     // 043 volume ID number
 	char     volume_label[11];// 047 volume label
@@ -91,31 +91,31 @@ struct msdos_volume_info { // (offsets are relative to start of boot sector)
 struct msdos_boot_sector {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
 	char     boot_jump_and_sys_id[3+8]; //000 short or near jump instruction
-	/*char   system_id[8];*/     // 003 usually formatting util's id: "MSDOSn.n", "MSWINn.n", "mkfs.fat", "mkdosfs\0" (ours).
+	/*char   system_id[8];*/        // 003 usually formatting util's id: "MSDOSn.n", "MSWINn.n", "mkfs.fat", "mkdosfs\0" (ours).
 	// "EXFAT   " and "NTFS    " are required signatures for those filesystems at this offset
-	uint16_t bytes_per_sect;     // 00b bytes per logical sector
-	uint8_t  sect_per_clust;     // 00d sectors/cluster
-	uint16_t reserved_sect;      // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
-	uint8_t  fats;               // 010 number of FATs
-	uint16_t dir_entries;        // 011 root directory entries
-	uint16_t volume_size_sect;   // 013 volume size in sectors
-	uint8_t  media_byte;         // 015 media code
-	uint16_t fat16_sect_per_fat; // 016 sectors/FAT, must be 0 for FAT32
-	uint16_t sect_per_track;     // 018 sectors per track
-	uint16_t heads;              // 01a number of heads
-	uint32_t hidden;             // 01c hidden sectors (sector offset of volume within physical disk)
-	uint32_t fat32_volume_size_sect; // 020 volume size in sectors (if volume_size_sect == 0)
-	uint32_t fat32_sect_per_fat; // 024 sectors/FAT
-	uint16_t fat32_flags;        // 028 bit 8: fat mirroring, low 4: active fat
-	uint8_t  fat32_version[2];   // 02a major, minor filesystem version (I see 0,0)
-	uint32_t fat32_root_cluster; // 02c first cluster in root directory
-	uint16_t fat32_info_sector;  // 030 filesystem info sector (usually 1)
-	uint16_t fat32_backup_boot;  // 032 backup boot sector (usually 6, 0: none)
-	uint8_t	 boot_file[12];      // 034 Boot file name (boot code may search root dir for this name)
-	struct msdos_volume_info vi; // 040
-	char     boot_code[0x200 - 0x5a - 2]; // 05a
+	uint16_t sector_size;           // 00b bytes per logical sector
+	uint8_t  sect_per_clust;        // 00d sectors/cluster
+	uint16_t reserved_sct;          // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
+	uint8_t  fats;                  // 010 number of FATs
+	uint16_t dir_entries;           // 011 root directory entries
+	uint16_t volume_size_sct16;     // 013 volume size in sectors
+	uint8_t  media_byte;            // 015 media code
+	uint16_t fat_size_sct16;        // 016 sectors/FAT, must be 0 for FAT32
+	uint16_t sect_per_track;        // 018 sectors per track
+	uint16_t heads;                 // 01a number of heads
+	uint32_t hidden_sct;            // 01c hidden sectors (sector offset of volume within physical disk)
+	uint32_t volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
+	uint32_t fat32_fat_size_sct32;  // 024 sectors/FAT
+	uint16_t fat32_flags;           // 028 bit 8: fat mirroring, low 4: active fat
+	uint8_t  fat32_version[2];      // 02a major, minor filesystem version (I see 0,0)
+	uint32_t fat32_root_cluster;    // 02c first cluster in root directory
+	uint16_t fat32_info_sector;     // 030 filesystem info sector (usually 1)
+	uint16_t fat32_backup_boot_sct; // 032 backup boot sector (usually 6, 0: none)
+	uint8_t	 fat32_boot_file[12];   // 034 Boot file name (boot code may search root dir for this name)
+	struct msdos_volume_info vi;    // 040
+	uint8_t  boot_code[0x1fe - 0x5a];//05a
 #define BOOT_SIGN 0xAA55
-	uint16_t boot_sign;          // 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes
+	uint16_t boot_sign;             // 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes
 } PACKED;
 
 // Microsoft's EFI FAT32 specification states that any FAT file system with
@@ -127,16 +127,20 @@ struct msdos_boot_sector {
 // The entries for cluster numbers 0 and 1 end at a byte boundary even
 // for FAT12, e.g., 0xF9FFFF for media descriptor 0xF9.
 //
-// In practice, FAT12/16 has to have nonzero fat16_sect_per_fat field.
+// In practice, FAT12/16 has to have nonzero fat_size_sct16 field.
 // (it never needs more than 16 bits for this value, unlike FAT32).
 // If it is zero, it is either not a FAT fs at all, or it is FAT32.
-// Unknown whether converse is true (can small FAT32 fs exist with
-// fat16_sect_per_fat field set to nonzero?).
+// Converse is also true: theoretically, a small FAT32 can set
+// fat_size_sct16 field to nonzero, but this would make Linux kernel
+// to think it's FAT12/16. Not a good idea.
 //
-// A better field for FAT32 discrimination is dir_entries.
+// A better field for FAT32 discrimination could be dir_entries.
 // By necessity, it has to be nonzero for FAT12/16 (you have to have
 // a non-empty root dir). It does not make sense for FAT32 whose root dir
 // is not fixed size, thus presumably always 0.
+// Some people experimented with extending FAT12/16 to have variable-sized
+// rootdir: set dir_entries=0, use it as a flag to use FAT[1] entry
+// as rootdir's starting cluster. Nice. Evidently did not get much traction.
 
 #define FAT_FSINFO_SIG1 0x41615252
 #define FAT_FSINFO_SIG2 0x61417272
@@ -173,17 +177,17 @@ struct bug_check {
 //   -h, --help          Print this message and terminate
 static int bad_fat32(const struct msdos_boot_sector *boot_blk)
 {
-	uint16_t bytes_per_sect16;
+	uint16_t sector_size16;
 
-	move_from_unaligned16(bytes_per_sect16, &boot_blk->bytes_per_sect);
+	sector_size16 = boot_blk->sector_size;
 	return ((uint8_t)(boot_blk->fats - 1) > 1 // 0 or >2
-	 || boot_blk->fat16_sect_per_fat != 0
+	 || boot_blk->fat_size_sct16 != 0
 	 || boot_blk->dir_entries != 0
 	 || boot_blk->vi.ext_boot_sign != 0x29 // can be 0x28 in valid FAT32, but then it has no volume_label[] at offset 0x47
-	 || bytes_per_sect16 != SWAP_LE16(SECTOR_SIZE)
+	 || sector_size16 != SWAP_LE16(SECTOR_SIZE)
 	 || boot_blk->fat32_info_sector != SWAP_LE16(0x0001)
 	//maybe? || boot_blk->fat32_root_cluster < 2
-	//WRONG: || boot_blk->fat32_backup_boot != SWAP_LE16(0x0006)
+	//WRONG: || boot_blk->fat32_backup_boot_sct != SWAP_LE16(0x0006)
 	//WRONG: || boot_blk->boot_sign != SWAP_LE16(BOOT_SIGN)
 	// ^^^^ non-bootable FAT32 partitions may well NOT have this signature.
 	// Linux does not check it on mount.
@@ -196,7 +200,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	char sector1[1 * SECTOR_SIZE];
 	char sector2[1 * SECTOR_SIZE];
 	struct msdos_boot_sector *boot_blk = (void*)sector1;
-	unsigned backup_boot_sect;
+	unsigned backup_boot_sct;
 	int fd;
 
 	getopt32(argv, "^" "\0" "-1?2"/* 1 or 2 arg2*/);
@@ -205,16 +209,16 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	fd = xopen(argv[0], argv[1] ? O_RDWR : O_RDONLY);
 
 	xread(fd, sector1, sizeof(sector1));
-	backup_boot_sect = FETCH_LE16(boot_blk->fat32_backup_boot);
+	backup_boot_sct = FETCH_LE16(boot_blk->fat32_backup_boot_sct);
 #if 0
 	fprintf(stderr,
 		"0x003: sys_id:'%.8s'\n"
-		"0x00b: bytes_per_sect: 0x%04x\n" // 0x200
+		"0x00b: sector_size: 0x%04x\n" // 0x200
 		"0x00d: sect_per_clust: 0x%02x\n"
 		"0x010: fats: 0x%02x\n" // 1 or 2
 		"0x011: dir_entries: 0x%04x\n" // always !0 for FAT12/16! Always 0 for FAT32?
 		"0x015: media_byte: 0x%02x\n" // 0xf8 for "hard disk"
-		"0x016: fat16_sect_per_fat: 0x%04x\n" // Always 0 for FAT32?
+		"0x016: fat_size_sct16: 0x%04x\n" // Always 0 for FAT32?
 		"0x028: fat32_flags: 0x%04x\n" // 0,0
 		"0x02a: fat32_version: 0x%02x,0x%02x\n" // 0,0
 		"0x030: fat32_info_sector: 0x%04x\n" // always 1?
@@ -226,19 +230,19 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		"0x052: fs_type: '%.8s'\n"
 		"0x1fe: boot_sign: 0x%02x,0x%02x\n" // 0x55,0xaa
 		, 3 + boot_blk->boot_jump_and_sys_id
-		, FETCH_LE16(boot_blk->bytes_per_sect) // FIXME: unaligned fetch
+		, FETCH_LE16(boot_blk->sector_size)
 		, boot_blk->sect_per_clust
 		, boot_blk->fats
-		, FETCH_LE16(boot_blk->dir_entries) // FIXME: unaligned fetch
+		, FETCH_LE16(boot_blk->dir_entries)
 		, boot_blk->media_byte
-		, FETCH_LE16(boot_blk->fat16_sect_per_fat)
+		, FETCH_LE16(boot_blk->fat_size_sct16)
 		, FETCH_LE16(boot_blk->fat32_flags)
 		, boot_blk->fat32_version[0], boot_blk->fat32_version[1]
 		, FETCH_LE16(boot_blk->fat32_info_sector)
-		, backup_boot_sect
-		, boot_blk->vi.reserved // Linux uses this for 0x01 "mounted now" bit, some WinNT too?
+		, backup_boot_sct
+		, boot_blk->vi.boot_flags
 		, boot_blk->vi.ext_boot_sign
-		, FETCH_LE32(boot_blk->vi.volume_id32) // FIXME: unaligned fetch
+		, FETCH_LE32(boot_blk->vi.volume_id32)
 		, boot_blk->vi.volume_label
 		, boot_blk->vi.fs_type
 		, ((uint8_t*)&boot_blk->boot_sign)[0]
@@ -248,18 +252,18 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	if (bad_fat32(boot_blk))
 		bb_error_msg_and_die("'%s' is not FAT32", argv[0]);
 
-	// backup_boot_sect can be 0 or 0xffff for 'disabled'.
+	// backup_boot_sct can be 0 or 0xffff for 'disabled'.
 	// 1 is almost certainly bogus (we require that fat32_info_sector is 1).
 	// Let's also not accept suspiciously large values.
-	if (backup_boot_sect > 1 && backup_boot_sect < 0x100) {
-		xlseek(fd, backup_boot_sect * SECTOR_SIZE, SEEK_SET);
+	if (backup_boot_sct > 1 && backup_boot_sct < 0x100) {
+		xlseek(fd, backup_boot_sct * SECTOR_SIZE, SEEK_SET);
 		xread(fd, sector2, sizeof(sector2));
-		if (boot_blk->vi.reserved == 1) // "mounted now"?
-			boot_blk->vi.reserved = 0;
+		if (boot_blk->vi.boot_flags == 1) // "mounted now"?
+			boot_blk->vi.boot_flags = 0;
 		if (memcmp(sector1, sector2, sizeof(sector1)) != 0)
-			bb_error_msg_and_die("'%s' backup sector %d mismatch", argv[0], backup_boot_sect);
+			bb_error_msg_and_die("'%s' backup sector %d mismatch", argv[0], backup_boot_sct);
 	} else {
-		backup_boot_sect = 0;
+		backup_boot_sct = 0;
 	}
 
 	if (argv[1]) {
@@ -268,8 +272,8 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		sprintf(boot_blk->vi.volume_label, "%-11.11s", argv[1]);
 		xlseek(fd, 0x047, SEEK_SET);
 		xwrite(fd, boot_blk->vi.volume_label, 11);
-		// Redundant if backup_boot_sect == 0, but no harm done:
-		xlseek(fd, 0x047 + backup_boot_sect * SECTOR_SIZE, SEEK_SET);
+		// Redundant if backup_boot_sct == 0, but no harm done:
+		xlseek(fd, 0x047 + backup_boot_sct * SECTOR_SIZE, SEEK_SET);
 		xwrite(fd, boot_blk->vi.volume_label, 11);
 	} else {
 		// Mimic dosfstools-4.2

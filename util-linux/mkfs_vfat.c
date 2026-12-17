@@ -190,9 +190,9 @@ struct msdos_boot_sector {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
 	char     m_boot_jump_and_sys_id[3+8]; // short or near jump instruction
 	//char   m_system_id[8];          // 003 name - can be used to special case partition manager volumes
-	uint16_t m_bytes_per_sect;        // 00b bytes per logical sector
-	uint8_t  m_sect_per_clust;        // 00d sectors/cluster
-	uint16_t m_reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
+	uint16_t m_sector_size;           // 00b bytes per logical sector
+	uint8_t  m_cluster_size_sct;      // 00d sectors/cluster
+	uint16_t m_reserved_sct;          // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
 	uint8_t  m_fats;                  // 010 number of FATs
 	uint16_t m_dir_entries;           // 011 root directory entries, must be 0 for FAT32
 	uint16_t m_volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
@@ -204,7 +204,7 @@ struct msdos_boot_sector {
 	uint32_t m_volume_size_sct32;     // 020 volume size in sectors (if volume_size_sct16 == 0)
 	// FAT32 inserts additional fields here - see below
 	uint8_t  m_drive_number;          // 024 BIOS drive number
-	uint8_t  m_boot_flags;            // 025
+	uint8_t  m_boot_flags;            // 025 WinNT: bits: 0:dirty, 1:I/O error (bad sector scan probably required)
 	uint8_t  m_ext_boot_sign;         // 026 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
 	uint32_t m_volume_id32;           // 027 volume serial number
 	char     m_volume_label[11];      // 02b volume label (exists if ext_boot_sign=0x29)
@@ -217,9 +217,9 @@ struct msdos_boot_sector32 {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
 	char     m_boot_jump_and_sys_id[3+8]; // short or near jump instruction
 	//char   m_system_id[8];          // 003 name - can be used to special case partition manager volumes
-	uint16_t m_bytes_per_sect;        // 00b bytes per logical sector
-	uint8_t  m_sect_per_clust;        // 00d sectors/cluster
-	uint16_t m_reserved_sect;         // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
+	uint16_t m_sector_size;           // 00b bytes per logical sector
+	uint8_t  m_cluster_size_sct;      // 00d sectors/cluster
+	uint16_t m_reserved_sct;          // 00e reserved sectors (sector offset of 1st FAT relative to volume start)
 	uint8_t  m_fats;                  // 010 number of FATs
 	uint16_t m_dir_entries;           // 011 root directory entries, must be 0 for FAT32
 	uint16_t m_volume_size_sct16;     // 013 volume size in sectors, must be 0 for FAT32
@@ -235,16 +235,16 @@ struct msdos_boot_sector32 {
 	uint8_t  m_fat32_version[2];      // 02a major, minor filesystem version (I see 0,0)
 	uint32_t m_fat32_root_cluster;    // 02c first cluster in root directory
 	uint16_t m_fat32_info_sector;     // 030 filesystem info sector (usually 1)
-	uint16_t m_fat32_backup_boot;     // 032 backup boot sector (usually 6, 0: none)
+	uint16_t m_fat32_backup_boot_sct; // 032 backup boot sector (usually 6, 0: none)
 	uint8_t	 m_fat32_boot_file[12];   // 034 Boot file name (boot code may search root dir for this name)
 	// end of FAT32-specific fields
 	uint8_t  m_fat32_drive_number;    // 040 BIOS drive number
-	uint8_t  m_fat32_boot_flags;      // 041
+	uint8_t  m_fat32_boot_flags;      // 041 WinNT: bits: 0:dirty, 1:I/O error (bad sector scan probably required)
 	uint8_t  m_fat32_ext_boot_sign;	  // 042 0x28 - DOS 3.4 EBPB; 0x29 - DOS 4.0 EBPB
 	uint32_t m_fat32_volume_id32;     // 043 volume serial number
 	char     m_fat32_volume_label[11];// 047 volume label (exists if ext_boot_sign=0x29)
 	char     m_fat32_fs_type[8];      // 052 typically "FATnn" (exists if ext_boot_sign=0x29)
-	char     m_boot_code[0x1fe - 0x5a];//05a
+	uint8_t  m_boot_code[0x1fe - 0x5a];//05a
 	uint16_t m_boot_sign;             // 1fe
 } PACKED;
 
@@ -814,7 +814,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			"%s has %u heads and %u sectors/track, bytes/sector:%u\n"
 			"media descriptor:%02x\n"
 			"total sectors:%u, clusters:%u, sectors/cluster:%u\n"
-			"FATs:2, sectors/FAT:%u\n"
+			"FATs:%u, sectors/FAT:%u\n"
 			"volumeID:%08x, label:'%s'\n",
 // Example output from mkfs.vfat -v -F32 -S4096 -C IMAGE $((1024*1024*1024*2))
 //mkfs.fat 4.2 (2021-01-31)
@@ -832,7 +832,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 			heads_8bit, sect_per_track, bytes_per_sect,
 			(unsigned)media_byte,
 			(unsigned)volume_size_sect32, (unsigned)cluster_cnt32, sect_per_clust,
-			sect_per_fat,
+			num_fats, sect_per_fat,
 			(unsigned)volume_id, volume_label11
 		);
 		//fprintf(stderr,
@@ -859,10 +859,10 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 		//strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x58\x90" "mkdosfs");
 		strcpy(boot_blk->m_boot_jump_and_sys_id, "\xeb\x76\x90" "mkdosfs");
-		STORE_LE(boot_blk->m_bytes_per_sect, bytes_per_sect);
-		boot_blk->m_sect_per_clust = sect_per_clust;
+		STORE_LE(boot_blk->m_sector_size, bytes_per_sect);
+		boot_blk->m_cluster_size_sct = sect_per_clust;
 		// cast is needed on big endian to suppress a warning
-		STORE_LE(boot_blk->m_reserved_sect, (uint16_t)fat_ofs_sct);
+		STORE_LE(boot_blk->m_reserved_sct, (uint16_t)fat_ofs_sct);
 		boot_blk->m_fats = num_fats;
 		boot_blk->m_media_byte = media_byte;
 		STORE_LE(boot_blk->m_sect_per_track, sect_per_track);
@@ -907,7 +907,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 		// emits "Invalid FSINFO signature" warning
 		// after trying to interpret sector 1 (FAT first sector) as fsinfo.
 		STORE_BYTE_VALUE(boot_blk->m_fat32_info_sector, (fat_ofs_sct > 1));
-		STORE_LE(boot_blk->m_fat32_backup_boot, backup_boot_sct);
+		STORE_LE(boot_blk->m_fat32_backup_boot_sct, backup_boot_sct);
 		//boot_blk->m_fat32_boot_file filled with zeros
 		//STORE_LE(boot_blk->m_fat32_drive_number, 0); ???
 		//STORE_LE(boot_blk->m_fat32_boot_flags, 0);
@@ -1015,7 +1015,7 @@ int mkfs_vfat_main(int argc UNUSED_PARAM, char **argv)
 
 		volume_size_blocks = (volume_size_bytes >> BLOCK_SIZE_BITS);
 		// N.B. the two following vars are in hard sectors, i.e. SECTOR_SIZE byte sectors!
-		start_data_sector = (reserved_sect + num_fats * sect_per_fat) * (bytes_per_sect / SECTOR_SIZE);
+		start_data_sector = (reserved_sct + num_fats * sect_per_fat) * (bytes_per_sect / SECTOR_SIZE);
 		start_data_block = (start_data_sector + SECTORS_PER_BLOCK - 1) / SECTORS_PER_BLOCK;
 
 		bb_error_msg("searching for bad blocks");

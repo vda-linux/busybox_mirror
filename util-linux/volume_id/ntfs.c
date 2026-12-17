@@ -29,21 +29,21 @@
 struct ntfs_super_block {
 	uint8_t		jump[3];   // The beginning has a few fields "inherited" from FAT:
 	uint8_t		oem_id[8];                      // 003 "NTFS    "
-	uint16_t	bytes_per_sector;               // 00b bytes per logical sector
-	uint8_t		sectors_per_cluster;            // 00d sectors/cluster. If > 0x80, value is 1 << (-byte_value)
+	uint16_t	sector_size;                    // 00b bytes per logical sector
+	uint8_t		cluster_size_sct;               // 00d sectors/cluster. If > 0x80, value is 1 << (-byte_value)
 	// Windows 10 v.1709 and Windows Server 2019 support clusters up to 2MB, these can have sectors_per_cluster > 0x80: 2MB cluster with 512-byte sectors is 1<<12 sectors, byte needs to be -12 = 0xf4
-	uint16_t	reserved_sectors;               // 00e unused, 0
+	uint16_t	reserved_sct;                   // 00e unused, 0
 	uint8_t		fats;                           // 010 unused, 0
 	uint16_t	root_entries;                   // 011 unused, 0
 	uint16_t	sectors;                        // 013 unused, 0
-	uint8_t		media_type;                     // 015 media code
-	uint16_t	sectors_per_fat;                // 016 unused, 0
+	uint8_t		media_byte;                     // 015 media code
+	uint16_t	fat_size_sct16;                 // 016 unused, 0
 	uint16_t	sectors_per_track;              // 018 sectors per track
 	uint16_t	heads;                          // 01a number of heads
-	uint32_t	hidden_sectors;                 // 01c hidden sectors (sector offset of volume within physical disk)
-	uint32_t	large_sectors;                  // 020 unused, 0 <--- FAT-like fields end here
+	uint32_t	hidden_sct;                     // 01c hidden sectors (sector offset of volume within physical disk)
+	uint32_t	volume_size_sct32;              // 020 unused, 0 <--- FAT-like fields end here
 	uint32_t	unused;                         // 024
-	uint64_t	number_of_sectors;              // 028
+	uint64_t	volume_size_sct64;              // 028
 	uint64_t	mft_cluster_location;           // 030
 	uint64_t	mft_mirror_cluster_location;    // 038
 	int8_t		cluster_per_mft_record;         // 040 if < 0x80, value in clusters, else value is in bytes and = 1 << (-byte_value)
@@ -129,10 +129,10 @@ int FAST_FUNC volume_id_probe_ntfs(struct volume_id *id /*,uint64_t off*/)
 		return -1;
 
 	// Calculate and validate some parameters
-	sector_size = le16_to_cpu(ns->bytes_per_sector);
+	sector_size = le16_to_cpu(ns->sector_size);
 	if (!good_blocksize_512(sector_size))
 		return -1; // too small, or not power-of-2
-	n = ns->sectors_per_cluster;
+	n = ns->cluster_size_sct;
 	if (n > 0x80) { // (yes, >, not >=)
 		n = -(int8_t)n;
 		if (n >= 16) // sanity check
