@@ -21,25 +21,28 @@ int FAST_FUNC parse_datestr(const char *date_str, struct tm *ptm)
  * but if we've linked it we might as well use it for everything.
  */
 	static const char fmt_str[] ALIGN1 =
-		"%R" "\0"               /* HH:MM */
-		"%T" "\0"               /* HH:MM:SS */
-		"%m.%d-%R" "\0"         /* mm.dd-HH:MM */
-		"%m.%d-%T" "\0"         /* mm.dd-HH:MM:SS */
-		"%Y.%m.%d-%R" "\0"      /* yyyy.mm.dd-HH:MM */
-		"%Y.%m.%d-%T" "\0"      /* yyyy.mm.dd-HH:MM:SS */
-		"%b %d %T %Y" "\0"      /* month_name d HH:MM:SS YYYY */
-		"%Y-%m-%d %R" "\0"      /* yyyy-mm-dd HH:MM */
-		"%Y-%m-%d %T" "\0"      /* yyyy-mm-dd HH:MM:SS */
+		"%R" "\0"               /* 0: HH:MM */
+		"%T" "\0"               /* 1: HH:MM:SS */
+		"%m.%d-%R" "\0"         /* 2: mm.dd-HH:MM */
+		"%m.%d-%T" "\0"         /* 3: mm.dd-HH:MM:SS */
+		"%Y.%m.%d-%R" "\0"      /* 4: yyyy.mm.dd-HH:MM */
+		"%Y.%m.%d-%T" "\0"      /* 5: yyyy.mm.dd-HH:MM:SS */
+		"%b %d %T %Y" "\0"      /* 6: month_name d HH:MM:SS YYYY */
+		"%Y-%m-%d %R" "\0"      /* 7: yyyy-mm-dd HH:MM */
+		"%Y-%m-%d %T" "\0"      /* 8: yyyy-mm-dd HH:MM:SS */
 # if ENABLE_FEATURE_TIMEZONE
-		"%Y-%m-%d %R %z" "\0"   /* yyyy-mm-dd HH:MM TZ */
-		"%Y-%m-%d %T %z" "\0"   /* yyyy-mm-dd HH:MM:SS TZ */
+		"%Y-%m-%d %R %z" "\0"   /* 9: yyyy-mm-dd HH:MM TZ */
+		"%Y-%m-%d %T %z" "\0"   /* 10: yyyy-mm-dd HH:MM:SS TZ */
+		"%Y-%m-%dT%TZ" "\0"     /* 11: yyyy-mm-ddTHH:MM:SSZ, RFC 3339 in UTC */
+		"%b %d %T %Y GMT" "\0"  /* 12: month_name d HH:MM:SS YYYY GMT, as openssl -enddate */
 # endif
-		"%Y-%m-%d %H" "\0"      /* yyyy-mm-dd HH */
-		"%Y-%m-%d" "\0"         /* yyyy-mm-dd */
+		"%Y-%m-%d %H" "\0"      /* 13: yyyy-mm-dd HH */
+		"%Y-%m-%d" "\0"         /* 14: yyyy-mm-dd */
 		/* extra NUL */;
 	struct tm save;
 	const char *fmt;
 	char *endp;
+	IF_FEATURE_TIMEZONE(int pos = 0;)
 
 	save = *ptm;
 	fmt = fmt_str;
@@ -47,14 +50,18 @@ int FAST_FUNC parse_datestr(const char *date_str, struct tm *ptm)
 		endp = strptime(date_str, fmt, ptm);
 		if (endp && *endp == '\0') {
 # if ENABLE_FEATURE_TIMEZONE
-			if (strchr(fmt, 'z')) {
-				/* we have timezone offset: obtain Unix time_t */
-				ptm->tm_sec -= ptm->tm_gmtoff;
-				ptm->tm_isdst = 0;
+			if (pos >= 9 && pos <= 12) {
+				if (pos <= 10) {
+					/* %z: input string had specified timezone offset: apply it (go to GMT) */
+					ptm->tm_sec -= ptm->tm_gmtoff;
+					ptm->tm_isdst = 0;
+				} /* else: Z/GMT format: input is in GMT */
+				/* Now ptm is in GMT, but the result should be local */
+				/* convert to Unix time_t */
 				t = timegm(ptm);
 				if (t == (time_t)-1)
 					break;
-				/* convert Unix time_t to struct tm in user's locale */
+				/* convert Unix time_t to struct tm in user's timezone */
 				goto localise;
 			}
 # endif
@@ -64,6 +71,7 @@ int FAST_FUNC parse_datestr(const char *date_str, struct tm *ptm)
 		while (*++fmt)
 			continue;
 		++fmt;
+		IF_FEATURE_TIMEZONE(pos++;)
 	}
 #else
 	const char *last_colon = strrchr(date_str, ':');
