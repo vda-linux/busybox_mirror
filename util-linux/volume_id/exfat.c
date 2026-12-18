@@ -67,7 +67,7 @@ struct exfat_super_block {
 	uint8_t  percent_used;          // 070 0xff for "unknown percentage". excluded from checksumming.
 	uint8_t  unused[7];             // 071
 	uint8_t  boot_code[510 - 0x78]; // 078
-	uint16_t boot_sign;             // 1FE
+	uint16_t boot_sign;             // 1FE 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes
 } PACKED;
 
 // Maximum total clusters: 0xFFFFFFF5.

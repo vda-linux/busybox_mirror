@@ -211,7 +211,7 @@ struct msdos_boot_sector {
 	char     m_fs_type[8];            // 036 typically "FATnn" (exists if ext_boot_sign=0x29)
 	uint8_t  m_boot_code[0x1fe - 0x3e];//03e
 #define BOOT_SIGN 0xAA55
-	uint16_t m_boot_sign;             // 1fe
+	uint16_t m_boot_sign;             // 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes
 } PACKED;
 struct msdos_boot_sector32 {
 	// We use strcpy to fill both, and gcc-4.4.x complains if they are separate
@@ -245,7 +245,7 @@ struct msdos_boot_sector32 {
 	char     m_fat32_volume_label[11];// 047 volume label (exists if ext_boot_sign=0x29)
 	char     m_fat32_fs_type[8];      // 052 typically "FATnn" (exists if ext_boot_sign=0x29)
 	uint8_t  m_boot_code[0x1fe - 0x5a];//05a
-	uint16_t m_boot_sign;             // 1fe
+	uint16_t m_boot_sign;             // 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes
 } PACKED;
 
 #define FAT_FSINFO_SIG1 0x41615252

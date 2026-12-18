@@ -50,7 +50,7 @@
 
 struct vfat_super_block {
 	uint8_t		boot_jump[3];
-	uint8_t		sysid[8];            /* 003 name - can be used to special case partition manager volumes */
+	uint8_t		system_id[8];        /* 003 name - can be used to special case partition manager volumes */
 	uint16_t	sector_size;         /* 00b bytes per logical sector */
 	uint8_t		cluster_size_sct;    /* 00d sectors/cluster */
 	uint16_t	reserved_sct;        /* 00e reserved sectors (sector offset of 1st FAT relative to volume start) */
@@ -72,7 +72,7 @@ struct vfat_super_block {
 			uint8_t		volume_label[11];       /* 02b volume label (exists if ext_boot_sign=0x29) */
 			uint8_t		fs_type[8];             /* 036 typically "FATnn" (exists if ext_boot_sign=0x29) */
 			uint8_t		boot_code[0x1fe - 0x3e];/* 03e */
-			uint16_t	boot_sign;
+			uint16_t	boot_sign;              /* 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes */
 		} PACKED fat;
 		struct fat32_super_block {
 			uint32_t	fat_size_sct32;         /* 024 sectors/FAT */
@@ -95,7 +95,7 @@ struct vfat_super_block {
 // instead. In this case, the OEM label at sector offset 0x003 may be retrieved
 // as new-style file system type instead."
 			uint8_t		boot_code[0x1fe - 0x5a];/* 05a */
-			uint16_t	boot_sign;
+			uint16_t	boot_sign;              /* 1fe 55,aa here means "bootable". Offset is the same even for sectors > 512 bytes */
 		} PACKED fat32;
 	} PACKED type;
 } PACKED;
@@ -176,7 +176,7 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 	/* believe only that it is FAT, don't trust the version -
 	 * the cluster count will tell us
 	 */
-	if (memcmp(vs->sysid, "NTFS", 4) == 0)
+	if (memcmp(vs->system_id, "NTFS", 4) == 0)
 		return -1;
 	if (memcmp(vs->type.fat32.fs_type, "MSWIN", 5) == 0)
 		goto valid;

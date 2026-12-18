@@ -733,6 +733,9 @@ uoff_t FAST_FUNC get_volume_size_in_bytes(int fd,
 		unsigned override_units,
 		unsigned minsize_extend);
 
+int FAST_FUNC good_blocksize_512(unsigned blksz);
+int FAST_FUNC good_blocksize_512_to_4k(unsigned blksz);
+
 void xpipe(int *filedes) FAST_FUNC;
 /* In this form code with pipes is much more readable */
 struct fd_pair { int rd; int wr; };

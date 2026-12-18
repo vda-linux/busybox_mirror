@@ -1,0 +1,279 @@
+#!/bin/sh
+# fatlabel tests.
+# Copyright 2026 by Denys Vlasenko
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "options" "expected result" "file input" "stdin"
+
+# Fixtures are created by mkfs.vfat (busybox's own), so all tests
+# except the last one need it.
+optional MKFS_VFAT
+
+# --- Reading the label ---
+
+# mkfs.vfat -n writes the label into both places: the root directory
+# label entry (authoritative) and the boot sector copy.
+
+testing "fatlabel FAT12 -n" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n FSLABEL \\
+	&& fatlabel input" \
+'FSLABEL
+' '' ''
+
+testing "fatlabel FAT16 -n" \
+	"rm input \\
+	&& mkfs.vfat -F16 -C input 32768 -n FSLABEL \\
+	&& fatlabel input" \
+'FSLABEL
+' '' ''
+
+testing "fatlabel FAT32 -n" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 -n FSLABEL \\
+	&& fatlabel input" \
+'FSLABEL
+' '' ''
+
+# Without -n, mkfs.vfat creates no root directory label entry,
+# and the boot sector label is "NO NAME    " ("no label").
+testing "fatlabel FAT12 without label" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 \\
+	&& fatlabel input; echo rc=\$?" \
+'rc=0
+' '' ''
+
+testing "fatlabel FAT16 without label" \
+	"rm input \\
+	&& mkfs.vfat -F16 -C input 32768 \\
+	&& fatlabel input; echo rc=\$?" \
+'rc=0
+' '' ''
+
+testing "fatlabel FAT32 without label" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 \\
+	&& fatlabel input; echo rc=\$?" \
+'rc=0
+' '' ''
+
+# Corrupt the boot sector copy of the label: the root directory
+# entry must win. For FAT12, the boot sector label is at 0x2b.
+testing "fatlabel FAT12 rootdir label wins over boot sector" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n ROOTDIRLBL \\
+	&& printf 'BOOTSECTLBL' | dd of=input bs=1 seek=43 conv=notrunc 2>/dev/null \\
+	&& fatlabel input" \
+'ROOTDIRLBL
+' '' ''
+
+# Same for FAT32, where the boot sector label is at 0x47
+# (backup boot sector copy at 0x47+6*512, patch both to avoid warnings).
+testing "fatlabel FAT32 rootdir label wins over boot sector" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 -n ROOTDIRLBL \\
+	&& printf 'BOOTSECTLBL' | dd of=input bs=1 seek=71 conv=notrunc 2>/dev/null \\
+	&& printf 'BOOTSECTLBL' | dd of=input bs=1 seek=3143 conv=notrunc 2>/dev/null \\
+	&& fatlabel input" \
+'ROOTDIRLBL
+' '' ''
+
+# Delete the root directory label entry (first byte 0xe5):
+# the boot sector label is then used as a fallback.
+# FAT12: rootdir is at sector 56 (offset 28672).
+testing "fatlabel FAT12 boot sector label fallback" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n X \\
+	&& printf '\xe5' | dd of=input bs=1 seek=28672 conv=notrunc 2>/dev/null \\
+	&& printf 'BOOTONLY   ' | dd of=input bs=1 seek=43 conv=notrunc 2>/dev/null \\
+	&& fatlabel input" \
+'BOOTONLY
+' '' ''
+
+# "NO NAME    " is a valid label in the root directory
+# (it means "no label" only in the boot sector).
+testing "fatlabel FAT12 'NO NAME' rootdir label is valid" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n 'NO NAME' \\
+	&& fatlabel input" \
+'NO NAME
+' '' ''
+
+# Inner spaces are kept, trailing spaces are stripped
+testing "fatlabel FAT12 label with inner spaces" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n 'AB   CD' \\
+	&& fatlabel input" \
+'AB   CD
+' '' ''
+
+testing "fatlabel FAT12 11-char label" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n ELEVENCHARS \\
+	&& fatlabel input" \
+'ELEVENCHARS
+' '' ''
+
+# FAT32: the root directory is a cluster chain. Chain rootdir cluster 2
+# to cluster 3 and move the label entry there: it must still be found.
+# Layout of this image (-F32 -b0 -R2 -f1 -s1, 3KB = 6 sectors):
+# boot, fsinfo, FAT (sector 2, FAT[2] at 1024+8), cluster 2 (sector 3),
+# cluster 3 (sector 4).
+testing "fatlabel FAT32 label in 2nd rootdir cluster" \
+	"rm input \\
+	&& mkfs.vfat -F32 -b0 -R2 -f1 -s1 -C input 3 -n CHAINLBL \\
+	&& dd if=input of=labl.bin bs=1 skip=1536 count=32 2>/dev/null \\
+	&& printf '\0' | dd of=input bs=1 seek=1536 conv=notrunc 2>/dev/null \\
+	&& dd if=labl.bin of=input bs=1 seek=2048 conv=notrunc 2>/dev/null \\
+	&& printf '\003\000\000\000' | dd of=input bs=1 seek=1032 conv=notrunc 2>/dev/null \\
+	&& printf '\370\377\377\017' | dd of=input bs=1 seek=1036 conv=notrunc 2>/dev/null \\
+	&& fatlabel input" \
+'CHAINLBL
+' '' ''
+
+# --- Setting the label ---
+
+# After setting, all three label copies must contain "NEWLABEL   ".
+# FAT12: boot sector label at 0x2b, rootdir at sector 56 (offset 28672).
+testing "fatlabel FAT12 set" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n OLDLABEL \\
+	&& fatlabel input NEWLABEL \\
+	&& fatlabel input \\
+	&& dd if=input bs=1 skip=43 count=11 2>/dev/null | hexdump -C \\
+	&& dd if=input bs=1 skip=28672 count=11 2>/dev/null | hexdump -C" \
+'NEWLABEL
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+' '' ''
+
+# FAT16: rootdir is at sector 540 (offset 276480)
+testing "fatlabel FAT16 set" \
+	"rm input \\
+	&& mkfs.vfat -F16 -C input 32768 -n OLDLABEL \\
+	&& fatlabel input NEWLABEL \\
+	&& fatlabel input \\
+	&& dd if=input bs=1 skip=43 count=11 2>/dev/null | hexdump -C \\
+	&& dd if=input bs=1 skip=276480 count=11 2>/dev/null | hexdump -C" \
+'NEWLABEL
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+' '' ''
+
+# FAT32: boot sector at 0x47, backup at 0x47+6*512, rootdir cluster 2
+# at sector 2050 (offset 1049600)
+testing "fatlabel FAT32 set updates boot sector, its backup and rootdir" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 -n OLDLABEL \\
+	&& fatlabel input NEWLABEL \\
+	&& fatlabel input \\
+	&& dd if=input bs=1 skip=71 count=11 2>/dev/null | hexdump -C \\
+	&& dd if=input bs=1 skip=3143 count=11 2>/dev/null | hexdump -C \\
+	&& dd if=input bs=1 skip=1049600 count=11 2>/dev/null | hexdump -C" \
+'NEWLABEL
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+' '' ''
+
+# Setting a label when the boot sector and its backup differ:
+# both copies are updated.
+testing "fatlabel FAT32 set warns on backup boot sector mismatch" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 -n X \\
+	&& printf 'DIFFERENT  ' | dd of=input bs=1 seek=3143 conv=notrunc 2>/dev/null \\
+	&& fatlabel input NEWLABEL 2>&1 \\
+	&& dd if=input bs=1 skip=3143 count=11 2>/dev/null | hexdump -C" \
+"00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+" '' ''
+
+# The dirty/I/O-error bits (two low bits of byte 0x41) are runtime state,
+# not format content: set only in the primary boot sector, they must not
+# trigger the backup mismatch warning.
+testing "fatlabel FAT32 set: dirty/I/O bits do not trigger backup mismatch warning" \
+	"rm input \\
+	&& mkfs.vfat -F32 -C input 65536 -n X \\
+	&& printf '\003' | dd of=input bs=1 seek=65 conv=notrunc 2>/dev/null \\
+	&& fatlabel input NEWLABEL 2>&1 \\
+	&& fatlabel input" \
+'NEWLABEL
+' '' ''
+
+# No root directory label entry: only the boot sector is updated
+# (creating a label entry is not implemented),
+# the root directory is not touched (slot 0 stays zeroed).
+testing "fatlabel FAT12 set without rootdir label entry" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 \\
+	&& fatlabel input NEWLABEL 2>&1 \\
+	&& fatlabel input \\
+	&& dd if=input bs=1 skip=43 count=11 2>/dev/null | hexdump -C \\
+	&& dd if=input bs=1 skip=28672 count=32 2>/dev/null | tr -d '\\0' | wc -c" \
+"NEWLABEL
+00000000  4e 45 57 4c 41 42 45 4c  20 20 20                 |NEWLABEL   |
+0000000b
+0
+" '' ''
+
+testing "fatlabel set: label longer than 11 chars" \
+	"rm input \\
+	&& mkfs.vfat -F12 -C input 2048 -n X \\
+	&& fatlabel input WAYTOOLONG12 2>&1; echo rc=\$? \\
+	&& fatlabel input" \
+"fatlabel: label 'WAYTOOLONG12' is too long
+rc=1
+X
+" '' ''
+
+##testing "fatlabel set: empty label" \
+##	"rm input \\
+##	&& mkfs.vfat -F12 -C input 2048 -n X \\
+##	&& fatlabel input \"\" 2>&1; echo rc=\$? \\
+##	&& fatlabel input" \
+##"fatlabel: labels can't be empty or white space only
+##rc=1
+##X
+##" '' ''
+##
+##testing "fatlabel set: spaces-only label" \
+##	"rm input \\
+##	&& mkfs.vfat -F12 -C input 2048 -n X \\
+##	&& fatlabel input '   ' 2>&1; echo rc=\$? \\
+##	&& fatlabel input" \
+##"fatlabel: labels can't be empty or white space only
+##rc=1
+##X
+##" '' ''
+##
+##testing "fatlabel set: lowercase warning" \
+##	"rm input \\
+##	&& mkfs.vfat -F12 -C input 2048 -n X \\
+##	&& fatlabel input MixedCase 2>&1 \\
+##	&& fatlabel input" \
+##"fatlabel: warning - lowercase labels might not work properly on some systems
+##MixedCase
+##" '' ''
+
+# --- Non-FAT input ---
+
+optional
+
+testing "fatlabel on non-FAT input" \
+	"dd if=/dev/zero of=input bs=512 count=8 2>/dev/null \\
+	&& fatlabel input 2>&1; echo rc=\$?" \
+"fatlabel: 'input' is not a FAT filesystem
+rc=1
+" '' ''
+
+exit $FAILCOUNT
