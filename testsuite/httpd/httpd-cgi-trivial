@@ -1,0 +1,72 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_HTTPD_CGI
+
+# CGI smoke test: GET and a well-formed POST (body length == Content-Length)
+# must both work.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p http/cgi-bin
+cat >http/cgi-bin/echo.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+data=$(cat)
+echo "LEN=${#data}"
+echo "DATA=<$data>"
+EOF
+chmod +x http/cgi-bin/echo.cgi
+
+httpd -f -v -h http -p local:httpd.socket >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+
+# Test 1: GET of a CGI, no request body
+printf 'GET /cgi-bin/echo.cgi HTTP/1.1\r\nHost: x\r\n\r\n' | nc local:http/httpd.socket >GET.log
+# NB: CGI's "echo" lines end in bare \n (httpd relays them verbatim)
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nLEN=0\nDATA=<>\n' >GET.expected
+if ! cmp -s GET.expected GET.log; then
+	echo "--- expected:"; od -c GET.expected
+	echo "--- got:";      od -c GET.log
+	die "FAIL: GET response differs"
+fi
+
+# Test 2: POST, body length exactly as Content-Length says
+printf 'POST /cgi-bin/echo.cgi HTTP/1.1\r\nHost: x\r\nContent-Length: 26\r\n\r\nABCDEFGHIJKLMNOPQRSTUVWXYZ' \
+	| nc local:http/httpd.socket >POST.log
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nLEN=26\nDATA=<ABCDEFGHIJKLMNOPQRSTUVWXYZ>\n' >POST.expected
+if ! cmp -s POST.expected POST.log; then
+	echo "--- expected:"; od -c POST.expected
+	echo "--- got:";      od -c POST.log
+	die "FAIL: POST response differs"
+fi
+
+echo "PASS: ${0##*/}"
+
+kill "$HPID" 2>/dev/null
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true

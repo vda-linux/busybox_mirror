@@ -1437,16 +1437,16 @@ static NOINLINE void cgi_io_loop_and_exit(int fromCgi_rd, int toCgi_wr)
 	/* iobuf is used for CGI -> network data,
 	 * hdr_buf is for network -> CGI data (POSTDATA) */
 
-	// We inconsistently handle a case when more POSTDATA from network
-	// is coming than we expected. We may give *some part* of that
-	// extra data to CGI.
-
 	/* We often have the start of POSTDATA buffered in hdr_buf already
-	 * by the header lines reading logic */
-	//if (hdr_cnt > G.POST_len) {
-	//	/* We got more POSTDATA from network than we expected */
-	//	hdr_cnt = G.POST_len;
-	//}
+	 * by the header lines reading logic.
+	 * Never hand more bytes to CGI than the peer announced:
+	 * bytes past Content-Length (e.g. a pipelined next request)
+	 * must not reach the CGI, they are discarded with the connection
+	 * (httpd serves one request per connection). */
+	if (hdr_cnt > G.POST_len) {
+		/* We got more POSTDATA from network than we expected */
+		hdr_cnt = G.POST_len;
+	}
 	G.POST_len -= hdr_cnt;
 	//bb_error_msg("G.POST_len:%d", G.POST_len);
 
@@ -1543,15 +1543,18 @@ static NOINLINE void cgi_io_loop_and_exit(int fromCgi_rd, int toCgi_wr)
 		if (pfd[0].revents) {
 			/* G.POST_len > 0 && hdr_cnt == 0 here */
 			/* We expect data, prev data portion is eaten by CGI
-			 * and there *is* POSTDATA to read from the peer
+			 * and there *is* POSTDATA to read from the peer.
+			 * Read at most the remaining announced amount:
+			 * a peer writing more than Content-Length bytes
+			 * (e.g. pipelining a next request behind the body)
+			 * must not get those bytes forwarded to the CGI.
 			 */
-			//count = G.POST_len > (int)sizeof_hdr_buf ? (int)sizeof_hdr_buf : G.POST_len;
-			//count = safe_read(STDIN_FILENO, hdr_buf, count);
-			count = safe_read(STDIN_FILENO, hdr_buf, sizeof_hdr_buf);
+			count = G.POST_len > (int)sizeof_hdr_buf ? (int)sizeof_hdr_buf : G.POST_len;
+			count = safe_read(STDIN_FILENO, hdr_buf, count);
 			if (count > 0) {
 				hdr_cnt = count;
 				hdr_ptr = hdr_buf;
-				G.POST_len -= count; /* can go negative (peer wrote more than expected POSTDATA) */
+				G.POST_len -= count;
 			} else {
 				/* no more POST data can be read */
 				G.POST_len = 0;

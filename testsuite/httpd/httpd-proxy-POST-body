@@ -1,0 +1,127 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_HTTPD_PROXY
+
+# Proxy body-integrity smoke test
+# a proxied POST's body must arrive at the backend
+# complete and byte-exact, and the client must get the backend's
+# response. Backend is an independent python3 listener which logs the
+# exact raw bytes it received.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+command -v python3 >/dev/null || die "No python3 (backend oracle)"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+cat >backend.py <<'EOF'
+import socket, os, sys
+path, logpath = sys.argv[1], sys.argv[2]
+idle = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+try: os.unlink(path)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path); srv.listen(4); srv.settimeout(30)
+# Handle ONE connection (all test traffic arrives on it), then exit:
+# simpler and more deterministic than an accept() loop.
+conn, _ = srv.accept()
+conn.settimeout(idle)
+log = open(logpath, "wb")
+def logb(b):
+	if b: log.write(b); log.flush()
+f = conn.makefile("rb")
+nreq = 0
+try:
+	while True:
+		line = f.readline()        # raises socket.timeout when idle
+		if not line: break         # EOF
+		logb(line)
+		clen = 0
+		while True:
+			h = f.readline()
+			if not h: break
+			logb(h)
+			if h in (b"\r\n", b"\n"): break
+			if h.lower().startswith(b"content-length:"):
+				clen = int(h.split(b":", 1)[1].strip())
+		if not h: break
+		body = b""
+		while len(body) < clen:
+			chunk = f.read(clen - len(body))
+			if not chunk: break
+			body += chunk
+		logb(body)
+		nreq += 1
+		conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Req: "
+			+ str(nreq).encode() + b"\r\n\r\nreq-" + str(nreq).encode())
+except socket.timeout:
+	pass
+finally:
+	# close the file explicitly: conn.close() alone does not close
+	# the fd while the makefile object still references it
+	try: f.close()
+	except OSError: pass
+	conn.close()
+	log.close()
+EOF
+
+# "local:back.sock" is relative to httpd's home dir (-h http);
+# so is -c (see httpd-proxy-get).
+mkdir http
+printf 'P:/prox/:local:back.sock/backend\n' >http/httpd.conf
+httpd -f -v -h http -p local:httpd.socket -c httpd.conf >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null; kill $BPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+python3 backend.py http/back.sock BACKEND.log 1.0 &
+BPID=$!
+sleep 0.3
+test -S http/back.sock || die "No http/back.sock??"
+
+printf 'POST /prox/up HTTP/1.1\r\nHost: x\r\nContent-Length: 26\r\n\r\nABCDEFGHIJKLMNOPQRSTUVWXYZ' \
+	| nc local:http/httpd.socket >RESPONSE.log
+
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Req: 1\r\n\r\nreq-1' >RESPONSE.expected
+if ! cmp -s RESPONSE.expected RESPONSE.log; then
+	echo "--- expected:"; od -c RESPONSE.expected
+	echo "--- got:";      od -c RESPONSE.log
+	die "FAIL: proxied response differs"
+fi
+sleep 0.2   # let the backend log settle (it may lag behind the client)
+# Backend must have received the rewritten request line and the body
+# complete and byte-exact
+{
+	printf 'POST /backendup HTTP/1.1\r\nHost: x\r\nContent-Length: 26\r\n\r\n'
+	printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+} >BACKEND.expected
+if ! cmp -s BACKEND.expected BACKEND.log; then
+	echo "--- backend expected:"; od -c BACKEND.expected
+	echo "--- backend got:";      od -c BACKEND.log
+	die "FAIL: backend received request/body differs"
+fi
+echo "PASS: ${0##*/}"
+
+kill "$HPID" 2>/dev/null || true
+kill "$BPID" 2>/dev/null || true
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true

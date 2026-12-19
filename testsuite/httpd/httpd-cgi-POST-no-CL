@@ -1,0 +1,67 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_HTTPD_CGI
+
+# CGI POST over-read bug:
+# a POST without a Content-Length header. httpd's contract is
+# "no Content-Length means zero-length body" (CONTENT_LENGTH=0 for the
+# CGI), therefore the CGI's stdin must receive nothing.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p http/cgi-bin
+cat >http/cgi-bin/echo.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+data=$(cat)
+echo "LEN=${#data}"
+echo "DATA=<$data>"
+EOF
+chmod +x http/cgi-bin/echo.cgi
+
+httpd -f -v -h http -p local:httpd.socket >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+
+# No Content-Length at all; some body bytes follow the header block
+printf 'POST /cgi-bin/echo.cgi HTTP/1.1\r\nHost: t\r\n\r\nAABBCCDDEEFF' \
+	| nc local:http/httpd.socket >RESPONSE.log
+
+tr -d '\r' <RESPONSE.log >RESPONSE.nocr
+grep -q '^LEN=0$' RESPONSE.nocr || {
+	echo "--- got:"; cat RESPONSE.log
+	die "FAIL: CGI stdin received bytes despite no Content-Length"
+}
+grep -q '^DATA=<>$' RESPONSE.nocr || {
+	echo "--- got:"; cat RESPONSE.log
+	die "FAIL: CGI stdin content differs"
+}
+echo "PASS: ${0##*/}"
+
+kill "$HPID" 2>/dev/null
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true

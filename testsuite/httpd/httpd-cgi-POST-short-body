@@ -1,0 +1,73 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_HTTPD_CGI
+
+# POST body which is shorter than Content-Length,
+# client closes right after sending what it has.
+# The CGI must receive ALL body bytes which arrived, followed by
+# EOF on stdin.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p http/cgi-bin
+cat >http/cgi-bin/count.cgi <<'EOF'
+#!/bin/sh
+n=0
+i=0
+while :; do
+	k=`dd bs=331 count=1 2>/dev/null | wc -c`
+	n=$((n+k))
+	test "$k" = 0 && break
+done
+printf 'Content-Type: text/plain\r\n\r\n'
+echo "BODY_SIZE: $n"
+EOF
+chmod +x http/cgi-bin/count.cgi
+
+httpd -f -v -h http -p local:httpd.socket >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+
+EXPECTED=$((200*1024))
+# Content-Length says much more, then the client closes
+# (nc shuts down its sending side on stdin EOF and keeps reading)
+dd if=/dev/zero of=body.bin bs=$EXPECTED count=1 2>/dev/null
+{
+	printf 'POST /cgi-bin/count.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: '$((EXPECTED*2))'\r\n\r\n'
+	cat body.bin
+} | nc local:http/httpd.socket >RESPONSE.log
+
+got=`sed -n 's/^BODY_SIZE: //p' RESPONSE.log`
+if test "$got" != $EXPECTED; then
+	echo "--- got:"; cat RESPONSE.log; echo "--- (body bytes reported by the CGI: '$got')"
+	die "FAIL: CGI received '$got' body bytes, must be exactly $EXPECTED"
+fi
+echo "PASS: ${0##*/}"
+
+kill "$HPID" 2>/dev/null
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true

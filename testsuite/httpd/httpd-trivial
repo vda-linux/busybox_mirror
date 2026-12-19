@@ -1,0 +1,70 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+
+# If run by "runtest httpd", the script is run in .tmpdir.httpd/
+# The output (stdout+err) goes to .tmpdir.httpd/TESTNAME.stdout.txt
+# Under "runtest httpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/httpd/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Startup
+mkdir http
+# NB: httpd chdirs into the home dir *before* binding,
+# therefore "local:NAME" socket lands inside http/.
+httpd -f -v -h http -p local:httpd.socket >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+
+# Tests
+printf 'Hello\n' >http/hello.txt
+printf 'GET /hello.txt HTTP/1.1\r\nHost: x\r\n\r\n' | nc local:http/httpd.socket >RESPONSE.log
+# Date, Last-Modified, ETag, Accept-Ranges vary with config: drop them.
+# (not grep -v: it adds a newline if the last line has none)
+sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' -e '/^Accept-Ranges: /d' RESPONSE.log >RESPONSE.cmp
+printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-type: text/plain\r\nContent-Length: 6\r\n\r\nHello\n' >EXPECTED.cmp
+if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
+	echo "--- expected:"; od -c EXPECTED.cmp
+	echo "--- got:";      od -c RESPONSE.cmp
+	die "FAIL: response differs"
+fi
+
+# A simple 404 must not crash the server either
+printf 'GET /missing.txt HTTP/1.1\r\nHost: x\r\n\r\n' | nc local:http/httpd.socket >RESPONSE404.log
+tr -d "\r" <RESPONSE404.log | grep -q "^HTTP/1.1 404 Not Found$" || die "FAIL: no 404 response"
+echo "PASS: ${0##*/}"
+
+# Cleanup
+# NB: httpd exits 143 on our SIGTERM; plain "wait" would fail under set -e
+kill "$HPID" 2>/dev/null
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true # for set -e
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
