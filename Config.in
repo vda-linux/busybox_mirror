@@ -260,26 +260,42 @@ config FEATURE_SUID_CONFIG
 
 	APPLET = [Ssx-][Ssx-][x-] [USER.GROUP]
 
+	S: APPLET will run under USER or GROUP
+	   (regardless of who's running it).
 	s: USER or GROUP is allowed to execute APPLET.
 	   APPLET will run under USER or GROUP
 	   (regardless of who's running it).
-	S: USER or GROUP is NOT allowed to execute APPLET.
-	   APPLET will run under USER or GROUP.
-	   This option is not very sensical.
 	x: USER/GROUP/others are allowed to execute APPLET.
-	   No UID/GID change will be done when it is run.
 	-: USER/GROUP/others are not allowed to execute APPLET.
 
-	An example might help:
+	Examples:
 
 	|[SUID]
-	|su = ssx root.0 # applet su can be run by anyone and runs with
-	|                # euid=0,egid=0
-	|su = ssx        # exactly the same
+	|su = ssx 0.0 # applet su can be run by anyone, runs with euid=egid=0
+	|su = ssx     # exactly the same
+	|
+	|mount = s-- root.disk # applet mount can be run by root only
+	|                      # and runs with euid=root (egid is not changed)
+	|
+	|mount = sS- root.disk # applet mount can be run by root only
+	|                      # and runs with euid=root,egid=disk
 	|
 	|mount = sx- root.disk # applet mount can be run by root and members
 	|                      # of group disk (but not anyone else)
-	|                      # and runs with euid=0 (egid is not changed)
+	|                      # and runs with euid=root (egid is not changed)
+	|
+	|mount = ss- root.disk # applet mount can be run by root and members
+	|                      # of group disk (but not anyone else)
+	|                      # and runs with euid=root,egid=disk
+	|
+	|mount = ssx root.disk # applet mount can be run by anyone
+	|                      # and runs with euid=root,egid=disk
+	|
+	|mount = sSx root.disk # applet mount can be run by anyone but group disk
+	|                      # and runs with euid=root,egid=disk
+	|
+	|mount = sxx root.disk # applet mount can be run by anyone
+	|                      # and runs with euid=root (egid is not changed)
 	|
 	|cp = --- # disable applet cp for everyone
 

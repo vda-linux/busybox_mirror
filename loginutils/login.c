@@ -48,7 +48,7 @@
 //config:	The file contains the device names of tty lines (one per line,
 //config:	without leading /dev/) on which root is allowed to login.
 
-//applet:/* Needs to be run by root or be suid root - needs to change uid and gid: */
+/* Needs to be run by root or be suid root - needs to change uid and gid: */
 //applet:IF_LOGIN(APPLET(login, BB_DIR_BIN, BB_SUID_REQUIRE))
 
 //kbuild:lib-$(CONFIG_LOGIN) += login.o

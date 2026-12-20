@@ -29,7 +29,7 @@
 //config:	default n
 //config:	depends on SU
 
-//applet:/* Needs to be run by root or be suid root - needs to change uid and gid: */
+/* Needs to be run by root or be suid root - needs to change uid and gid: */
 //applet:IF_SU(APPLET(su, BB_DIR_BIN, BB_SUID_REQUIRE))
 
 //kbuild:lib-$(CONFIG_SU) += su.o

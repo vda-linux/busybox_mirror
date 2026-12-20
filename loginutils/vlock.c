@@ -24,7 +24,7 @@
 //config:	Note that busybox binary must be setuid root for this applet to
 //config:	work properly.
 
-//applet:/* Needs to be run by root or be suid root - needs to change uid and gid: */
+/* Needs to be run by root or be suid root - needs to change uid and gid: */
 //applet:IF_VLOCK(APPLET(vlock, BB_DIR_USR_BIN, BB_SUID_REQUIRE))
 
 //kbuild:lib-$(CONFIG_VLOCK) += vlock.o
