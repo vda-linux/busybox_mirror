@@ -274,27 +274,27 @@ config FEATURE_SUID_CONFIG
 	|su = ssx 0.0 # applet su can be run by anyone, runs with euid=egid=0
 	|su = ssx     # exactly the same
 	|
-	|mount = s-- root.disk # applet mount can be run by root only
+	|mount = s-- root.disk # mount can be run by root only
 	|                      # and runs with euid=root (egid is not changed)
 	|
-	|mount = sS- root.disk # applet mount can be run by root only
+	|mount = sS- root.disk # mount can be run by root only
 	|                      # and runs with euid=root,egid=disk
 	|
-	|mount = sx- root.disk # applet mount can be run by root and members
+	|mount = sx- root.disk # mount can be run by root and members
 	|                      # of group disk (but not anyone else)
 	|                      # and runs with euid=root (egid is not changed)
 	|
-	|mount = ss- root.disk # applet mount can be run by root and members
+	|mount = ss- root.disk # mount can be run by root and members
 	|                      # of group disk (but not anyone else)
 	|                      # and runs with euid=root,egid=disk
 	|
-	|mount = ssx root.disk # applet mount can be run by anyone
+	|mount = ssx root.disk # mount can be run by anyone
 	|                      # and runs with euid=root,egid=disk
 	|
-	|mount = sSx root.disk # applet mount can be run by anyone but group disk
+	|mount = sSx root.disk # mount can be run by anyone but group disk
 	|                      # and runs with euid=root,egid=disk
 	|
-	|mount = sxx root.disk # applet mount can be run by anyone
+	|mount = sxx root.disk # mount can be run by anyone
 	|                      # and runs with euid=root (egid is not changed)
 	|
 	|cp = --- # disable applet cp for everyone
