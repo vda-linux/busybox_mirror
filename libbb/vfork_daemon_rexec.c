@@ -28,7 +28,7 @@
 # ifndef PR_GET_NAME
 # define PR_GET_NAME 16
 # endif
-# if ENABLE_FEATURE_SH_STANDALONE || ENABLE_FEATURE_PREFER_APPLETS || !BB_MMU
+# if ENABLE_FEATURE_SH_STANDALONE || ENABLE_FEATURE_PREFER_APPLETS
 int FAST_FUNC re_execed_comm(void)
 {
 	const char *e, *expected_comm;
@@ -310,6 +310,13 @@ void FAST_FUNC bb_daemonize_or_rexec(int flags, char **argv)
 			fd = dup(fd);
 	}
 
+	while (fd > 2) { /* close our extra fd (unless it landed on 0,1,2) */
+		close(fd--);
+		if (!(flags & DAEMON_CLOSE_EXTRA_FDS))
+			break;
+		/* else close everything after fd#2 */
+	}
+
 	if (!(flags & DAEMON_ONLY_SANITIZE)) {
 
 		/* fflush_all(); - add it in fork_or_rexec() if necessary */
@@ -329,12 +336,6 @@ void FAST_FUNC bb_daemonize_or_rexec(int flags, char **argv)
 //			if (fork_or_rexec(argv))
 //				_exit_SUCCESS(); /* parent */
 //		}
-	}
-	while (fd > 2) {
-		close(fd--);
-		if (!(flags & DAEMON_CLOSE_EXTRA_FDS))
-			return;
-		/* else close everything after fd#2 */
 	}
 }
 

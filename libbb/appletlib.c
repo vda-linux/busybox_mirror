@@ -1122,8 +1122,11 @@ int main(int argc UNUSED_PARAM, char **argv)
 			 * the case when started from e.g. #!/bin/ash script.
 			 * (not limited to shells - #!/bin/awk scripts also exist)
 			 */
-			if (re_execed_comm())
+			if (re_execed // known to be re-execed, skip prctl()
+			 || re_execed_comm() // use prctl(PR_GET_NAME) and make sure it's "exe"
+			) {
 				set_task_comm(applet_name);
+			}
 		}
 	}
 
