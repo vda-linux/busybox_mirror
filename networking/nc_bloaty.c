@@ -627,10 +627,10 @@ static int readwrite(void)
 			close(netfd);
 			return 1;
 		}
-	/* if we have a timeout AND stdin is closed AND we haven't heard anything
+	/* if we have a timeout AND we haven't heard anything
 	 from the net during that time, assume it's dead and close it too. */
 		if (rr == 0) {
-			if (!pfds[0].revents) {
+			/* if (!pfds[0].revents) - always true */ {
 				netretry--;                        /* we actually try a coupla times. */
 				if (!netretry) {
 					if (o_verbose > 1)         /* normally we don't care */
