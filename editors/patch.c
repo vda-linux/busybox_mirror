@@ -448,8 +448,10 @@ int patch_main(int argc UNUSED_PARAM, char **argv)
 			case '-':
 				dlist_add(&TT.current_hunk, patchline);
 
-				if (*patchline != '+') oldlen--;
-				if (*patchline != '-') newlen--;
+				if (*patchline != '+')
+					if (--oldlen < 0) goto fail;
+				if (*patchline != '-')
+					if (--newlen < 0) goto fail;
 
 				// Context line?
 				if (*patchline == ' ' && state == 2) TT.context++;
@@ -461,18 +463,20 @@ int patch_main(int argc UNUSED_PARAM, char **argv)
 					// Peek ahead for '\ No newline at end of file', mark
 					// previous line, if it exists.
 					int c = getchar();
-					ungetc(c, stdin);
 					if (c == '\\') {
 						if (TT.current_hunk->prev)
 							TT.current_hunk->prev->no_newline = TRUE;
 						do {
 							c = getchar();
 						} while (c != EOF && c != '\n');
-					}
+					} else if (c != EOF)
+						ungetc(c, stdin);
+
 					state = apply_one_hunk();
 				}
 				continue;
 			}
+ fail:
 			fail_hunk();
 			state = 0;
 			continue;
@@ -523,7 +527,8 @@ int patch_main(int argc UNUSED_PARAM, char **argv)
 			TT.newline = strtol(s+2, &s, 10);
 			if (*s == ',') TT.newlen = newlen = strtol(s+1, &s, 10);
 
-			if (oldlen < 1 && newlen < 1)
+			// Must be both >= 0 and at least one must be > 0
+			if ((oldlen|newlen) < 1)
 				bb_error_msg_and_die("Really? %s", patchline);
 
 			TT.context = 0;
