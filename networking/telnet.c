@@ -176,7 +176,7 @@ struct globals {
 #define INITIAL_SENT    (1 << 2)
 #define DO_TERMIOS      (1 << 3)
 
-	byte                word_aligned_bytes[2];
+	byte                word_aligned_bytes[4];
 #define changes_seen        word_aligned_bytes[0]
 #define CHANGED_ECHO        (1 << 0)
 #define CHANGED_NAWS        (1 << 1)
@@ -186,7 +186,9 @@ struct globals {
 #define CHANGED_NEW_ENVIRON (1 << 4)
 // The second byte is changed async, by signal handler:
 #define got_SIGWINCH        word_aligned_bytes[1]
-#define G_changes_or_WINCH  (*(uint16_t*)G.word_aligned_bytes)
+#define dont_wont           word_aligned_bytes[2]
+#define dont_wont_opt       word_aligned_bytes[3]
+#define G_changes_or_WINCH  (*(uint32_t*)G.word_aligned_bytes)
 // The "shared word" trick is unsafe on only-word-store arches such as DEC Alpha or SHARC,
 // but Alpha retired in 2004 and SHARC does not run linux (it's a DSP).
 
@@ -386,8 +388,9 @@ static void put_iac_naws(void)
 //
 // Unknown options:
 // Response: NONE - just ignore them
+// RFC1123 3.2.1  Option Negotiation
+// "A host MUST refuse (i.e, reply WONT/DONT to a DO/WILL) an unsupported option"
 // By protocol definition, an option is not in effect until BOTH sides agree.
-// We don't respond to unknown options - they simply won't be in effect.
 //
 // Testing at discworld.atuin.net:23 reveal servers often do NOT negotiate ECHO/SGA
 // in initial handshake while supporting NAWS and TTYPE:
@@ -423,6 +426,17 @@ static void handle_changes_in_options(void)
 	log1("changed:%x flags:%x", G.changes_seen, G.flags);
 
 	count = remaining_free_bytes(conn->size);
+
+	if (count >= 2 && G.dont_wont) {
+		dbg("C:%s %u", (G.dont_wont == DONT ? "DONT" : "WONT"),
+				G.dont_wont_opt);
+		put_iac(G.dont_wont);
+		put_iac(G.dont_wont_opt);
+		G.dont_wont = 0;
+		G.dont_wont_opt = 0;
+		count -= 2;
+	}
+
 	// As soon as we see any DO/DONT/WILL/WONT known to us,
 	// we assume it *is* a telnet server
 	// (we are not in "telnet www.kernel.org 80" scenario),
@@ -861,20 +875,28 @@ static int read_from_net(void *this UNUSED_PARAM)
 					if (will && !(G.flags & FLAGS_SGA_SEEN))
 						G.changes_seen |= CHANGED_SGA;
 					break;
+				default:
+					if (will) {
+						G.dont_wont = DONT;
+						G.dont_wont_opt = c;
+					}
+					break;
 				}
 			} else if (conn->negotiation_verb == DO) {
 				switch (c) {
 #if ENABLE_FEATURE_TELNET_TTYPE
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
 					log1("TTYPE:'%s' %ssetting CHANGED_TTYPE", G.ttype, G.ttype ? "" : "not ");
-					if (G.ttype)
-						G.changes_seen |= CHANGED_TTYPE;
+					if (!G.ttype)
+						goto refuse;
+					G.changes_seen |= CHANGED_TTYPE;
 					break;
 #endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 				case TELOPT_NEW_ENVIRON: /* Local option: we send username */
-					if (G.autologin)
-						G.changes_seen |= CHANGED_NEW_ENVIRON;
+					if (!G.autologin)
+						goto refuse;
+					G.changes_seen |= CHANGED_NEW_ENVIRON;
 					break;
 #endif
 #if ENABLE_FEATURE_TELNET_WIDTH
@@ -883,10 +905,19 @@ static int read_from_net(void *this UNUSED_PARAM)
 						G.changes_seen |= CHANGED_NAWS;
 					break;
 #endif
+				default:
+#if ENABLE_FEATURE_TELNET_TTYPE || ENABLE_FEATURE_TELNET_AUTOLOGIN
+ refuse:
+#endif
+					G.dont_wont = WONT;
+					G.dont_wont_opt = c;
+					break;
 				}
-			}
-			/* else: "DONT <something>": ignore */
+			} /* else: "DONT <something>": ignore */
+
 			SET_INPUT_STATE(conn, TS_NORMAL, c);
+			if (G.dont_wont) /* can't buffer more than one DONT/WONT response, have to stop */
+				goto stop_processing;
 			break;
 
 		case TS_SUB1:
@@ -914,7 +945,8 @@ static int read_from_net(void *this UNUSED_PARAM)
 			}
 			break;
 		}
-	}
+	} /* while (--count) */
+ stop_processing:
 
 	if (oldstate_ECHO != G.optstate_ECHO) {
 		/* Tell net writer to generate a confirmation */
@@ -980,6 +1012,9 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 
 #if ENABLE_FEATURE_TELNET_TTYPE
 	G.ttype = getenv("TERM");
+	/* Sanity check (overlong strings won't fit the buffers) */
+	if (G.ttype && strlen(G.ttype) > TTYPE_MAXLEN)
+		G.ttype = NULL;
 #endif
 	opts = getopt32(argv, ""IF_VERBOSE("^")
 		IF_FEATURE_TELNET_AUTOLOGIN("al:")IF_VERBOSE("v")
@@ -992,13 +1027,10 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 		// -a without -l USER picks USER from envvar:
 		G.autologin = getenv("USER");
 	}
-#endif
-	/* Sanity checks (overlong strings won't fit the buffers) */
-	if (strlen(G.ttype) > TTYPE_MAXLEN)
-		G.ttype = NULL;
-	if (strlen(G.autologin) > AUTOLOGIN_MAXLEN)
+	/* Sanity check (overlong strings won't fit the buffers) */
+	if (G.autologin && strlen(G.autologin) > AUTOLOGIN_MAXLEN)
 		G.autologin = NULL;
-
+#endif
 	argv += optind;
 	if (!*argv)
 		bb_show_usage();
