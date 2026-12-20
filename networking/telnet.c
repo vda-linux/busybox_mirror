@@ -123,6 +123,9 @@ enum {
 
 	MAX_NAWS_SIZE = 13, // pathological 65535x65535 case needs full escaping
 
+	TTYPE_MAXLEN = 128,
+	AUTOLOGIN_MAXLEN = 128,
+
 	netfd   = 3,
 };
 
@@ -496,7 +499,7 @@ static void handle_changes_in_options(void)
 #endif
 #if ENABLE_FEATURE_TELNET_TTYPE
 	if ((G.changes_seen & CHANGED_TTYPE)
-	 && remaining_free_bytes(conn->size) > 6 + 2 * strlen(G.ttype)
+	 && remaining_free_bytes(conn->size) > 6 + 2 * TTYPE_MAXLEN
 	) {
 		log1("C:SB %s '%s'", "TTYPE", G.ttype);
 		put_iac_subopt_TTYPE(G.ttype);
@@ -506,7 +509,7 @@ static void handle_changes_in_options(void)
 #endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 	if ((G.changes_seen & CHANGED_NEW_ENVIRON)
-	 && remaining_free_bytes(conn->size) > 12 + 2 * strlen(G.autologin)
+	 && remaining_free_bytes(conn->size) > 12 + 2 * AUTOLOGIN_MAXLEN
 	) {
 		log1("C:SB %s '%s'", "NEW_ENVIRON", G.autologin);
 		put_iac_subopt_NEW_ENVIRON(G.autologin);
@@ -990,6 +993,12 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 		G.autologin = getenv("USER");
 	}
 #endif
+	/* Sanity checks (overlong strings won't fit the buffers) */
+	if (strlen(G.ttype) > TTYPE_MAXLEN)
+		G.ttype = NULL;
+	if (strlen(G.autologin) > AUTOLOGIN_MAXLEN)
+		G.autologin = NULL;
+
 	argv += optind;
 	if (!*argv)
 		bb_show_usage();
