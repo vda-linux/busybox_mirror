@@ -137,8 +137,8 @@ int timeout_main(int argc UNUSED_PARAM, char **argv)
 		argv[optind] = argv[optind - 1];
 		argv[optind - 1] = xasprintf("-p%u", parent);
 		argv[optind + 1] = NULL;
-#endif
  grandchild:
+#endif
 		/* NB: exits with nonzero on error: */
 		bb_daemonize_or_rexec(0, argv);
 
