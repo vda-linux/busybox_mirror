@@ -823,16 +823,17 @@ skip(off_t n_skip)
 				/* take "check & close / open_next" route */
 			} else {
 				if (fseeko(G.in_stream, n_skip, SEEK_CUR) != 0)
-					G.exit_code = 1;
+					goto skip_by_read;
 				return;
 			}
 		} else {
 			/* If it's not a regular file with positive size,
-			   position the file pointer by reading.  */
+			   or seek failed, position the file pointer by reading.  */
 			char buf[1024];
-			size_t n_bytes_to_read = 1024;
+			size_t n_bytes_to_read;
 			size_t n_bytes_read;
-
+ skip_by_read:
+			n_bytes_to_read = 1024;
 			while (n_skip > 0) {
 				if (n_skip < n_bytes_to_read)
 					n_bytes_to_read = n_skip;
@@ -852,9 +853,6 @@ skip(off_t n_skip)
 	if (n_skip)
 		bb_simple_error_msg_and_die("can't skip past end of combined input");
 }
-
-
-typedef void FN_format_address(off_t address, char c);
 
 static void
 format_address_none(off_t address UNUSED_PARAM, char c UNUSED_PARAM)
