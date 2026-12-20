@@ -86,7 +86,8 @@ int timeout_main(int argc UNUSED_PARAM, char **argv)
 
 	/* -t SECONDS; -p PARENT_PID */
 	/* '+': stop at first non-option */
-	getopt32(argv, "+s:k:" USE_FOR_NOMMU("p:+"), &opt_s, &opt_k, &parent);
+	getopt32(argv, "+s:k:" USE_FOR_NOMMU("p:+"),
+		&opt_s, &opt_k USE_FOR_NOMMU(, &parent));
 	/*argv += optind; - no, wait for bb_daemonize_or_rexec! */
 
 	signo = get_signum(opt_s);
@@ -100,8 +101,6 @@ int timeout_main(int argc UNUSED_PARAM, char **argv)
 	if (!argv[optind])
 		bb_show_usage();
 	timeout = parse_duration_str(argv[optind++]);
-	if (!argv[optind]) /* no PROG? */
-		bb_show_usage();
 
 	/* We want to create a grandchild which will watch
 	 * and kill the grandparent. Other methods:
@@ -111,8 +110,19 @@ int timeout_main(int argc UNUSED_PARAM, char **argv)
 	 * making child watch parent results in programs having
 	 * unexpected children.	*/
 
-	if (parent) /* we were re-execed, already grandchild */
+#if !BB_MMU
+	if (parent) { /* we were re-execed, already grandchild */
+		// This is subtle: why don't we jump _past_ bb_daemonize_or_rexec?
+		// We know we already execed, right? Could skip that, no?
+		// But we did _not_ detach from ctty.
+		// The "detach" in bb_daemonize_or_rexec completes
+		// only after we enter it the second time.
+		// (it would not re-exec yet another time, it has a magic flag)
 		goto grandchild;
+	}
+#endif
+	if (!argv[optind]) /* no PROG? */
+		bb_show_usage();
 
 #if !BB_MMU
 	sv1 = argv[optind];
@@ -123,13 +133,16 @@ int timeout_main(int argc UNUSED_PARAM, char **argv)
 		/* Child: spawn grandchild and exit */
 		parent = getppid();
 #if !BB_MMU
-		argv[optind] = xasprintf("-p%u", parent);
+		/* -p must precede SECS: getopt32 stops at first non-option */
+		argv[optind] = argv[optind - 1];
+		argv[optind - 1] = xasprintf("-p%u", parent);
 		argv[optind + 1] = NULL;
 #endif
+ grandchild:
 		/* NB: exits with nonzero on error: */
 		bb_daemonize_or_rexec(0, argv);
+
 		/* Here we are grandchild. Sleep, then kill grandparent */
- grandchild:
 		if (timeout_wait(timeout, parent) == EXIT_SUCCESS)
 			return EXIT_SUCCESS;
 		kill(parent, signo);
