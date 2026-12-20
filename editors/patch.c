@@ -544,11 +544,14 @@ int patch_main(int argc UNUSED_PARAM, char **argv)
 
 			// If this is the first hunk, open the file.
 			if (TT.filein == -1) {
-				int oldsum, newsum, empty = 0;
+				long oldsum, newsum;
+				int empty = 0;
 				char *name;
 
 				oldsum = TT.oldline + oldlen;
+				if (oldsum < oldlen) bb_error_msg_and_die("Really? %s", patchline);
 				newsum = TT.newline + newlen;
+				if (newsum < newlen) bb_error_msg_and_die("Really? %s", patchline);
 
 				name = reverse ? oldname : newname;
 
