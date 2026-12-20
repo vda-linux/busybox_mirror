@@ -235,7 +235,7 @@ int FAST_FUNC volume_id_probe_vfat(struct volume_id *id /*,uint64_t fat_partitio
 	// 512-byte sector contains 0x200/4=0x80 32-bit elements.
 	// 0x10000000/0x80=0x00200000 sectors.
 	// A real FAT32 filesystem should not have more than that sectors per FAT.
-	if (fat_size_sct == 0 || fat_size_sct > 0x002000000)
+	if (fat_size_sct == 0 || fat_size_sct > 0x00200000)
 		return -1;
 	dbg("fat_size_sct 0x%x", fat_size_sct);
 
