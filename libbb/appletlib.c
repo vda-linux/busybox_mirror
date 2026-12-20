@@ -182,24 +182,7 @@ int FAST_FUNC find_applet_by_name(const char *name)
 	int j;
 	const char *p;
 
-/* The commented-out word-at-a-time code is ~40% faster, but +160 bytes.
- * "Faster" here saves ~0.5 microsecond of real time - not worth it.
- */
-#if 0 /*BB_UNALIGNED_MEMACCESS_OK && BB_LITTLE_ENDIAN*/
-	uint32_t n32;
-
-	/* Handle all names < 2 chars long early */
-	if (name[0] == '\0')
-		return -1; /* "" is not a valid applet name */
-	if (name[1] == '\0') {
-		if (!ENABLE_TEST)
-			return -1; /* 1-char name is not valid */
-		if (name[0] != ']')
-			return -1; /* 1-char name which isn't "[" is not valid */
-		/* applet "[" is always applet #0: */
-		return 0;
-	}
-#endif
+	if (NUM_APPLETS == 0) return -1;
 
 	p = applet_names;
 #if KNOWN_APPNAME_OFFSETS <= 0
@@ -673,10 +656,13 @@ static void install_links(const char *busybox, int use_symbolic_links,
 	 * busybox.h::bb_install_loc_t, or else... */
 	int (*lf)(const char *, const char *);
 	char *fpc;
-	const char *appname = applet_names;
+	const char *appname;
 	unsigned i;
 	int rc;
 
+	if (NUM_APPLETS == 0) return;
+
+	appname = applet_names;
 	lf = link;
 	if (use_symbolic_links)
 		lf = symlink;
@@ -813,6 +799,8 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
 			"\n"
 			"Currently defined functions:\n"
 		);
+		if (NUM_APPLETS == 0) return 0;
+
 		col = 0;
 		/* prevent last comma to be in the very last pos */
 		output_width--;
@@ -851,18 +839,20 @@ int busybox_main(int argc UNUSED_PARAM, char **argv)
 #  endif
 
 	if (is_prefixed_with(argv[1], "--list")) {
-		unsigned i = 0;
-		const char *a = applet_names;
-		while (*a) {
+		if (NUM_APPLETS != 0) {
+			IF_FEATURE_INSTALLER(unsigned i = 0;)
+			const char *a = applet_names;
+			while (*a) {
 #  if ENABLE_FEATURE_INSTALLER
-			if (argv[1][6]) /* --list-full? */
-				full_write1_str(install_dir[APPLET_INSTALL_LOC(i)] + 1);
+				if (argv[1][6]) /* --list-full? */
+					full_write1_str(install_dir[APPLET_INSTALL_LOC(i)] + 1);
 #  endif
-			full_write1_str(a);
-			full_write1_str("\n");
-			i++;
-			while (*a++ != '\0')
-				continue;
+				full_write1_str(a);
+				full_write1_str("\n");
+				IF_FEATURE_INSTALLER(i++;)
+				while (*a++ != '\0')
+					continue;
+			}
 		}
 		return 0;
 	}
