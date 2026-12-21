@@ -668,11 +668,31 @@ int sigblockall(sigset_t *set) FAST_FUNC;
 extern smallint bb_got_signal;
 void record_signo(int signo); /* not FAST_FUNC! */
 
-
 void xsetgid(gid_t gid) FAST_FUNC;
 void xsetuid(uid_t uid) FAST_FUNC;
 void xsetegid(gid_t egid) FAST_FUNC;
 void xseteuid(uid_t euid) FAST_FUNC;
+
+#ifdef __linux__
+// Let's skip the "setxid broadcasting" thing in libc,
+// which executes these on every thread (with horrifying code
+// and many extra syscalls)
+int FAST_FUNC bb_setuid(uid_t id);
+int FAST_FUNC bb_setgid(gid_t id);
+int FAST_FUNC bb_seteuid(uid_t id);
+int FAST_FUNC bb_setegid(gid_t id);
+int FAST_FUNC bb_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+int FAST_FUNC bb_setresgid(gid_t rgid, gid_t egid, gid_t sgid);
+int FAST_FUNC bb_setrlimit(int resource, const struct rlimit *rlim);
+#define setuid(id)             bb_setuid(id)
+#define setgid(id)             bb_setgid(id)
+#define seteuid(id)            bb_seteuid(id)
+#define setegid(id)            bb_setegid(id)
+#define setresuid(id1,id2,id3) bb_setresuid(id1,id2,id3)
+#define setresgid(id1,id2,id3) bb_setresgid(id1,id2,id3)
+#define setrlimit(res, rlim)   bb_setrlimit(res, rlim)
+#endif
+
 int chdir_or_warn(const char *path) FAST_FUNC;
 void xchdir(const char *path) FAST_FUNC;
 void xfchdir(int fd) FAST_FUNC;

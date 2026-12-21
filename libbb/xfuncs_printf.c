@@ -19,7 +19,8 @@
  * xfunc_printf.c contains those which do.
  */
 #include "libbb.h"
-
+#include <sys/syscall.h> // for syscall()
+#include <unistd.h>      // for syscall()
 
 /* All the functions starting with "x" call bb_error_msg_and_die() if they
  * fail, so callers never need to check for errors.  If it returned, it
@@ -418,6 +419,110 @@ void FAST_FUNC bb_unsetenv_and_free(char *var)
 	bb_unsetenv(var);
 	free(var);
 }
+
+#ifdef __linux__
+// setXYZid() syscalls are per-thread in Linux.
+// libc must emulate process-wide changes:
+// It sends a real-time signal to the other threads.
+// Each thread executes the corresponding syscall in its signal handler.
+// The initiating thread waits for synchronization to complete.
+//
+// # setuidgid 1:1 strace busybox true
+// ...
+// getuid32()                               = 1
+// stat("/etc/busybox.conf")...
+// getgid32()                               = 1
+// rt_sigprocmask(SIG_BLOCK, ~[RTMIN RT_1 RT_2], [], 8) = 0
+// rt_sigprocmask(SIG_BLOCK, ~[], NULL, 8)  = 0
+// setgid32(1)                              = 0
+// rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+// rt_sigprocmask(SIG_BLOCK, ~[RTMIN RT_1 RT_2], [], 8) = 0
+// rt_sigprocmask(SIG_BLOCK, ~[], NULL, 8)  = 0
+// setuid32(1)                              = 0
+// rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+// exit_group(0)                            = ?
+//
+// bbox does not need this. Just do raw syscalls. bloatcheck:
+// prlimit                                                -      41     +41
+// bb_setrlimit                                           -      15     +15
+// ...(setXid -> bb_setXid churn trimmed)...
+// dummy_0                                                1       -      -1
+// sem_destroy                                            3       -      -3
+// target_tid                                             4       -      -4
+// context                                                4       -      -4
+// callback                                               4       -      -4
+// target_sem                                            16       -     -16
+// caller_sem                                            16       -     -16
+// sem_wait                                              18       -     -18
+// sem_init                                              62       -     -62
+// sem_trywait                                           70       -     -70
+// setrlimit                                             73       -     -73
+// __setxid                                              89       -     -89
+// do_setxid                                            100       -    -100
+// do_setrlimit                                         111       -    -111
+// handler                                              112       -    -112
+// sem_post                                             131       -    -131
+// __sem_timedwait_time64                               164       -    -164
+// __timedwait_cp                                       368       -    -368
+// __synccall                                           524       -    -524
+// ------------------------------------------------------------Total: -1909
+//    text	   data	    bss	    dec	    hex	filename
+// 1096149	    555	   4992	1101696	 10cf80	busybox_old
+// 1094294	    555	   4928	1099777	 10c801	busybox
+#if defined(SYS_setuid32)
+// don't accidentally use 16-bit syscalls
+# undef SYS_setuid
+# undef SYS_setgid
+# undef SYS_setreuid
+# undef SYS_setregid
+# undef SYS_setresuid
+# undef SYS_setresgid
+# undef SYS_setfsuid
+# undef SYS_setfsgid
+# undef SYS_setgroups
+# define SYS_setuid    SYS_setuid32
+# define SYS_setgid    SYS_setgid32
+# define SYS_setreuid  SYS_setreuid32
+# define SYS_setregid  SYS_setregid32
+# define SYS_setresuid SYS_setresuid32
+# define SYS_setresgid SYS_setresgid32
+# define SYS_setfsuid  SYS_setfsuid32
+# define SYS_setfsgid  SYS_setfsgid32
+# define SYS_setgroups SYS_setgroups32
+#endif
+int FAST_FUNC bb_setuid(uid_t id)
+{
+	return syscall(SYS_setuid, id);
+}
+int FAST_FUNC bb_setgid(gid_t id)
+{
+	return syscall(SYS_setgid, id);
+}
+int FAST_FUNC bb_seteuid(uid_t id)
+{
+	// musl uses setresuid() syscall for seteuid()
+	return syscall(SYS_setresuid, -1, id, -1);
+}
+int FAST_FUNC bb_setegid(gid_t id)
+{
+	return syscall(SYS_setresgid, -1, id, -1);
+}
+int FAST_FUNC bb_setresuid(uid_t id1, uid_t id2, uid_t id3)
+{
+	return syscall(SYS_setresuid, id1, id2, id3);
+}
+int FAST_FUNC bb_setresgid(gid_t id1, gid_t id2, gid_t id3)
+{
+	return syscall(SYS_setresgid, id1, id2, id3);
+}
+// TODO the same for setgroups?
+// musl does not use __synccall for it, other libcs might...
+int FAST_FUNC bb_setrlimit(int resource, const struct rlimit *rlim)
+{
+	// setrlimit case is easier: just use prlimit, it's per-process
+	return prlimit(0, resource, rlim, NULL);
+}
+#endif
 
 // Die with an error message if we can't set gid.  (Because resource limits may
 // limit this user to a given number of processes, and if that fills up the
