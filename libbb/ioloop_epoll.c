@@ -53,12 +53,11 @@
 //
 // The conn owns its fds. ioloop_flowNM_drop_read_fd() / _write_fd() say
 // "this flow is done with this fd": the fd is closed unless the other flow
-// (or the other side of the same flow) still uses it. Thus flows never need
-// to know whether the fd is shared, and no "set fd to -1 so that it's not
-// closed" tricks are needed. When the conn has no fds left, it can be
-// removed and freed.
+// still uses it. Thus flows never need to know whether the fd is shared,
+// and no "set fd to -1 so that it's not closed" tricks are needed.
+// When the conn has no fds left, it can be removed and freed.
 //
-// RULE: a callback may remove/free only its own conn ("this"), never another one.
+// A callback may remove/free only its own conn ("this"), never another one.
 // ioloop_run() saves conn->next before calling into a conn; if the callback
 // frees some other conn which happens to be that "next" one, ioloop_run()
 // uses freed memory. To make another conn go away, signal it instead
@@ -79,10 +78,10 @@
 // Turn off polling before changing a flow's fd (ioloop_flow_drop_*()
 // do it for you).
 //
-// Write function, if it performs some processing, needs to account for the possibility
-// that any "incomplete data, can't write, wait for more" logic should also check whether
-// "more" is even possible: read side may be at EOF.
-// Thus a hang: read not reading, write waits for more data.
+// Write function, if it performs some processing, needs to account for
+// the possibility that any "incomplete data, can't write, wait for more"
+// logic should also check whether "more" is even possible: read side may
+// be at EOF. Thus a hang: read not reading, write waits for more data.
 //
 // One-sided close, such as when HTTP/1.x client sends us
 // "GET / HTTP/1.1\r\n\r\n" and closes its writing side with shutdown(SHUT_WR):
@@ -92,13 +91,12 @@
 // or simply drops it.
 
 #if SANITY_CHECK
-/* fds can be shared only as
- * "endpoint 1": f12.read_fd == f21.write_fd,
- * "endpoint 2": f21.read_fd == f12.write_fd.
- * A flow never reads and writes the same fd, two flows never both
- * read (or both write) the same fd.
- * epoll code relies on it (see SLOT_xxx).
- */
+// fds can be shared only as
+// "endpoint 1": f12.read_fd == f21.write_fd,
+// "endpoint 2": f21.read_fd == f12.write_fd.
+// A flow never reads and writes the same fd, two flows never both
+// read (or both write) the same fd.
+// epoll code relies on it (see SLOT_xxx).
 static void check_fd_sharing_rule(connection_t *c)
 {
 	int r12 = c->f12.read_fd, w12 = c->f12.write_fd;
@@ -116,7 +114,7 @@ static void check_fd_sharing_rule(connection_t *c)
 /* If flow's timer expired, run its timeout(). Update poll timeout.
  * Returns < 0 if conn was freed.
  */
-static int run_flow_timer(ioloop_state_t *io, connection_t *conn, ioloop_flow_t *f,
+static int run_flow_timer(connection_t *conn, ioloop_flow_t *f,
 		unsigned now, unsigned *poll_timeout_us)
 {
 	unsigned n;
@@ -126,7 +124,7 @@ static int run_flow_timer(ioloop_state_t *io, connection_t *conn, ioloop_flow_t 
 	n = f->deadline_us - now;
 	if ((int)n <= 0) { /* deadline reached (<=: makes "timer = 0" fire on the next iteration) */
 		f->has_deadline = 0;
-		io->flows_with_deadlines--;
+		conn->io->flows_with_deadlines--;
 		if (f->timeout(conn) < 0)
 			return -1; /* conn is gone */
 		/* timeout() may have re-armed the timer: account for it */
@@ -151,8 +149,8 @@ static unsigned run_timers(ioloop_state_t *io)
 		connection_t *conn = io->conns;
 		while (conn) {
 			connection_t *next = conn->next; /* in case conn is freed */
-			if (run_flow_timer(io, conn, &conn->f12, now, &poll_timeout_us) >= 0)
-				run_flow_timer(io, conn, &conn->f21, now, &poll_timeout_us);
+			if (run_flow_timer(conn, &conn->f12, now, &poll_timeout_us) >= 0)
+				run_flow_timer(conn, &conn->f21, now, &poll_timeout_us);
 			if (io->flows_with_deadlines == 0)
 				break;
 			conn = next;
@@ -166,8 +164,8 @@ static unsigned run_timers(ioloop_state_t *io)
 // "endpoint 1": f12.read_fd == f21.write_fd (if they are the same fd), or
 // "endpoint 2": f21.read_fd == f12.write_fd.
 // Thus an fd is polled for reading by at most one flow, and for writing
-// by at most one (the other) flow of the same conn: epoll events for an fd
-// are derived from these two flows' polling status.
+// by at most one flow (the other flow of the same conn): epoll events
+// for an fd are derived from these two flows' polling status.
 //
 // epoll_event.data is the conn pointer, with low 2 bits telling which
 // fd field (SLOT_xxx) the event is about. If the same fd is in two fields,
@@ -236,9 +234,9 @@ void FAST_FUNC free_ioloop_state(ioloop_state_t *io)
 // release_read/write_fd() must apply the fd's pending change at once.
 // Cheaper first step: when the mask becomes 0, EPOLL_CTL_MOD to 0
 // instead of DEL (no epitem free + realloc), DEL only on fd release.
-/* Polling status of one direction of fd changes from "old" to "new".
- * "shared": fd is also polled in the other direction (by the other flow).
- */
+
+// Polling status of one direction of fd changes from "old" to "new".
+// "shared": fd is also polled in the other direction (by the other flow).
 static void update_epoll(connection_t *conn, int fd, unsigned slot,
 		unsigned old_ev, unsigned new_ev, unsigned shared_ev, unsigned excl)
 {
@@ -386,7 +384,7 @@ static void dispatch_event(struct epoll_event *ev)
 	 * Callback is called only if the flow still polls the fd:
 	 * a callback may turn off polling (or drop an fd) of another flow
 	 * of the same conn after epoll_wait() returned.
-	 * Writes first: they free buffer space for reads.
+	 * Writes first: they might free buffer space for reads.
 	 */
 	if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
 		if (conn->f12.write_fd == fd && conn->f12.polling_for_write) {
@@ -461,7 +459,7 @@ static int release_read_fd(connection_t *conn, ioloop_flow_t *f, int do_close)
 	return conn_has_no_fds(conn);
 }
 
-static int release_write_fd(connection_t *conn, ioloop_flow_t *f, int do_close)
+static int release_write_fd(connection_t *conn, int do_close, ioloop_flow_t *f)
 {
 	int fd = f->write_fd;
 
@@ -488,12 +486,12 @@ int FAST_FUNC ioloop_flow21_drop_read_fd(void *this)
 int FAST_FUNC ioloop_flow12_drop_write_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_write_fd(conn, &conn->f12, 1);
+	return release_write_fd(conn, /*close:*/ 1, &conn->f12);
 }
 int FAST_FUNC ioloop_flow21_drop_write_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_write_fd(conn, &conn->f21, 1);
+	return release_write_fd(conn, /*close:*/ 1, &conn->f21);
 }
 
 //int FAST_FUNC ioloop_flow12_forget_read_fd(void *this)
@@ -510,12 +508,12 @@ int FAST_FUNC ioloop_flow21_forget_read_fd(void *this)
 int FAST_FUNC ioloop_flow12_forget_write_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_write_fd(conn, &conn->f12, 0);
+	return release_write_fd(conn, /*close:*/ 0, &conn->f12);
 }
 //int FAST_FUNC ioloop_flow21_forget_write_fd(void *this)
 //{
 //	connection_t *conn = this;
-//	return release_write_fd(conn, &conn->f21, 0);
+//	return release_write_fd(conn, /*close:*/ 0, &conn->f21);
 //}
 
 int FAST_FUNC ioloop_flow12_drop_fds(void *this)
