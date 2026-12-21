@@ -1297,11 +1297,13 @@ static uint32_t next_token(uint32_t expected)
 					char *pp = p;
 					s[-1] = bb_process_escape_sequence((const char **)&pp);
 					if (*p == '\\')
-						*s++ = '\\';
-					if (pp == p)
-						*s++ = *p++;
-					else
-						p = pp;
+						*s++ = '\\'; /* double backslash stays doubled */
+					if (pp == p) {
+						if (*p == '\0')
+							syntax_error(EMSG_UNEXP_EOS);
+						*s++ = *p++; /* backslash+unknown: retain (\z -> \z) */
+					} else
+						p = pp; /* decoded valid sequence */
 				}
 			}
 			p++;
