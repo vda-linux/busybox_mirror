@@ -148,46 +148,30 @@ typedef struct stdin_to_net {
 } stdin_to_net_t;
 typedef struct net_to_stdout {
 	int rdidx, wridx, size;
-	byte input_state;
-	byte negotiation_verb;
 	//byte buf[BUFSIZE];
 } net_to_stdout_t;
-#if DEBUG
-static void set_input_state(net_to_stdout_t *conn, int new_state, int c)
-{
-	if (conn->input_state != new_state) {
-		conn->input_state = new_state;
-		dbg("input_state=%d at char:0x%02x '%c'", new_state, c,
-			c >= 32 && c < 127 ? c : '.');
-	}
-}
-# define SET_INPUT_STATE(conn, state, c) set_input_state(conn, state, c)
-#else
-# define SET_INPUT_STATE(conn, state, c) ((conn)->input_state = (state))
-#endif
 
 struct globals {
-	unsigned        flags;
+	unsigned flags;
 // Set when server agreed to use NAWS:
-#define FLAGS_NAWS_ON   (1 << 0)
+#define FLAGS_RECORD_WINCH  (1 << 0)
 // SGA option seen and responded to, no longer look for it:
-#define FLAGS_SGA_SEEN  (1 << 1)
+#define FLAGS_SGA_SEEN      (1 << 1)
 // Seen telnet protocol from server and sent our WILLs:
-#define INITIAL_SENT    (1 << 2)
-#define DO_TERMIOS      (1 << 3)
+#define INITIAL_SENT        (1 << 2)
+#define DO_TERMIOS          (1 << 3)
 
 	byte                word_aligned_bytes[4];
 #define changes_seen        word_aligned_bytes[0]
-#define CHANGED_ECHO        (1 << 0)
-#define CHANGED_NAWS        (1 << 1)
-// These happen only once:
-#define CHANGED_SGA         (1 << 2)
-#define CHANGED_TTYPE       (1 << 3)
-#define CHANGED_NEW_ENVIRON (1 << 4)
+#define CHANGED_ECHO        (1 << 0) // change was seen (WILL<->WONT)
+#define CHANGED_SGA         (1 << 2) // WILL SGA was seen (one-shot)
+#define CHANGED_NAWS        (1 << 1) // DO NAWS seen, and need to send initial/changed NAWS
+#define CHANGED_TTYPE       (1 << 3) // SB ... SEND seen
+#define CHANGED_NEW_ENVIRON (1 << 4) // SB ... SEND seen
 // The second byte is changed async, by signal handler:
 #define got_SIGWINCH        word_aligned_bytes[1]
-#define dont_wont           word_aligned_bytes[2]
-#define dont_wont_opt       word_aligned_bytes[3]
+#define opt_response_verb   word_aligned_bytes[2]
+#define opt_response_char   word_aligned_bytes[3]
 #define G_changes_or_WINCH  (*(uint32_t*)G.word_aligned_bytes)
 // The "shared word" trick is unsafe on only-word-store arches such as DEC Alpha or SHARC,
 // but Alpha retired in 2004 and SHARC does not run linux (it's a DSP).
@@ -200,6 +184,8 @@ struct globals {
 #define OPT_ECHO_ON      1
 
 	byte            echo_sga_response_size;
+	byte            input_state;
+	byte            negotiation_verb;
 
 	IF_VERBOSE(                 unsigned verbose;)
 	IF_FEATURE_TELNET_TTYPE(    const char *ttype;)
@@ -233,7 +219,7 @@ static int remaining_free_bytes(int n)
 static void handle_SIGWINCH(int sig UNUSED_PARAM)
 {
 	// Only if server said DO NAWS and seen our WILL NAWS:
-	if ((G.flags & (FLAGS_NAWS_ON|INITIAL_SENT)) == (FLAGS_NAWS_ON|INITIAL_SENT))
+	if (G.flags & FLAGS_RECORD_WINCH)
 		G.got_SIGWINCH = 1;
 }
 #endif
@@ -257,7 +243,7 @@ static void doexit(int ev)
 	exit(ev);
 }
 
-static void put_iac(int c)
+static void put_byte(int c)
 {
 	stdin_to_net_t *conn = &G.s2n;
 	/* Write directly to stdin2net buffer */
@@ -266,63 +252,63 @@ static void put_iac(int c)
 	conn->size++;
 }
 
-static void put_iac2_msb_lsb(unsigned x_y)
+static void put_byte2_msb_lsb(unsigned x_y)
 {
-	put_iac(x_y >> 8);  /* "... & 0xff" is implicit */
-	put_iac(x_y);  /* "... & 0xff" is implicit */
+	put_byte(x_y >> 8);  /* "... & 0xff" is implicit */
+	put_byte(x_y);  /* "... & 0xff" is implicit */
 }
-#define put_iac2_x_y(x,y) put_iac2_msb_lsb(((x)<<8) + (y))
+#define put_byte2_x_y(x,y) put_byte2_msb_lsb(((x)<<8) + (y))
 
 #if SUPPORT_FOR_LOCAL_OPTS
-static void put_iac4_msb_lsb(unsigned x_y_z_t)
+static void put_byte4_msb_lsb(unsigned x_y_z_t)
 {
-	put_iac2_msb_lsb(x_y_z_t >> 16);
-	put_iac2_msb_lsb(x_y_z_t);  /* "... & 0xffff" is implicit */
+	put_byte2_msb_lsb(x_y_z_t >> 16);
+	put_byte2_msb_lsb(x_y_z_t);  /* "... & 0xffff" is implicit */
 }
-#define put_iac4_x_y_z_t(x,y,z,t) \
-	put_iac4_msb_lsb(((x)<<24) + ((y)<<16) + ((z)<<8) + (t))
+#define put_byte4_x_y_z_t(x,y,z,t) \
+	put_byte4_msb_lsb(((x)<<24) + ((y)<<16) + ((z)<<8) + (t))
 
 /* Send a byte in subnegotiation, escaping IAC (0xFF) as IAC IAC */
-static void put_iac_byte_escaped(int c)
+static void put_byte_iac_escaped(int c)
 {
 	c = (byte)c;
-	put_iac(c);
+	put_byte(c);
 	if (c == IAC)
-		put_iac(IAC);
+		put_byte(IAC);
 }
 #endif
 
-static void put_iac3_IAC_x_y_merged(unsigned wwdd_and_c)
+static void put_byte3_IAC_x_y_merged(unsigned wwdd_and_c)
 {
-	put_iac(IAC);
-	put_iac2_msb_lsb(wwdd_and_c);
+	put_byte(IAC);
+	put_byte2_msb_lsb(wwdd_and_c);
 }
-#define put_iac3_IAC_x_y(wwdd,c) \
-	put_iac3_IAC_x_y_merged(((wwdd)<<8) + (c))
+#define put_byte3_IAC_x_y(wwdd,c) \
+	put_byte3_IAC_x_y_merged(((wwdd)<<8) + (c))
 
 #if ENABLE_FEATURE_TELNET_TTYPE
 static void put_iac_subopt_TTYPE(const char *p)
 {
-	put_iac4_x_y_z_t(IAC, SB, TELOPT_TTYPE, 0);
+	put_byte4_x_y_z_t(IAC, SB, TELOPT_TTYPE, 0);
 
 	while (*p)
-		put_iac_byte_escaped(*p++);
+		put_byte_iac_escaped(*p++);
 
-	put_iac2_x_y(IAC, SE);
+	put_byte2_x_y(IAC, SE);
 }
 #endif
 
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 static void put_iac_subopt_NEW_ENVIRON(const char *p)
 {
-	put_iac4_x_y_z_t(IAC, SB, TELOPT_NEW_ENVIRON, TELQUAL_IS);
-	put_iac4_x_y_z_t(NEW_ENV_VAR, 'U', 'S', 'E'); /* "USER" */
-	put_iac2_x_y('R', NEW_ENV_VALUE);
+	put_byte4_x_y_z_t(IAC, SB, TELOPT_NEW_ENVIRON, TELQUAL_IS);
+	put_byte4_x_y_z_t(NEW_ENV_VAR, 'U', 'S', 'E'); /* "USER" */
+	put_byte2_x_y('R', NEW_ENV_VALUE);
 
 	while (*p)
-		put_iac_byte_escaped(*p++);
+		put_byte_iac_escaped(*p++);
 
-	put_iac2_x_y(IAC, SE);
+	put_byte2_x_y(IAC, SE);
 }
 #endif
 
@@ -331,17 +317,17 @@ static void put_iac_naws(void)
 {
 	unsigned width, height;
 
-	put_iac3_IAC_x_y(SB, TELOPT_NAWS);
+	put_byte3_IAC_x_y(SB, TELOPT_NAWS);
 
 	/* Send width and height as 16-bit big-endian, escaping IAC bytes */
 	get_terminal_width_height(0, &width, &height);
 	log1("C:SB NAWS %dx%d", width, height);
-	put_iac_byte_escaped(width >> 8);
-	put_iac_byte_escaped(width);
-	put_iac_byte_escaped(height >> 8);
-	put_iac_byte_escaped(height);
+	put_byte_iac_escaped(width >> 8);
+	put_byte_iac_escaped(width);
+	put_byte_iac_escaped(height >> 8);
+	put_byte_iac_escaped(height);
 
-	put_iac2_x_y(IAC, SE);
+	put_byte2_x_y(IAC, SE);
 }
 #endif
 
@@ -375,19 +361,21 @@ static void put_iac_naws(void)
 //
 // TELOPT_NAWS (31) - Window Size - local: we send our window size
 // - If server says: DO NAWS, it understands NAWS. We require this before
-// - sending SB NAWS ...
-// - We send window size during initial handshake and on window resize
+//   sending SB NAWS. Respond with WILL NAWS, then send initial SB NAWS.
+// - Send window size (SB NAWS) on every window resize from now on.
 //
 // TELOPT_TTYPE (24) - Terminal Type - local: we send our terminal type
 // - Response logic: one-shot.
-// - If server says DO TTYPE: send "IAC SB TTYPE 0 '$TERM' IAC SE"
+// - If server says DO TTYPE: send WILL TTYPE
+// - If server says SB TTYPE SEND: send "IAC SB TTYPE 0 '$TERM' IAC SE"
 //
 // TELOPT_NEW_ENVIRON (39) - Environment (Autologin) - local: we send our username
 // - Response logic: one-shot.
-// - If server says DO NEW_ENVIRON: send "IAC SB NEW_ENVIRON IS VAR 'USER' VALUE 'name' IAC SE"
+// - If server says DO NEW_ENVIRON: send WILL NEW_ENVIRON
+// - If server says SB NEW_ENVIRON SEND: send "IAC SB NEW_ENVIRON IS VAR 'USER' VALUE 'name' IAC SE"
 //
 // Unknown options:
-// Response: NONE - just ignore them
+// Response: reply WONT/DONT to a DO/WILL, ignore DONT/WONT
 // RFC1123 3.2.1  Option Negotiation
 // "A host MUST refuse (i.e, reply WONT/DONT to a DO/WILL) an unsupported option"
 // By protocol definition, an option is not in effect until BOTH sides agree.
@@ -418,121 +406,11 @@ static void put_iac_naws(void)
 //> rows
 //Rows currently set to 24.
 //^^^ server understood TTYPE but not NAWS. ?!
-static void handle_changes_in_options(void)
-{
-	stdin_to_net_t *conn = &G.s2n;
-	int count;
-
-	log1("changed:%x flags:%x", G.changes_seen, G.flags);
-
-	count = remaining_free_bytes(conn->size);
-
-	if (count >= 2 && G.dont_wont) {
-		dbg("C:%s %u", (G.dont_wont == DONT ? "DONT" : "WONT"),
-				G.dont_wont_opt);
-		put_iac(G.dont_wont);
-		put_iac(G.dont_wont_opt);
-		G.dont_wont = 0;
-		G.dont_wont_opt = 0;
-		count -= 2;
-	}
-
-	// As soon as we see any DO/DONT/WILL/WONT known to us,
-	// we assume it *is* a telnet server
-	// (we are not in "telnet www.kernel.org 80" scenario),
-	// and we respond to them, also expressing our own
-	// wishes: WILL NAWS etc. We send our WILLs once, all of them.
-	// We send actual SB with option contents after WILLs
-	// only if that option was requested.
-	// We repeatedly send only NAWS (when our window changes).
-	// Repeated DO requests are ignored.
-	if (G.changes_seen
-	 && (count >= G.echo_sga_response_size)
-	) {
-		if (G.changes_seen & CHANGED_ECHO) {
-			// Server said WILL/WONT ECHO - confirm every time
-			log1("C:%s ECHO", G.optstate_ECHO ? "DO" : "DONT");
-			put_iac3_IAC_x_y(G.optstate_ECHO ? DO : DONT, TELOPT_ECHO);
-		}
-		if (G.changes_seen & CHANGED_SGA) {
-			// Server said WILL SGA - confirm once
-			log1("C:DO SGA");
-			put_iac3_IAC_x_y(DO, TELOPT_SGA);
-			G.flags |= FLAGS_SGA_SEEN; // remember we did it
-		}
-		G.changes_seen &= ~(CHANGED_ECHO|CHANGED_SGA);
-
-		if (!(G.flags & INITIAL_SENT)) {
-			// From now on, we'll only do DO/DONT ECHO and maybe DO SGA
-			// in the "if (G.changes_seen)" block.
-			G.flags |= INITIAL_SENT;
-			G.echo_sga_response_size = (G.flags & FLAGS_SGA_SEEN) ? 3 : 6;
-
-			// Send initial IAC sequences for local options we want to advertise
-			// (there may be servers which send DO X only after we say WILL X)
-#if ENABLE_FEATURE_TELNET_WIDTH
-			log1("C:WILL %s", "NAWS");
-			put_iac3_IAC_x_y(WILL, TELOPT_NAWS);
-#endif
-#if ENABLE_FEATURE_TELNET_TTYPE
-			if (G.ttype) {
-				log1("C:WILL %s", "TTYPE");
-				put_iac3_IAC_x_y(WILL, TELOPT_TTYPE);
-			}
-#endif
-#if ENABLE_FEATURE_TELNET_AUTOLOGIN
-			if (G.autologin) {
-				log1("C:WILL %s", "NEW_ENVIRON");
-				put_iac3_IAC_x_y(WILL, TELOPT_NEW_ENVIRON);
-			}
-#endif
-		}
-	}
-
-	// If any of the checks below are true, then we know we
-	// went through INITIAL_SENT code path above.
-	// Therefore we always send WILL X before SB X...
-#if ENABLE_FEATURE_TELNET_WIDTH
-	if (remaining_free_bytes(conn->size) > MAX_NAWS_SIZE) {
-		if (G.changes_seen & CHANGED_NAWS) {
-			G.flags |= FLAGS_NAWS_ON; // remember we did it
-			G.changes_seen -= CHANGED_NAWS;
-			goto generate_naws;
-		}
-		// Handle window resize: send updated NAWS
-		if (G.got_SIGWINCH) {
-			// we know that INITIAL_SENT is set, signal handler checks that
- generate_naws:
-			// Clear the flag before put_iac_naws() to avoid race
-			G.got_SIGWINCH = 0;
-//log1("C:WILL %s", "NAWS, the second time, I'm telling you it's fine!");
-//put_iac3_IAC_x_y(WILL, TELOPT_NAWS);
-			put_iac_naws();
-		}
-	}
-#endif
-#if ENABLE_FEATURE_TELNET_TTYPE
-	if ((G.changes_seen & CHANGED_TTYPE)
-	 && remaining_free_bytes(conn->size) > 6 + 2 * TTYPE_MAXLEN
-	) {
-		log1("C:SB %s '%s'", "TTYPE", G.ttype);
-		put_iac_subopt_TTYPE(G.ttype);
-		G.ttype = NULL; // remember we did it
-		G.changes_seen -= CHANGED_TTYPE;
-	}
-#endif
-#if ENABLE_FEATURE_TELNET_AUTOLOGIN
-	if ((G.changes_seen & CHANGED_NEW_ENVIRON)
-	 && remaining_free_bytes(conn->size) > 12 + 2 * AUTOLOGIN_MAXLEN
-	) {
-		log1("C:SB %s '%s'", "NEW_ENVIRON", G.autologin);
-		put_iac_subopt_NEW_ENVIRON(G.autologin);
-		G.autologin = NULL; // remember we did it
-		G.changes_seen -= CHANGED_NEW_ENVIRON;
-	}
-#endif
-}
-
+//
+// Testing with telehack.com:
+// This server slightly misbehaves if we don't wait for its
+// SB TTYPE/NEW_ENVIRON SEND before sending our info.
+// It has an "aquarium" program which allows to test dynamic NAWS.
 static void announce_rawmode(void)
 {
 	printf("\r\nEntering %s mode"
@@ -629,6 +507,7 @@ static void in2net_update(void)
 		return;
 	}
 	/* Write if we have data, or option or NAWS changes to send */
+	dbg("want_write21:%d", G.s2n.size > 0 || G_changes_or_WINCH != 0);
 	ioloop_want_write21(c, G.s2n.size > 0 || G_changes_or_WINCH != 0);
 }
 
@@ -640,14 +519,18 @@ static void net2out_update(void)
 {
 	connection_t *c = &G.conn;
 
-	if (c->f12.write_fd < 0) /* this flow is finished */
+	if (c->f12.write_fd < 0) // this flow is finished
 		return;
-	if (c->f12.read_fd >= 0)
-		ioloop_want_read12(c, G.n2s.size < BUFSIZE);
-	else if (G.n2s.size == 0) { /* buffer drained and network read EOF */
+	if (c->f12.read_fd >= 0) {
+		// Read and process more data unless: full buffer, or verb response is pending
+		dbg("want_read12:%d", G.n2s.size < BUFSIZE && !G.opt_response_verb);
+		ioloop_want_read12(c, G.n2s.size < BUFSIZE && !G.opt_response_verb);
+	}
+	else if (G.n2s.size == 0) { // buffer drained and network read EOF
 		exit_if_no_fds(ioloop_flow12_forget_write_fd(c)); //NET2OUT
 		return;
 	}
+	dbg("want_write12:%d", G.n2s.size > 0);
 	ioloop_want_write12(c, G.n2s.size > 0);
 }
 
@@ -724,12 +607,126 @@ static int read_from_stdin(void *this UNUSED_PARAM)
 	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
+static void handle_changes_in_options(void)
+{
+	stdin_to_net_t *conn = &G.s2n;
+	int count;
+
+	count = remaining_free_bytes(conn->size);
+
+	log1("changed:%x flags:%x count:%d", G.changes_seen, G.flags, count);
+	if (count >= 3 && G.opt_response_verb) {
+		log1("C:%s %u", (G.opt_response_verb == DONT ? "DONT" : "WONT"),
+				G.opt_response_char);
+		put_byte3_IAC_x_y(G.opt_response_verb, G.opt_response_char);
+		G.opt_response_verb = 0;
+		G.opt_response_char = 0;
+		dbg("want_read12:%d", G.n2s.size < BUFSIZE);
+		ioloop_want_read12(&G.conn, G.n2s.size < BUFSIZE);
+		count -= 3;
+	}
+
+	// As soon as we see any DO/DONT/WILL/WONT known to us,
+	// we assume it *is* a telnet server
+	// (we are not in "telnet www.kernel.org 80" scenario),
+	// and we respond to them, also expressing our own
+	// wishes: WILL NAWS etc. We send our WILLs once, all of them.
+	// We send actual SB with option contents after WILLs
+	// only if that option was requested.
+	// We repeatedly send only NAWS (when our window changes).
+	if (G.changes_seen
+	 && (count >= G.echo_sga_response_size)
+	) {
+		if (G.changes_seen & CHANGED_ECHO) {
+			// Server said WILL/WONT ECHO - confirm every time
+			log1("C:%s ECHO", G.optstate_ECHO ? "DO" : "DONT");
+			put_byte3_IAC_x_y(G.optstate_ECHO ? DO : DONT, TELOPT_ECHO);
+			count -= 3;
+		}
+		if (G.changes_seen & CHANGED_SGA) {
+			// Server said WILL SGA - confirm once
+			log1("C:DO SGA");
+			put_byte3_IAC_x_y(DO, TELOPT_SGA);
+			count -= 3;
+			G.flags |= FLAGS_SGA_SEEN; // remember we did it
+		}
+		G.changes_seen &= ~(CHANGED_ECHO|CHANGED_SGA);
+
+		if (!(G.flags & INITIAL_SENT)) {
+			// From now on, we'll only do DO/DONT ECHO and maybe DO SGA
+			// in the "if (G.changes_seen)" block.
+			G.flags |= INITIAL_SENT;
+			G.echo_sga_response_size = (G.flags & FLAGS_SGA_SEEN) ? 3 : 6;
+
+			// Send initial IAC sequences for local options we want to advertise
+			// (there may be servers which send DO X only after we say WILL X)
+#if ENABLE_FEATURE_TELNET_WIDTH
+			log1("C:WILL %s", "NAWS");
+			put_byte3_IAC_x_y(WILL, TELOPT_NAWS);
+			count -= 3;
+#endif
+#if ENABLE_FEATURE_TELNET_TTYPE
+			if (G.ttype) {
+				log1("C:WILL %s", "TTYPE");
+				put_byte3_IAC_x_y(WILL, TELOPT_TTYPE);
+				count -= 3;
+			}
+#endif
+#if ENABLE_FEATURE_TELNET_AUTOLOGIN
+			if (G.autologin) {
+				log1("C:WILL %s", "NEW_ENVIRON");
+				put_byte3_IAC_x_y(WILL, TELOPT_NEW_ENVIRON);
+				count -= 3;
+			}
+#endif
+		}
+	}
+
+#if ENABLE_FEATURE_TELNET_WIDTH
+	if (count > MAX_NAWS_SIZE) {
+		if (G.changes_seen & CHANGED_NAWS) {
+			G.changes_seen -= CHANGED_NAWS;
+			goto generate_naws;
+		}
+		// Handle window resize: send updated NAWS
+		if (G.got_SIGWINCH) {
+			// we know that INITIAL_SENT is set, signal handler checks that
+ generate_naws:
+			// Clear the flag before put_iac_naws() to avoid race
+			G.got_SIGWINCH = 0;
+//log1("C:WILL %s", "NAWS, the second time, I'm telling you it's fine!");
+//put_byte3_IAC_x_y(WILL, TELOPT_NAWS);
+			put_iac_naws();
+		}
+	}
+#endif
+#if ENABLE_FEATURE_TELNET_TTYPE
+	if ((G.changes_seen & CHANGED_TTYPE)
+	 && remaining_free_bytes(conn->size) > 6 + 2 * TTYPE_MAXLEN
+	) {
+		log1("C:SB %s '%s'", "TTYPE", G.ttype);
+		put_iac_subopt_TTYPE(G.ttype);
+		G.changes_seen -= CHANGED_TTYPE;
+	}
+#endif
+#if ENABLE_FEATURE_TELNET_AUTOLOGIN
+	if ((G.changes_seen & CHANGED_NEW_ENVIRON)
+	 && remaining_free_bytes(conn->size) > 12 + 2 * AUTOLOGIN_MAXLEN
+	) {
+		log1("C:SB %s '%s'", "NEW_ENVIRON", G.autologin);
+		put_iac_subopt_NEW_ENVIRON(G.autologin);
+		G.changes_seen -= CHANGED_NEW_ENVIRON;
+	}
+#endif
+}
+
 static int write_to_net(void *this UNUSED_PARAM)
 {
 	stdin_to_net_t *conn = &G.s2n;
 	int count;
 
 	/* Do we have option or NAWS changes to handle? */
+	dbg("changes:0x%08x", G_changes_or_WINCH);
 	if (G_changes_or_WINCH)
 		handle_changes_in_options(); /* yes */
 
@@ -761,6 +758,19 @@ static int write_to_net(void *this UNUSED_PARAM)
 	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
+#if DEBUG
+static void set_input_state(int new_state, int c)
+{
+	if (G.input_state != new_state) {
+		G.input_state = new_state;
+		dbg("input_state=%d at char:0x%02x '%c'", new_state, c,
+			c >= 32 && c < 127 ? c : '.');
+	}
+}
+# define SET_INPUT_STATE(state, c) set_input_state(state, c)
+#else
+# define SET_INPUT_STATE(state, c) (G.input_state = (state))
+#endif
 static int read_from_net(void *this UNUSED_PARAM)
 {
 	net_to_stdout_t *conn = &G.n2s;
@@ -779,7 +789,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 	dst = BUF_NET2TTY + conn->rdidx;
 	count = safe_read(netfd, dst, count); /* (== G.conn.f12.read_fd) */
 	dbg("read_from_net bytes:%d input_state:%d %s",
-		count, conn->input_state, bin_to_hex(dst, count > 0 ? count : 0));
+		count, G.input_state, bin_to_hex(dst, count > 0 ? count : 0));
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
@@ -806,7 +816,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 	oldstate_ECHO = G.optstate_ECHO;
 
 	/* Optimization: do not load/store-in-place if unnecessary */
-	if (conn->input_state == TS_NORMAL) {
+	if (G.input_state == TS_NORMAL) {
 		while (count != 0 && *dst != IAC && *dst != '\r')
 			count--, dst++;
 	}
@@ -819,22 +829,22 @@ static int read_from_net(void *this UNUSED_PARAM)
 	while (--count >= 0) {
 		c = *src++;
 
-		switch (conn->input_state) {
+		switch (G.input_state) {
 			int will;
 		case TS_NORMAL:
  normal:
 			if (c == IAC) {
-				SET_INPUT_STATE(conn, TS_IAC, c);
+				SET_INPUT_STATE(TS_IAC, c);
 				continue;
 			}
 			if (c == '\r') {
-				SET_INPUT_STATE(conn, TS_CR, c);
+				SET_INPUT_STATE(TS_CR, c);
 			}
 			*dst++ = c;
 			continue;
 
 		case TS_CR:
-			SET_INPUT_STATE(conn, TS_NORMAL, c);
+			SET_INPUT_STATE(TS_NORMAL, c);
 			if (c == '\0') /* Skip NUL after CR (telnet EOL: CR NUL) */
 				continue;
 			goto normal;
@@ -843,17 +853,17 @@ static int read_from_net(void *this UNUSED_PARAM)
 			if (c == IAC) {
 				/* IAC IAC -> single IAC */
 				*dst++ = c;
-				SET_INPUT_STATE(conn, TS_NORMAL, c);
+				SET_INPUT_STATE(TS_NORMAL, c);
 			} else if (c == SB) {
-				conn->negotiation_verb = 0xff; /* reuse as counter */
-				SET_INPUT_STATE(conn, TS_SUB1, c);
+				G.negotiation_verb = 0xff; /* reuse as counter */
+				SET_INPUT_STATE(TS_SUB1, c);
 				log1("S:SB %d", count ? *src : 0);
 			} else if (c == WILL || c == WONT || c == DO || c == DONT) { /* 251-254 */
-				conn->negotiation_verb = c;
-				SET_INPUT_STATE(conn, TS_OPT, c);
+				G.negotiation_verb = c;
+				SET_INPUT_STATE(TS_OPT, c);
 			} else {
 				/* Unknown IAC command, ignore */
-				SET_INPUT_STATE(conn, TS_NORMAL, c);
+				SET_INPUT_STATE(TS_NORMAL, c);
 			}
 			break;
 
@@ -861,12 +871,12 @@ static int read_from_net(void *this UNUSED_PARAM)
 #if VERBOSE
 			{
 				static const char verbs[] ALIGN1 = "WILL\0""WONT\0""DO\0""DONT";
-				log1("S:%s %d", nth_string(verbs, conn->negotiation_verb - WILL), c);
+				log1("S:%s %d", nth_string(verbs, G.negotiation_verb - WILL), c);
 			}
 #endif
 			/* Process option negotiation */
-			will = (conn->negotiation_verb == WILL);
-			if (will || conn->negotiation_verb == WONT) {
+			will = (G.negotiation_verb == WILL);
+			if (will || G.negotiation_verb == WONT) {
 				switch (c) {
 				case TELOPT_ECHO: /* Remote option: server echoes our typing */
 					G.optstate_ECHO = will;
@@ -877,46 +887,46 @@ static int read_from_net(void *this UNUSED_PARAM)
 					break;
 				default:
 					if (will) {
-						G.dont_wont = DONT;
-						G.dont_wont_opt = c;
+						G.opt_response_verb = DONT;
+						G.opt_response_char = c;
 					}
 					break;
 				}
-			} else if (conn->negotiation_verb == DO) {
+			} else if (G.negotiation_verb == DO) {
 				switch (c) {
 #if ENABLE_FEATURE_TELNET_TTYPE
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
 					log1("TTYPE:'%s' %ssetting CHANGED_TTYPE", G.ttype, G.ttype ? "" : "not ");
-					if (!G.ttype)
-						goto refuse;
-					G.changes_seen |= CHANGED_TTYPE;
+					if (!G.ttype) goto refuse;
+					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
 					break;
 #endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 				case TELOPT_NEW_ENVIRON: /* Local option: we send username */
-					if (!G.autologin)
-						goto refuse;
-					G.changes_seen |= CHANGED_NEW_ENVIRON;
+					if (!G.autologin) goto refuse;
+					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
 					break;
 #endif
 #if ENABLE_FEATURE_TELNET_WIDTH
 				case TELOPT_NAWS: /* Local option: we send window size */
-					if (!(G.flags & FLAGS_NAWS_ON))
-						G.changes_seen |= CHANGED_NAWS;
+					// we are sending our WILL during INITIAL_SENT, no need to ack this DO again
+					G.changes_seen |= CHANGED_NAWS; // "send initial NAWS"
+					G.flags |= FLAGS_RECORD_WINCH;  // "ok to record WINCH in signal handler"
 					break;
 #endif
 				default:
 #if ENABLE_FEATURE_TELNET_TTYPE || ENABLE_FEATURE_TELNET_AUTOLOGIN
  refuse:
 #endif
-					G.dont_wont = WONT;
-					G.dont_wont_opt = c;
+					dbg("pending WONT %d", c);
+					G.opt_response_verb = WONT;
+					G.opt_response_char = c;
 					break;
 				}
 			} /* else: "DONT <something>": ignore */
 
-			SET_INPUT_STATE(conn, TS_NORMAL, c);
-			if (G.dont_wont) /* can't buffer more than one DONT/WONT response, have to stop */
+			SET_INPUT_STATE(TS_NORMAL, c);
+			if (G.opt_response_verb) // can't buffer more than one response, have to stop
 				goto stop_processing;
 			break;
 
@@ -924,13 +934,22 @@ static int read_from_net(void *this UNUSED_PARAM)
 			/* Avoid being stuck in TS_SUB1 forever (with detours into TS_SUB2)
 			 * if IAC SE is never seen (buggy server response?).
 			 */
-			if (--conn->negotiation_verb == 0) {
+			if (--G.negotiation_verb == 0) {
 				log1("unterminated SB (server bug?)");
-				SET_INPUT_STATE(conn, TS_NORMAL, c);
-			} else
-			/* Skip over subnegotiation bytes until we see IAC */
-			if (c == IAC) {
-				SET_INPUT_STATE(conn, TS_SUB2, c);
+				SET_INPUT_STATE(TS_NORMAL, c);
+			} else {
+				// We are only interested in seeing these two subnegs:
+				// SB TTYPE SEND       // FA 18 01 "send me TTYPE"
+				// SB NEW-ENVIRON SEND // FA 27 01 "send me variables"
+				// Extremely crude way to implement this:
+				if (c == TELOPT_TTYPE && G.ttype)
+					G.changes_seen |= CHANGED_TTYPE;
+				if (c == TELOPT_NEW_ENVIRON && G.autologin)
+					G.changes_seen |= CHANGED_NEW_ENVIRON;
+				// Skip over any other subnegotiation bytes until we see IAC
+				if (c == IAC) {
+					SET_INPUT_STATE(TS_SUB2, c);
+				}
 			}
 			break;
 
@@ -938,10 +957,10 @@ static int read_from_net(void *this UNUSED_PARAM)
 			/* After IAC in subnegotiation, check for SE */
 			if (c == SE) {
 				/* End of subnegotiation */
-				SET_INPUT_STATE(conn, TS_NORMAL, c);
+				SET_INPUT_STATE(TS_NORMAL, c);
 			} else {
 				/* IAC followed by something other than SE, back to SUB1 */
-				SET_INPUT_STATE(conn, TS_SUB1, c);
+				SET_INPUT_STATE(TS_SUB1, c);
 			}
 			break;
 		}
@@ -963,7 +982,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 	conn->size += count;
 	conn->rdidx = (conn->rdidx + count) & BUFMASK;
 
-	dbg("read_from_net: user bytes:%d input_state:%d", count, conn->input_state);
+	dbg("read_from_net: user bytes:%d input_state:%d", count, G.input_state);
  update:
 	/* Option changes may need to be sent (IN2NET), buffer may be full,
 	 * may have data for stdout, or EOF (NET2OUT) */
@@ -1076,7 +1095,7 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 //as "always ready", use zero timeout while such flows are polled.
 	G.conn.f21.write_fd = netfd;
 	if (TS_NORMAL != 0)
-		G.n2s.input_state = TS_NORMAL;
+		G.input_state = TS_NORMAL;
 
 	ioloop_insert_conn(&G.io, &G.conn);
 	/* Buffers are empty: read both stdin and netfd */
