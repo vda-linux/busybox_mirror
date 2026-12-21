@@ -1046,6 +1046,8 @@ static xhash *iamarray(var *a)
 		a = a->x.parent;
 
 	if (!(a->type & VF_ARRAY)) {
+		if (a->type & VF_WALK)
+			bb_simple_error_msg_and_die("can't use scalar as array");
 		a->type |= VF_ARRAY;
 		a->x.array = hash_init();
 	}
