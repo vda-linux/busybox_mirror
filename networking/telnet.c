@@ -24,15 +24,6 @@
 //config:	Telnet is an interface to the TELNET protocol, but is also commonly
 //config:	used to test other simple protocols.
 //config:
-//config:config FEATURE_TELNET_TTYPE
-//config:	bool "Pass TERM type to remote host"
-//config:	default y
-//config:	depends on TELNET
-//config:	help
-//config:	Setting this option will forward the TERM environment variable to the
-//config:	remote host you are connecting to. This is useful to make sure that
-//config:	things like ANSI colors and other control sequences behave.
-//config:
 //config:config FEATURE_TELNET_AUTOLOGIN
 //config:	bool "Pass USER type to remote host"
 //config:	default y
@@ -80,12 +71,6 @@
 # define TELOPT_TTYPE 24  /* terminal type */
 # define TELOPT_NAWS  31  /* window size */
 #endif
-
-#define SUPPORT_FOR_LOCAL_OPTS (0 \
-	|| ENABLE_FEATURE_TELNET_WIDTH \
-	|| ENABLE_FEATURE_TELNET_TTYPE \
-	|| ENABLE_FEATURE_TELNET_AUTOLOGIN \
-	)
 
 // -v option
 #define VERBOSE 0
@@ -142,14 +127,14 @@ typedef unsigned char byte;
  * it polls the fd. The fd fields are still checked (< 0: this side is done).
  * Flows' state is in G.n2s and G.s2n.
  */
-typedef struct stdin_to_net {
+typedef struct stdin2net {
 	int rdidx, wridx, size;
 	//byte buf[BUFSIZE];
-} stdin_to_net_t;
-typedef struct net_to_stdout {
+} stdin2net_t;
+typedef struct net2stdout {
 	int rdidx, wridx, size;
 	//byte buf[BUFSIZE];
-} net_to_stdout_t;
+} net2stdout_t;
 
 struct globals {
 	unsigned flags;
@@ -184,13 +169,13 @@ struct globals {
 	byte            input_state;
 	byte            negotiation_verb;
 
-	IF_VERBOSE(                 unsigned verbose;)
-	IF_FEATURE_TELNET_TTYPE(    const char *ttype;)
+	IF_VERBOSE(unsigned verbose;)
+	const char      *ttype;
 	IF_FEATURE_TELNET_AUTOLOGIN(const char *autologin;)
 	ioloop_state_t  io;
 	connection_t    conn;
-	stdin_to_net_t  s2n;
-	net_to_stdout_t n2s;
+	stdin2net_t     s2n;
+	net2stdout_t    n2s;
 	struct termios  termios_def;
 	struct termios  termios_raw;
 // buf[] arrays in conn structs are conceptually cleaner, but they
@@ -328,17 +313,18 @@ static int remaining_free_bytes(void)
 // for output to be possible. On write error, it empties the buffer.
 static void ensure_free_bytes(int n)
 {
+	stdin2net_t *iobuf = &G.s2n;
 	connection_t *conn = &G.conn;
 
 	if (conn->f21.write_fd < 0)
 		goto closed; // this flow is finished already
 
-	while (G.s2n.size >= BUFSIZE - n) {
+	while (iobuf->size >= BUFSIZE - n) {
 		int count;
  again:
-		count = MIN(BUFSIZE - G.s2n.wridx, G.s2n.size);
-		count = BUFSIZE - G.s2n.wridx;
-		count = safe_write(netfd, BUF_TTY2NET + G.s2n.wridx, count);
+		count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
+		count = BUFSIZE - iobuf->wridx;
+		count = safe_write(netfd, BUF_TTY2NET + iobuf->wridx, count);
 		if (count < 0) {
 			if (errno == EAGAIN) {
 				struct pollfd pfd[1];
@@ -353,24 +339,24 @@ static void ensure_free_bytes(int n)
 			// Eat all output
 			goto closed;
 		}
-		G.s2n.size -= count;
-		G.s2n.wridx = (G.s2n.wridx + count) & BUFMASK;
+		iobuf->size -= count;
+		iobuf->wridx = (iobuf->wridx + count) & BUFMASK;
 	}
 	return;
  closed:
 	// Eat all output
-	G.s2n.size = 0;
-	G.s2n.wridx = 0;
-	G.s2n.rdidx = 0;
+	iobuf->size = 0;
+	iobuf->wridx = 0;
+	iobuf->rdidx = 0;
 }
 
 static void put_byte(int c)
 {
-	stdin_to_net_t *conn = &G.s2n;
+	stdin2net_t *iobuf = &G.s2n;
 	/* Write directly to stdin2net buffer */
-	BUF_TTY2NET[conn->rdidx] = c; /* "... & 0xff" is implicit */
-	conn->rdidx = (conn->rdidx + 1) & BUFMASK;
-	conn->size++;
+	BUF_TTY2NET[iobuf->rdidx] = c; /* "... & 0xff" is implicit */
+	iobuf->rdidx = (iobuf->rdidx + 1) & BUFMASK;
+	iobuf->size++;
 }
 
 static void put_byte2_msb_lsb(unsigned x_y)
@@ -380,7 +366,6 @@ static void put_byte2_msb_lsb(unsigned x_y)
 }
 #define put_byte2_x_y(x,y) put_byte2_msb_lsb(((x)<<8) + (y))
 
-#if SUPPORT_FOR_LOCAL_OPTS
 static void put_byte4_msb_lsb(unsigned x_y_z_t)
 {
 	put_byte2_msb_lsb(x_y_z_t >> 16);
@@ -397,7 +382,6 @@ static void put_byte_iac_escaped(int c)
 	if (c == IAC)
 		put_byte(IAC);
 }
-#endif
 
 static void put_byte3_IAC_x_y_merged(unsigned wwdd_and_c)
 {
@@ -407,7 +391,6 @@ static void put_byte3_IAC_x_y_merged(unsigned wwdd_and_c)
 #define put_byte3_IAC_x_y(wwdd,c) \
 	put_byte3_IAC_x_y_merged(((wwdd)<<8) + (c))
 
-#if ENABLE_FEATURE_TELNET_TTYPE
 static void put_iac_subopt_TTYPE(const char *p)
 {
 	put_byte4_x_y_z_t(IAC, SB, TELOPT_TTYPE, 0);
@@ -417,7 +400,6 @@ static void put_iac_subopt_TTYPE(const char *p)
 
 	put_byte2_x_y(IAC, SE);
 }
-#endif
 
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 static void put_iac_subopt_NEW_ENVIRON(const char *p)
@@ -539,21 +521,22 @@ static void put_iac_naws(void)
  */
 static void in2net_update(void)
 {
-	connection_t *c = &G.conn;
+	stdin2net_t *iobuf = &G.s2n;
+	connection_t *conn = &G.conn;
 
-	if (c->f21.write_fd < 0) /* this flow is finished */
+	if (conn->f21.write_fd < 0) /* this flow is finished */
 		return;
-	if (c->f21.read_fd >= 0)
-		ioloop_want_read21(c, G.s2n.size < BUFSIZE);
-	else if (G.s2n.size == 0) {
+	if (conn->f21.read_fd >= 0)
+		ioloop_want_read21(conn, iobuf->size < BUFSIZE);
+	else if (iobuf->size == 0) {
 		/* buffer drained and stdin EOF - signal EOF to server */
-		shutdown(netfd, SHUT_WR); /* (== c->f21.write_fd) */
-		exit_if_no_fds(ioloop_flow21_drop_write_fd(c)); //IN2NET
+		shutdown(netfd, SHUT_WR); // conn->f21.write_fd
+		exit_if_no_fds(ioloop_flow21_drop_write_fd(conn)); //IN2NET
 		return;
 	}
 	/* Write if we have data, or option or NAWS changes to send */
-	dbg("want_write21:%d", G.s2n.size > 0 || G_changes_or_WINCH != 0);
-	ioloop_want_write21(c, G.s2n.size > 0 || G_changes_or_WINCH != 0);
+	dbg("want_write21:%d", iobuf->size > 0 || G_changes_or_WINCH != 0);
+	ioloop_want_write21(conn, iobuf->size > 0 || G_changes_or_WINCH != 0);
 }
 
 /* Set polling status of NET2OUT flow (netfd -> stdout) according to its state.
@@ -562,21 +545,22 @@ static void in2net_update(void)
  */
 static void net2out_update(void)
 {
-	connection_t *c = &G.conn;
+	net2stdout_t *iobuf = &G.n2s;
+	connection_t *conn = &G.conn;
 
-	if (c->f12.write_fd < 0) // this flow is finished
+	if (conn->f12.write_fd < 0) // this flow is finished
 		return;
-	if (c->f12.read_fd >= 0) {
+	if (conn->f12.read_fd >= 0) {
 		// Read and process more data unless: full buffer
-		dbg("want_read12:%d", G.n2s.size < BUFSIZE);
-		ioloop_want_read12(c, G.n2s.size < BUFSIZE);
+		dbg("want_read12:%d", iobuf->size < BUFSIZE);
+		ioloop_want_read12(conn, iobuf->size < BUFSIZE);
 	}
-	else if (G.n2s.size == 0) { // buffer drained and network read EOF
-		exit_if_no_fds(ioloop_flow12_forget_write_fd(c)); //NET2OUT
+	else if (iobuf->size == 0) { // buffer drained and network read EOF
+		exit_if_no_fds(ioloop_flow12_forget_write_fd(conn)); //NET2OUT
 		return;
 	}
-	dbg("want_write12:%d", G.n2s.size > 0);
-	ioloop_want_write12(c, G.n2s.size > 0);
+	dbg("want_write12:%d", iobuf->size > 0);
+	ioloop_want_write12(conn, iobuf->size > 0);
 }
 
 static void handle_changes_in_options(void)
@@ -584,7 +568,7 @@ static void handle_changes_in_options(void)
 	enum {
 		NEED_BYTES_FOR_INITIAL = (3 * (2
 			+ ENABLE_FEATURE_TELNET_WIDTH
-			+ ENABLE_FEATURE_TELNET_TTYPE
+			+ 1 // TTYPE
 			+ ENABLE_FEATURE_TELNET_AUTOLOGIN
 			))
 	};
@@ -631,13 +615,11 @@ static void handle_changes_in_options(void)
 			put_byte3_IAC_x_y(WILL, TELOPT_NAWS);
 			count -= 3;
 #endif
-#if ENABLE_FEATURE_TELNET_TTYPE
 			if (G.ttype) {
 				log1("C:WILL %s", "TTYPE");
 				put_byte3_IAC_x_y(WILL, TELOPT_TTYPE);
 				count -= 3;
 			}
-#endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 			if (G.autologin) {
 				log1("C:WILL %s", "NEW_ENVIRON");
@@ -667,7 +649,6 @@ static void handle_changes_in_options(void)
 		}
 	}
 #endif
-#if ENABLE_FEATURE_TELNET_TTYPE
 	if ((G.changes_seen & SEND_TTYPE_RECVD)
 	 && remaining_free_bytes() > 6 + 2 * TTYPE_MAXLEN
 	) {
@@ -675,7 +656,6 @@ static void handle_changes_in_options(void)
 		put_iac_subopt_TTYPE(G.ttype);
 		G.changes_seen -= SEND_TTYPE_RECVD;
 	}
-#endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 	if ((G.changes_seen & SEND_ENVIRON_RECVD)
 	 && remaining_free_bytes() > 12 + 2 * AUTOLOGIN_MAXLEN
@@ -689,7 +669,7 @@ static void handle_changes_in_options(void)
 
 static int write_to_net(void *this UNUSED_PARAM)
 {
-	stdin_to_net_t *conn = &G.s2n;
+	stdin2net_t *iobuf = &G.s2n;
 	int count;
 
 	/* Do we have option or NAWS changes to handle? */
@@ -697,13 +677,13 @@ static int write_to_net(void *this UNUSED_PARAM)
 	if (G_changes_or_WINCH)
 		handle_changes_in_options(); /* yes */
 
-	// conn->size _can_ be zero on entry to this function (we are polled
+	// iobuf->size _can_ be zero on entry to this function (we are polled
 	// for writing if size > 0 or option changes are pending),
 	// but in this case handle_changes_in_options() adds data and grows size:
 	// with empty buffer, every pending change produces output.
 	// Thus count > 0 here.
-	count = MIN(BUFSIZE - conn->wridx, conn->size);
-	count = safe_write(netfd, BUF_TTY2NET + conn->wridx, count); /* (== G.conn.f21.write_fd) */
+	count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
+	count = safe_write(netfd, BUF_TTY2NET + iobuf->wridx, count); // G.conn.f21.write_fd
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
@@ -714,11 +694,11 @@ static int write_to_net(void *this UNUSED_PARAM)
 		return 0;
 	}
 
-	conn->size -= count;
-	conn->wridx = (conn->wridx + count) & BUFMASK;
-	if (conn->size == 0) {
-		conn->rdidx = 0;
-		conn->wridx = 0;
+	iobuf->size -= count;
+	iobuf->wridx = (iobuf->wridx + count) & BUFMASK;
+	if (iobuf->size == 0) {
+		iobuf->rdidx = 0;
+		iobuf->wridx = 0;
 	}
 	/* Buffer has more space now, maybe nothing more to write */
 	in2net_update();
@@ -741,27 +721,27 @@ static void set_input_state(int new_state, int c)
 
 static int read_from_net(void *this UNUSED_PARAM)
 {
-	net_to_stdout_t *conn = &G.n2s;
+	net2stdout_t *iobuf = &G.n2s;
 	int count;
 	byte *src, *dst;
 	byte c;
 	byte oldstate_ECHO;
 
-	count = BUFSIZE - conn->size;
+	count = BUFSIZE - iobuf->size;
 	//if (count == 0)
 	//	return 0; /* buffer full */
 	//we don't poll for reading if buffer is full
-	count = MIN(BUFSIZE - conn->rdidx, count); /* can't be zero */
+	count = MIN(BUFSIZE - iobuf->rdidx, count); /* can't be zero */
 
 	/* Read directly into circular buffer's linear fragment */
-	dst = BUF_NET2TTY + conn->rdidx;
-	count = safe_read(netfd, dst, count); /* (== G.conn.f12.read_fd) */
+	dst = BUF_NET2TTY + iobuf->rdidx;
+	count = safe_read(netfd, dst, count); // G.conn.f12.read_fd
 	dbg("read_from_net bytes:%d input_state:%d %s",
 		count, G.input_state, bin_to_hex(dst, count > 0 ? count : 0));
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
-		if (conn->size == 0) // we won't reach write_to_stdout(), say it here:
+		if (iobuf->size == 0) // we won't reach write_to_stdout(), say it here:
 			full_write1_str("EOF on read from foreign host\r\n");
 		/* Stop reading netfd (it's closed when IN2NET is done with it too) */
 		ioloop_flow12_drop_read_fd(&G.conn); // NET2OUT
@@ -863,13 +843,11 @@ static int read_from_net(void *this UNUSED_PARAM)
 				}
 			} else if (G.negotiation_verb == DO) {
 				switch (c) {
-#if ENABLE_FEATURE_TELNET_TTYPE
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
 					log1("TTYPE:'%s' %ssetting SEND_TTYPE_RECVD", G.ttype, G.ttype ? "" : "not ");
 					if (!G.ttype) goto refuse;
 					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
 					break;
-#endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 				case TELOPT_NEW_ENVIRON: /* Local option: we send username */
 					if (!G.autologin) goto refuse;
@@ -886,9 +864,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 //tcpsvd -vE 127.0.0.1 23 printf '\xFF\xFD\x20\xFF\xFD\x23login:\n'
 // We should respond negatively to both and _not lose text_ too.
 				default:
-#if ENABLE_FEATURE_TELNET_TTYPE || ENABLE_FEATURE_TELNET_AUTOLOGIN
  refuse:
-#endif
 					dbg("pending WONT %d", c);
 					ensure_free_bytes(3);
 					put_byte3_IAC_x_y(WONT, c);
@@ -946,9 +922,9 @@ static int read_from_net(void *this UNUSED_PARAM)
 	}
 
 	/* Update circular buffer: only the compacted data */
-	count = dst - (BUF_NET2TTY + conn->rdidx);
-	conn->size += count;
-	conn->rdidx = (conn->rdidx + count) & BUFMASK;
+	count = dst - (BUF_NET2TTY + iobuf->rdidx);
+	iobuf->size += count;
+	iobuf->rdidx = (iobuf->rdidx + count) & BUFMASK;
 
 	dbg("read_from_net: user bytes:%d input_state:%d", count, G.input_state);
  update:
@@ -962,19 +938,19 @@ static int read_from_net(void *this UNUSED_PARAM)
 // Read from stdin, IAC-escape it, convert all line terminators to \r\n.
 static int read_from_stdin(void *this UNUSED_PARAM)
 {
-	stdin_to_net_t *conn = &G.s2n;
+	stdin2net_t *iobuf = &G.s2n;
 	int count, rem, expand_count;
 	byte *start, *src, *end;
 	byte c;
 
-	count = BUFSIZE - conn->size;
-	count = MIN(BUFSIZE - conn->rdidx, count);
+	count = BUFSIZE - iobuf->size;
+	count = MIN(BUFSIZE - iobuf->rdidx, count);
 	count /= 2; /* Reserve room for worst-case expansion */
 	if (count == 0)
 		return 0;
 
-	start = BUF_TTY2NET + conn->rdidx;
-	count = safe_read(STDIN_FILENO, start, count); /* (== G.conn.f21.read_fd) */
+	start = BUF_TTY2NET + iobuf->rdidx;
+	count = safe_read(STDIN_FILENO, start, count); // G.conn.f21.read_fd
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
@@ -1022,8 +998,8 @@ static int read_from_stdin(void *this UNUSED_PARAM)
 		count += expand_count;
 	}
 
-	conn->size += count;
-	conn->rdidx = (conn->rdidx + count) & BUFMASK;
+	iobuf->size += count;
+	iobuf->rdidx = (iobuf->rdidx + count) & BUFMASK;
 
 	if (found_escape)
 		show_menu(); /* may set G.changes_seen */
@@ -1036,12 +1012,12 @@ static int read_from_stdin(void *this UNUSED_PARAM)
 // No conversion here: data is processed by "read from net" finction
 static int write_to_stdout(void *this UNUSED_PARAM)
 {
-	net_to_stdout_t *conn = &G.n2s;
-	int wr = MIN(BUFSIZE - conn->wridx, conn->size);
-	ssize_t count;
+	net2stdout_t *iobuf = &G.n2s;
+	int count;
 
-	dbg("write_to_stdout: wr:%d %s", wr, bin_to_hex(BUF_NET2TTY + conn->wridx, wr));
-	count = safe_write(STDOUT_FILENO, BUF_NET2TTY + conn->wridx, wr); /* (== G.conn.f12.write_fd) */
+	count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
+	dbg("write_to_stdout: wr:%d %s", count, bin_to_hex(BUF_NET2TTY + iobuf->wridx, count));
+	count = safe_write(STDOUT_FILENO, BUF_NET2TTY + iobuf->wridx, count); // G.conn.f12.write_fd
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
@@ -1052,11 +1028,11 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 		return 0;
 	}
 
-	conn->wridx = (conn->wridx + count) & BUFMASK;
-	conn->size -= count;
-	if (conn->size == 0) {
-		conn->rdidx = 0;
-		conn->wridx = 0;
+	iobuf->wridx = (iobuf->wridx + count) & BUFMASK;
+	iobuf->size -= count;
+	if (iobuf->size == 0) {
+		iobuf->rdidx = 0;
+		iobuf->wridx = 0;
 		if (G.conn.f12.read_fd < 0)
 			full_write1_str("EOF on read from foreign host\r\n");
 	}
@@ -1074,12 +1050,10 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 
 	INIT_G();
 
-#if ENABLE_FEATURE_TELNET_TTYPE
 	G.ttype = getenv("TERM");
 	/* Sanity check (overlong strings won't fit the buffers) */
-	if (G.ttype && strlen(G.ttype) > TTYPE_MAXLEN)
+	if (G.ttype && strlen(G.ttype) >= TTYPE_MAXLEN)
 		G.ttype = NULL;
-#endif
 	opts = getopt32(argv, ""IF_VERBOSE("^")
 		IF_FEATURE_TELNET_AUTOLOGIN("al:")IF_VERBOSE("v")
 		IF_VERBOSE("\0" "vv")
@@ -1092,7 +1066,7 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 		G.autologin = getenv("USER");
 	}
 	/* Sanity check (overlong strings won't fit the buffers) */
-	if (G.autologin && strlen(G.autologin) > AUTOLOGIN_MAXLEN)
+	if (G.autologin && strlen(G.autologin) >= AUTOLOGIN_MAXLEN)
 		G.autologin = NULL;
 #endif
 	argv += optind;
