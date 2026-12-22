@@ -446,7 +446,7 @@ static int conn_has_no_fds(connection_t *conn)
 	return (conn->f12.read_fd & conn->f12.write_fd & conn->f21.read_fd & conn->f21.write_fd) < 0;
 }
 
-static int release_read_fd(connection_t *conn, ioloop_flow_t *f, int do_close)
+static int release_read_fd(connection_t *conn, int do_close, ioloop_flow_t *f)
 {
 	int fd = f->read_fd;
 
@@ -475,12 +475,12 @@ static int release_write_fd(connection_t *conn, int do_close, ioloop_flow_t *f)
 int FAST_FUNC ioloop_flow12_drop_read_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_read_fd(conn, &conn->f12, 1);
+	return release_read_fd(conn, /*close:*/ 1, &conn->f12);
 }
 int FAST_FUNC ioloop_flow21_drop_read_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_read_fd(conn, &conn->f21, 1);
+	return release_read_fd(conn, /*close:*/ 1, &conn->f21);
 }
 
 int FAST_FUNC ioloop_flow12_drop_write_fd(void *this)
@@ -497,12 +497,12 @@ int FAST_FUNC ioloop_flow21_drop_write_fd(void *this)
 //int FAST_FUNC ioloop_flow12_forget_read_fd(void *this)
 //{
 //	connection_t *conn = this;
-//	return release_read_fd(conn, &conn->f12, 0);
+//	return release_read_fd(conn, /*close:*/ 0, &conn->f12);
 //}
 int FAST_FUNC ioloop_flow21_forget_read_fd(void *this)
 {
 	connection_t *conn = this;
-	return release_read_fd(conn, &conn->f21, 0);
+	return release_read_fd(conn, /*close:*/ 0, &conn->f21);
 }
 
 int FAST_FUNC ioloop_flow12_forget_write_fd(void *this)
