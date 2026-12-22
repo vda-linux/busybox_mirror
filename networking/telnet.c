@@ -163,15 +163,13 @@ struct globals {
 
 	byte                word_aligned_bytes[4];
 #define changes_seen        word_aligned_bytes[0]
-#define CHANGED_ECHO        (1 << 0) // change was seen (WILL<->WONT)
-#define CHANGED_SGA         (1 << 2) // WILL SGA was seen (one-shot)
-#define CHANGED_NAWS        (1 << 1) // DO NAWS seen, and need to send initial/changed NAWS
-#define CHANGED_TTYPE       (1 << 3) // SB ... SEND seen
-#define CHANGED_NEW_ENVIRON (1 << 4) // SB ... SEND seen
+#define CHANGED_ECHO        (1 << 0) // change was seen (WILL<->WONT) or locally changed by user
+#define WILL_SGA_RECVD      (1 << 2) // WILL SGA was seen (one-shot)
+#define DO_NAWS_RECVD       (1 << 1) // DO NAWS seen: need to send initial NAWS
+#define SEND_TTYPE_RECVD    (1 << 3) // SB TTYPE SEND seen
+#define SEND_ENVIRON_RECVD  (1 << 4) // SB ENVIRON SEND seen
 // The second byte is changed async, by signal handler:
 #define got_SIGWINCH        word_aligned_bytes[1]
-#define opt_response_verb   word_aligned_bytes[2]
-#define opt_response_char   word_aligned_bytes[3]
 #define G_changes_or_WINCH  (*(uint32_t*)G.word_aligned_bytes)
 // The "shared word" trick is unsafe on only-word-store arches such as DEC Alpha or SHARC,
 // but Alpha retired in 2004 and SHARC does not run linux (it's a DSP).
@@ -183,7 +181,6 @@ struct globals {
 // We operate tty in rawmode only when echo ON (IOW: we saw server say that)
 #define OPT_ECHO_ON      1
 
-	byte            echo_sga_response_size;
 	byte            input_state;
 	byte            negotiation_verb;
 
@@ -209,11 +206,6 @@ struct globals {
 #define INIT_G() do { \
 	SET_PTR_TO_GLOBALS(xzalloc(sizeof(G))); \
 } while (0)
-
-static int remaining_free_bytes(int n)
-{
-	return BUFSIZE - n;
-}
 
 #if ENABLE_FEATURE_TELNET_WIDTH
 static void handle_SIGWINCH(int sig UNUSED_PARAM)
@@ -241,6 +233,135 @@ static void doexit(int ev)
 {
 	cookmode();
 	exit(ev);
+}
+
+static void announce_rawmode(void)
+{
+	printf("\r\nEntering %s mode"
+		"\r\nEscape character is '^%c'.\r\n", "character", ']'
+	);
+	rawmode();
+}
+static void announce_and_switch_to_rawmode(void)
+{
+	announce_rawmode();
+	rawmode();
+}
+static void announce_and_switch_to_cookmode(void)
+{
+	printf("\r\nEntering %s mode"
+		"\r\nEscape character is '^%c'.\r\n", "line", 'C'
+	);
+	cookmode();
+}
+
+static void show_menu(void)
+{
+	char b;
+
+	rawmode();
+
+	full_write1_str("\r\nConsole escape. Commands are:\r\n"
+			"l	go to line mode\r\n"
+			"c	go to character mode\r\n"
+			"z	suspend telnet\r\n"
+			"e	exit\r\n");
+	if (read(STDIN_FILENO, &b, 1) <= 0
+	 || b == 'e'
+	) {
+		doexit(EXIT_FAILURE);
+	}
+
+	switch (b) {
+	case 'l':
+		if (G.optstate_ECHO == OPT_ECHO_ON) { /* are we in rawmode? */
+			G.optstate_ECHO = OPT_ECHO_OFF;
+			announce_and_switch_to_cookmode();
+			goto echo_changed;
+		}
+		break;
+	case 'c':
+		if (G.optstate_ECHO != OPT_ECHO_ON) { /* OFF or UNKNOWN? (both operate as linemode) */
+			G.optstate_ECHO = OPT_ECHO_ON;
+			announce_rawmode(); /* no "_and_switch_": we are already in rawmode */
+ echo_changed:
+			if (G.flags & INITIAL_SENT)
+				G.changes_seen |= CHANGED_ECHO; /* inform the server at next send */
+			return;
+		}
+		break;
+	case 'z':
+		cookmode();
+		kill(0, SIGTSTP);
+		rawmode();
+		break;
+	}
+
+	full_write1_str("continuing...\r\n");
+
+	if (G.optstate_ECHO != OPT_ECHO_ON)
+		cookmode();
+}
+
+/* All fds are released: our only conn is closed in both directions, exit */
+static void exit_if_no_fds(int no_fds)
+{
+	if (no_fds) {
+		dbg("connection is closed");
+		doexit(EXIT_SUCCESS);
+	}
+}
+
+static int remaining_free_bytes(void)
+{
+       return BUFSIZE - G.s2n.size;
+}
+
+// There is a case where we have to send things to peer synchronously:
+// when we receive an unknown "WILL X"/"DO Y" and need to answer
+// "no, don't do that".
+// (Can record all such received commands and process them
+// without requiring sync writes, but code gets ugly fast.)
+//
+// This function will ensure we have N free bytes in s2n buffer on return.
+// If necessary, it sends data, and if necessary, sleeps waiting
+// for output to be possible. On write error, it empties the buffer.
+static void ensure_free_bytes(int n)
+{
+	connection_t *conn = &G.conn;
+
+	if (conn->f21.write_fd < 0)
+		goto closed; // this flow is finished already
+
+	while (G.s2n.size >= BUFSIZE - n) {
+		int count;
+ again:
+		count = MIN(BUFSIZE - G.s2n.wridx, G.s2n.size);
+		count = BUFSIZE - G.s2n.wridx;
+		count = safe_write(netfd, BUF_TTY2NET + G.s2n.wridx, count);
+		if (count < 0) {
+			if (errno == EAGAIN) {
+				struct pollfd pfd[1];
+				pfd[0].fd = netfd;
+				pfd[0].events = POLLOUT;
+				poll(pfd, 1, -1);
+//also die if POLLERR on input?
+				goto again;
+			}
+			// Error
+			exit_if_no_fds(ioloop_flow21_drop_write_fd(conn));
+			// Eat all output
+			goto closed;
+		}
+		G.s2n.size -= count;
+		G.s2n.wridx = (G.s2n.wridx + count) & BUFMASK;
+	}
+	return;
+ closed:
+	// Eat all output
+	G.s2n.size = 0;
+	G.s2n.wridx = 0;
+	G.s2n.rdidx = 0;
 }
 
 static void put_byte(int c)
@@ -383,7 +504,7 @@ static void put_iac_naws(void)
 // Testing at discworld.atuin.net:23 reveal servers often do NOT negotiate ECHO/SGA
 // in initial handshake while supporting NAWS and TTYPE:
 //telnet: S:DO 24 <--TTYPE
-//telnet: TTYPE:'xterm-256color' setting CHANGED_TTYPE
+//telnet: TTYPE:'xterm-256color' setting SEND_TTYPE_RECVD
 //LPmud version : DW OS v1.02 on port 4242.
 //telnet: changed:8 flags:8
 //telnet: C:SB TTYPE 'xterm-256color'
@@ -411,82 +532,6 @@ static void put_iac_naws(void)
 // This server slightly misbehaves if we don't wait for its
 // SB TTYPE/NEW_ENVIRON SEND before sending our info.
 // It has an "aquarium" program which allows to test dynamic NAWS.
-static void announce_rawmode(void)
-{
-	printf("\r\nEntering %s mode"
-		"\r\nEscape character is '^%c'.\r\n", "character", ']'
-	);
-	rawmode();
-}
-static void announce_and_switch_to_rawmode(void)
-{
-	announce_rawmode();
-	rawmode();
-}
-static void announce_and_switch_to_cookmode(void)
-{
-	printf("\r\nEntering %s mode"
-		"\r\nEscape character is '^%c'.\r\n", "line", 'C'
-	);
-	cookmode();
-}
-
-static void show_menu(void)
-{
-	char b;
-
-	rawmode();
-
-	full_write1_str("\r\nConsole escape. Commands are:\r\n"
-			"l	go to line mode\r\n"
-			"c	go to character mode\r\n"
-			"z	suspend telnet\r\n"
-			"e	exit\r\n");
-	if (read(STDIN_FILENO, &b, 1) <= 0
-	 || b == 'e'
-	) {
-		doexit(EXIT_FAILURE);
-	}
-
-	switch (b) {
-	case 'l':
-		if (G.optstate_ECHO == OPT_ECHO_ON) { /* are we in rawmode? */
-			G.optstate_ECHO = OPT_ECHO_OFF;
-			announce_and_switch_to_cookmode();
-			goto echo_changed;
-		}
-		break;
-	case 'c':
-		if (G.optstate_ECHO != OPT_ECHO_ON) { /* OFF or UNKNOWN? (both operate as linemode) */
-			G.optstate_ECHO = OPT_ECHO_ON;
-			announce_rawmode(); /* no "_and_switch_": we are already in rawmode */
- echo_changed:
-			if (G.flags & INITIAL_SENT)
-				G.changes_seen |= CHANGED_ECHO; /* inform the server at next send */
-			return;
-		}
-		break;
-	case 'z':
-		cookmode();
-		kill(0, SIGTSTP);
-		rawmode();
-		break;
-	}
-
-	full_write1_str("continuing...\r\n");
-
-	if (G.optstate_ECHO != OPT_ECHO_ON)
-		cookmode();
-}
-
-/* All fds are released: our only conn is closed in both directions, exit */
-static void exit_if_no_fds(int no_fds)
-{
-	if (no_fds) {
-		dbg("connection is closed");
-		doexit(EXIT_SUCCESS);
-	}
-}
 
 /* Set polling status of IN2NET flow (stdin -> netfd) according to its state.
  * If stdin is done and everything is sent: signal EOF to server,
@@ -522,9 +567,9 @@ static void net2out_update(void)
 	if (c->f12.write_fd < 0) // this flow is finished
 		return;
 	if (c->f12.read_fd >= 0) {
-		// Read and process more data unless: full buffer, or verb response is pending
-		dbg("want_read12:%d", G.n2s.size < BUFSIZE && !G.opt_response_verb);
-		ioloop_want_read12(c, G.n2s.size < BUFSIZE && !G.opt_response_verb);
+		// Read and process more data unless: full buffer
+		dbg("want_read12:%d", G.n2s.size < BUFSIZE);
+		ioloop_want_read12(c, G.n2s.size < BUFSIZE);
 	}
 	else if (G.n2s.size == 0) { // buffer drained and network read EOF
 		exit_if_no_fds(ioloop_flow12_forget_write_fd(c)); //NET2OUT
@@ -534,97 +579,19 @@ static void net2out_update(void)
 	ioloop_want_write12(c, G.n2s.size > 0);
 }
 
-static int read_from_stdin(void *this UNUSED_PARAM)
-{
-	stdin_to_net_t *conn = &G.s2n;
-	int count, rem, expand_count;
-	byte *start, *src, *end;
-	byte c;
-
-	count = BUFSIZE - conn->size;
-	count = MIN(BUFSIZE - conn->rdidx, count);
-	count /= 2; /* Reserve room for worst-case expansion */
-	if (count == 0)
-		return 0;
-
-	start = BUF_TTY2NET + conn->rdidx;
-	count = safe_read(STDIN_FILENO, start, count); /* (== G.conn.f21.read_fd) */
-	if (count <= 0) {
-		if (count < 0 && errno == EAGAIN)
-			return 0;
-		/* Error or EOF - stop reading stdin (it's not ours, don't close) */
-		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
-		in2net_update();
-		return 0;
-	}
-
-	/* First pass: scan forward counting characters that need expansion */
-	src = start;
-	expand_count = 0;
-	rem = count; /* Remaining bytes to scan */
-	do {
-		c = *src++;
-		if (c == 0x1d) {
-			/* Escape character - process bytes before it, then handle escape */
-			count -= rem; /* Drop the remaining tail */
-#define found_escape (rem != 0)
-			break;
-		}
-		if (c == IAC) {
-			expand_count++; /* IAC -> IAC IAC (one extra byte) */
-		} else if (c == '\r' || c == '\n') {
-			expand_count++; /* \r or \n -> \r\n (one extra byte) */
-		}
-	} while (--rem != 0);
-
-	if (expand_count != 0) {
-		/* Slow path: expand in place working backwards */
-		src = start + count - 1; /* Last read byte */
-		end = src + expand_count; /* Last byte after expansion */
-
-		/* As soon as src == end, the remaining bytes do not need processing (think about it!) */
-		while (src < end) {
-			c = *src--;
-			if (c == IAC) {
-				*end-- = IAC;
-			} else if (c == '\r' || c == '\n') {
-				*end-- = '\n';
-				c = '\r';
-			}
-			*end-- = c;
-		}
-		count += expand_count;
-	}
-
-	conn->size += count;
-	conn->rdidx = (conn->rdidx + count) & BUFMASK;
-
-	if (found_escape)
-		show_menu(); /* may set G.changes_seen */
-#undef found_escape
-
-	in2net_update();
-	return 0; /* (ioloop only checks for < 0: "conn is gone") */
-}
-
 static void handle_changes_in_options(void)
 {
-	stdin_to_net_t *conn = &G.s2n;
+	enum {
+		NEED_BYTES_FOR_INITIAL = (3 * (2
+			+ ENABLE_FEATURE_TELNET_WIDTH
+			+ ENABLE_FEATURE_TELNET_TTYPE
+			+ ENABLE_FEATURE_TELNET_AUTOLOGIN
+			))
+	};
 	int count;
 
-	count = remaining_free_bytes(conn->size);
-
+	count = remaining_free_bytes();
 	log1("changed:%x flags:%x count:%d", G.changes_seen, G.flags, count);
-	if (count >= 3 && G.opt_response_verb) {
-		log1("C:%s %u", (G.opt_response_verb == DONT ? "DONT" : "WONT"),
-				G.opt_response_char);
-		put_byte3_IAC_x_y(G.opt_response_verb, G.opt_response_char);
-		G.opt_response_verb = 0;
-		G.opt_response_char = 0;
-		dbg("want_read12:%d", G.n2s.size < BUFSIZE);
-		ioloop_want_read12(&G.conn, G.n2s.size < BUFSIZE);
-		count -= 3;
-	}
 
 	// As soon as we see any DO/DONT/WILL/WONT known to us,
 	// we assume it *is* a telnet server
@@ -635,7 +602,7 @@ static void handle_changes_in_options(void)
 	// only if that option was requested.
 	// We repeatedly send only NAWS (when our window changes).
 	if (G.changes_seen
-	 && (count >= G.echo_sga_response_size)
+	 && (count >= NEED_BYTES_FOR_INITIAL)
 	) {
 		if (G.changes_seen & CHANGED_ECHO) {
 			// Server said WILL/WONT ECHO - confirm every time
@@ -643,20 +610,19 @@ static void handle_changes_in_options(void)
 			put_byte3_IAC_x_y(G.optstate_ECHO ? DO : DONT, TELOPT_ECHO);
 			count -= 3;
 		}
-		if (G.changes_seen & CHANGED_SGA) {
+		if (G.changes_seen & WILL_SGA_RECVD) {
 			// Server said WILL SGA - confirm once
 			log1("C:DO SGA");
 			put_byte3_IAC_x_y(DO, TELOPT_SGA);
 			count -= 3;
 			G.flags |= FLAGS_SGA_SEEN; // remember we did it
 		}
-		G.changes_seen &= ~(CHANGED_ECHO|CHANGED_SGA);
+		G.changes_seen &= ~(CHANGED_ECHO|WILL_SGA_RECVD);
 
 		if (!(G.flags & INITIAL_SENT)) {
 			// From now on, we'll only do DO/DONT ECHO and maybe DO SGA
 			// in the "if (G.changes_seen)" block.
 			G.flags |= INITIAL_SENT;
-			G.echo_sga_response_size = (G.flags & FLAGS_SGA_SEEN) ? 3 : 6;
 
 			// Send initial IAC sequences for local options we want to advertise
 			// (there may be servers which send DO X only after we say WILL X)
@@ -683,14 +649,15 @@ static void handle_changes_in_options(void)
 	}
 
 #if ENABLE_FEATURE_TELNET_WIDTH
-	if (count > MAX_NAWS_SIZE) {
-		if (G.changes_seen & CHANGED_NAWS) {
-			G.changes_seen -= CHANGED_NAWS;
+	if (count >= MAX_NAWS_SIZE) {
+		if (G.changes_seen & DO_NAWS_RECVD) {
+			G.flags |= FLAGS_RECORD_WINCH; // "ok to record WINCH in signal handler"
+			G.changes_seen -= DO_NAWS_RECVD;
 			goto generate_naws;
 		}
 		// Handle window resize: send updated NAWS
 		if (G.got_SIGWINCH) {
-			// we know that INITIAL_SENT is set, signal handler checks that
+			// we know that DO NAWS was seen, signal handler checks FLAGS_RECORD_WINCH
  generate_naws:
 			// Clear the flag before put_iac_naws() to avoid race
 			G.got_SIGWINCH = 0;
@@ -701,21 +668,21 @@ static void handle_changes_in_options(void)
 	}
 #endif
 #if ENABLE_FEATURE_TELNET_TTYPE
-	if ((G.changes_seen & CHANGED_TTYPE)
-	 && remaining_free_bytes(conn->size) > 6 + 2 * TTYPE_MAXLEN
+	if ((G.changes_seen & SEND_TTYPE_RECVD)
+	 && remaining_free_bytes() > 6 + 2 * TTYPE_MAXLEN
 	) {
 		log1("C:SB %s '%s'", "TTYPE", G.ttype);
 		put_iac_subopt_TTYPE(G.ttype);
-		G.changes_seen -= CHANGED_TTYPE;
+		G.changes_seen -= SEND_TTYPE_RECVD;
 	}
 #endif
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
-	if ((G.changes_seen & CHANGED_NEW_ENVIRON)
-	 && remaining_free_bytes(conn->size) > 12 + 2 * AUTOLOGIN_MAXLEN
+	if ((G.changes_seen & SEND_ENVIRON_RECVD)
+	 && remaining_free_bytes() > 12 + 2 * AUTOLOGIN_MAXLEN
 	) {
 		log1("C:SB %s '%s'", "NEW_ENVIRON", G.autologin);
 		put_iac_subopt_NEW_ENVIRON(G.autologin);
-		G.changes_seen -= CHANGED_NEW_ENVIRON;
+		G.changes_seen -= SEND_ENVIRON_RECVD;
 	}
 #endif
 }
@@ -741,14 +708,14 @@ static int write_to_net(void *this UNUSED_PARAM)
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		full_write1_str("Error writing to foreign host\r\n");
-		/* Stop this flow (NET2OUT continues until netfd EOF) */
+		// Stop this flow (NET2OUT continues until netfd EOF)
 		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
 		exit_if_no_fds(ioloop_flow21_drop_write_fd(&G.conn)); //IN2NET
 		return 0;
 	}
 
-	conn->wridx = (conn->wridx + count) & BUFMASK;
 	conn->size -= count;
+	conn->wridx = (conn->wridx + count) & BUFMASK;
 	if (conn->size == 0) {
 		conn->rdidx = 0;
 		conn->wridx = 0;
@@ -771,6 +738,7 @@ static void set_input_state(int new_state, int c)
 #else
 # define SET_INPUT_STATE(state, c) (G.input_state = (state))
 #endif
+
 static int read_from_net(void *this UNUSED_PARAM)
 {
 	net_to_stdout_t *conn = &G.n2s;
@@ -793,7 +761,8 @@ static int read_from_net(void *this UNUSED_PARAM)
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
-		full_write1_str("EOF on read from foreign host\r\n");
+		if (conn->size == 0) // we won't reach write_to_stdout(), say it here:
+			full_write1_str("EOF on read from foreign host\r\n");
 		/* Stop reading netfd (it's closed when IN2NET is done with it too) */
 		ioloop_flow12_drop_read_fd(&G.conn); // NET2OUT
 		/* Imagine scenario: "cat" is running in the server.
@@ -883,12 +852,12 @@ static int read_from_net(void *this UNUSED_PARAM)
 					break;
 				case TELOPT_SGA: /* Remote option: "suppress go ahead" */
 					if (will && !(G.flags & FLAGS_SGA_SEEN))
-						G.changes_seen |= CHANGED_SGA;
+						G.changes_seen |= WILL_SGA_RECVD;
 					break;
 				default:
 					if (will) {
-						G.opt_response_verb = DONT;
-						G.opt_response_char = c;
+						ensure_free_bytes(3);
+						put_byte3_IAC_x_y(DONT, c);
 					}
 					break;
 				}
@@ -896,7 +865,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 				switch (c) {
 #if ENABLE_FEATURE_TELNET_TTYPE
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
-					log1("TTYPE:'%s' %ssetting CHANGED_TTYPE", G.ttype, G.ttype ? "" : "not ");
+					log1("TTYPE:'%s' %ssetting SEND_TTYPE_RECVD", G.ttype, G.ttype ? "" : "not ");
 					if (!G.ttype) goto refuse;
 					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
 					break;
@@ -910,24 +879,24 @@ static int read_from_net(void *this UNUSED_PARAM)
 #if ENABLE_FEATURE_TELNET_WIDTH
 				case TELOPT_NAWS: /* Local option: we send window size */
 					// we are sending our WILL during INITIAL_SENT, no need to ack this DO again
-					G.changes_seen |= CHANGED_NAWS; // "send initial NAWS"
-					G.flags |= FLAGS_RECORD_WINCH;  // "ok to record WINCH in signal handler"
+					G.changes_seen |= DO_NAWS_RECVD; // "send initial NAWS"
 					break;
 #endif
+// Test server: sends IAC DO TSPEED, IAC DO XDISPLOC, "some text":
+//tcpsvd -vE 127.0.0.1 23 printf '\xFF\xFD\x20\xFF\xFD\x23login:\n'
+// We should respond negatively to both and _not lose text_ too.
 				default:
 #if ENABLE_FEATURE_TELNET_TTYPE || ENABLE_FEATURE_TELNET_AUTOLOGIN
  refuse:
 #endif
 					dbg("pending WONT %d", c);
-					G.opt_response_verb = WONT;
-					G.opt_response_char = c;
+					ensure_free_bytes(3);
+					put_byte3_IAC_x_y(WONT, c);
 					break;
 				}
 			} /* else: "DONT <something>": ignore */
 
 			SET_INPUT_STATE(TS_NORMAL, c);
-			if (G.opt_response_verb) // can't buffer more than one response, have to stop
-				goto stop_processing;
 			break;
 
 		case TS_SUB1:
@@ -943,9 +912,9 @@ static int read_from_net(void *this UNUSED_PARAM)
 				// SB NEW-ENVIRON SEND // FA 27 01 "send me variables"
 				// Extremely crude way to implement this:
 				if (c == TELOPT_TTYPE && G.ttype)
-					G.changes_seen |= CHANGED_TTYPE;
+					G.changes_seen |= SEND_TTYPE_RECVD;
 				if (c == TELOPT_NEW_ENVIRON && G.autologin)
-					G.changes_seen |= CHANGED_NEW_ENVIRON;
+					G.changes_seen |= SEND_ENVIRON_RECVD;
 				// Skip over any other subnegotiation bytes until we see IAC
 				if (c == IAC) {
 					SET_INPUT_STATE(TS_SUB2, c);
@@ -965,7 +934,6 @@ static int read_from_net(void *this UNUSED_PARAM)
 			break;
 		}
 	} /* while (--count) */
- stop_processing:
 
 	if (oldstate_ECHO != G.optstate_ECHO) {
 		/* Tell net writer to generate a confirmation */
@@ -991,6 +959,81 @@ static int read_from_net(void *this UNUSED_PARAM)
 	return 0; /* (ioloop only checks for < 0: "conn is gone") */
 }
 
+// Read from stdin, IAC-escape it, convert all line terminators to \r\n.
+static int read_from_stdin(void *this UNUSED_PARAM)
+{
+	stdin_to_net_t *conn = &G.s2n;
+	int count, rem, expand_count;
+	byte *start, *src, *end;
+	byte c;
+
+	count = BUFSIZE - conn->size;
+	count = MIN(BUFSIZE - conn->rdidx, count);
+	count /= 2; /* Reserve room for worst-case expansion */
+	if (count == 0)
+		return 0;
+
+	start = BUF_TTY2NET + conn->rdidx;
+	count = safe_read(STDIN_FILENO, start, count); /* (== G.conn.f21.read_fd) */
+	if (count <= 0) {
+		if (count < 0 && errno == EAGAIN)
+			return 0;
+		// Error or EOF - stop reading stdin (but don't close) */
+		ioloop_flow21_forget_read_fd(&G.conn); //IN2NET
+		in2net_update();
+		return 0;
+	}
+
+	/* First pass: scan forward counting characters that need expansion */
+	src = start;
+	expand_count = 0;
+	rem = count; /* Remaining bytes to scan */
+	do {
+		c = *src++;
+		if (c == 0x1d) {
+			/* Escape character - process bytes before it, then handle escape */
+			count -= rem; /* Drop the remaining tail */
+#define found_escape (rem != 0)
+			break;
+		}
+		if (c == IAC) {
+			expand_count++; /* IAC -> IAC IAC (one extra byte) */
+		} else if (c == '\r' || c == '\n') {
+			expand_count++; /* \r or \n -> \r\n (one extra byte) */
+		}
+	} while (--rem != 0);
+
+	if (expand_count != 0) {
+		/* Slow path: expand in place working backwards */
+		src = start + count - 1; /* Last read byte */
+		end = src + expand_count; /* Last byte after expansion */
+
+		/* As soon as src == end, the remaining bytes do not need processing (think about it!) */
+		while (src < end) {
+			c = *src--;
+			if (c == IAC) {
+				*end-- = IAC;
+			} else if (c == '\r' || c == '\n') {
+				*end-- = '\n';
+				c = '\r';
+			}
+			*end-- = c;
+		}
+		count += expand_count;
+	}
+
+	conn->size += count;
+	conn->rdidx = (conn->rdidx + count) & BUFMASK;
+
+	if (found_escape)
+		show_menu(); /* may set G.changes_seen */
+#undef found_escape
+
+	in2net_update();
+	return 0; /* (ioloop only checks for < 0: "conn is gone") */
+}
+
+// No conversion here: data is processed by "read from net" finction
 static int write_to_stdout(void *this UNUSED_PARAM)
 {
 	net_to_stdout_t *conn = &G.n2s;
@@ -1014,6 +1057,8 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 	if (conn->size == 0) {
 		conn->rdidx = 0;
 		conn->wridx = 0;
+		if (G.conn.f12.read_fd < 0)
+			full_write1_str("EOF on read from foreign host\r\n");
 	}
 	/* Buffer has more space now, maybe nothing more to write */
 	net2out_update();
@@ -1102,11 +1147,6 @@ int telnet_main(int argc UNUSED_PARAM, char **argv)
 	ioloop_want_read12(&G.conn, 1);
 	ioloop_want_read21(&G.conn, 1);
 
-	G.echo_sga_response_size = 3 * (2
-		IF_FEATURE_TELNET_WIDTH( + 1)
-		IF_FEATURE_TELNET_TTYPE(+ !!G.ttype)
-		IF_FEATURE_TELNET_AUTOLOGIN(+ !!G.autologin)
-	);
 	// Make *any* ECHO negotiation from server, positive or negative,
 	// trigger "we have a change" logic:
 	G.optstate_ECHO = OPT_ECHO_UNKNOWN;
