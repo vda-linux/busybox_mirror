@@ -255,20 +255,19 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	char sector1[1 * SECTOR_SIZE];
 	struct msdos_boot_sector *boot_blk16 = (void*)sector1;
 	struct msdos_boot_sector32 *boot_blk32 = (void*)sector1;
-	const char *boot_label11;     // 11-byte boot sector label, NULL if none
-	char rootdir_label11[12];     // copy of the root directory label entry name
-	uoff_t label_off;             // offset of the root directory label entry
-	unsigned data_area_ofs_sct;   // offset of the end of the last FAT table, in sectors
-	unsigned cluster_count32 = cluster_count32; /* for compiler: FAT32-only */
+	unsigned data_area_ofs_sct;   // data area (first cluster) start, in sectors
 	unsigned sector_size, sect_per_clust, reserved_sct16, fat_size_sct;
 	unsigned fat32;
+	uoff_t label_off = label_off; // offset of the root directory label entry
+	const char *boot_label11;     // 11-byte boot sector label, NULL if none
+	struct msdos_dir_entry *dirent;
+	char *rootdir_buf;
 	int fd;
 
 	getopt32(argv, "^" "\0" "-1?2"/* 1 or 2 args */);
 	argv += optind;
 
 	fd = xopen(argv[0], argv[1] ? O_RDWR : O_RDONLY);
-
 	xread(fd, sector1, sizeof(sector1));
 
 	sector_size = FETCH_LE16(boot_blk32->m_sector_size);
@@ -305,33 +304,6 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 //		}
 	}
 
-	data_area_ofs_sct = reserved_sct16 + fat_size_sct * boot_blk32->m_fats;
-	// Calculate cluster_count32 (only used for FAT32 dir traversal)
-	if (fat32) {
-		uint32_t max_cluster_count;
-		uint32_t volume_size_sct32 = FETCH_LE16(boot_blk32->m_volume_size_sct16);
-		if (volume_size_sct32 == 0)
-			volume_size_sct32 = FETCH_LE32(boot_blk32->m_volume_size_sct32);
-		cluster_count32 = volume_size_sct32 - data_area_ofs_sct;
-		//if (!fat32) {
-		//	/* FAT12/16: subtract the fixed-size root directory area */
-		//	unsigned dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
-		//	cluster_count32 -= (dir_entries * sizeof(struct msdos_dir_entry) - 1) / sector_size + 1;
-		//}
-		if (cluster_count32 > volume_size_sct32 /* subtraction underflowed? */
-		 || (cluster_count32 /= sect_per_clust) == 0 /* data area can't be missing */
-		 || cluster_count32 > MAX_CLUST_CNT32 /* this check makes next_cluster * 4 safe later */
-		) {
-			bb_error_msg_and_die("'%s' is not a FAT filesystem", argv[0]);
-		}
-		/* FATs can be too small to address the entire data area */
-		max_cluster_count = fat_size_sct * (sector_size / 4) - 2;
-//NB: (sector_size / 4) logic is correct only for FAT32
-		/* fat_size_sct<=0x00200000, sectors<=4k: max mul result is 0x80000000 */
-		if (cluster_count32 > max_cluster_count)
-			cluster_count32 = max_cluster_count;
-	}
-
 	/* Boot sector label (exists only if ext_boot_sign is 0x29) */
 	boot_label11 = NULL;
 	if (fat32) {
@@ -346,20 +318,49 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		boot_label11 = NULL;
 
 	/* Find the label entry in the root directory */
-	label_off = 0;
+	data_area_ofs_sct = reserved_sct16 + fat_size_sct * boot_blk32->m_fats;
+	dirent = NULL;
 	if (fat32) {
-		/* FAT32: the root directory is a cluster chain like any other
-		 * directory. A label entry can be in any cluster of the chain. */
-		char *buf = xmalloc((uoff_t)sect_per_clust * sector_size);
-		unsigned buf_bytes = sect_per_clust * sector_size;
-		unsigned next_cluster = FETCH_LE32(boot_blk32->m_fat32_root_cluster);
-		/* Limit the chain length: guards against loops and huge dirs */
-		int maxloop = 100;
+		// FAT32: the root directory is a cluster chain like any other
+		// directory. A label entry can be in any cluster of the chain.
+		int maxloop;
+		unsigned buf_bytes;
+		uint32_t cluster_count32;
+		uint32_t max_cluster_count;
+		uint32_t volume_size_sct32;
+		uint32_t next_cluster;
 
+		// Calculate cluster_count32 (only used for FAT32 dir traversal)
+		volume_size_sct32 = FETCH_LE16(boot_blk32->m_volume_size_sct16);
+		if (volume_size_sct32 == 0)
+			volume_size_sct32 = FETCH_LE32(boot_blk32->m_volume_size_sct32);
+		cluster_count32 = volume_size_sct32 - data_area_ofs_sct;
+		//if (!fat32) {
+		//	/* FAT12/16: subtract the fixed-size root directory area */
+		//	unsigned dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
+		//	cluster_count32 -= (dir_entries * sizeof(struct msdos_dir_entry) - 1) / sector_size + 1;
+		//}
+		if (cluster_count32 > volume_size_sct32 // subtraction underflowed?
+		 || (cluster_count32 /= sect_per_clust) == 0 // data area can't be missing
+		 || cluster_count32 > MAX_CLUST_CNT32 // this check makes next_cluster * 4 safe later
+		) {
+			bb_error_msg_and_die("'%s' is not a FAT filesystem", argv[0]);
+		}
+		// FATs can be too small to address the entire data area
+		max_cluster_count = fat_size_sct * (sector_size / 4) - 2;
+//NB: (sector_size / 4) logic is correct only for FAT32
+		// fat_size_sct<=0x00200000, sectors<=4k: max mul result is 0x80000000
+		if (cluster_count32 > max_cluster_count)
+			cluster_count32 = max_cluster_count;
+
+		// Walk the rootdir
+		buf_bytes = sect_per_clust * sector_size;
+		rootdir_buf = xmalloc(buf_bytes);
+		next_cluster = FETCH_LE32(boot_blk32->m_fat32_root_cluster);
+		maxloop = 100; // limit the chain length: guard against loops
 		while (--maxloop) {
 			uoff_t off;
 			uint32_t next32;
-			struct msdos_dir_entry *de;
 
 			next_cluster -= 2;
 			if (next_cluster >= cluster_count32)
@@ -370,54 +371,47 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 			// is known to fit into 32 bits (see how cluster_count32 is derived)
 			off = (uoff_t)(data_area_ofs_sct + next_cluster * sect_per_clust) * sector_size;
 			xlseek(fd, off, SEEK_SET);
-			xread(fd, buf, buf_bytes);
-			de = find_label_in_dir((void*)buf, buf_bytes / sizeof(*de));
-			if (de) {
-				memcpy(rootdir_label11, de->name, 11);
-				label_off = off + ((char*)de - buf);
+			xread(fd, rootdir_buf, buf_bytes);
+			dirent = find_label_in_dir((void*)rootdir_buf, buf_bytes / sizeof(*dirent));
+			if (dirent) {
+				label_off = off + ((char*)dirent - rootdir_buf);
 				break;
 			}
 
-			/* Get the next cluster of the chain from the FAT */
+			// Get the next cluster of the chain from the FAT
 			xlseek(fd, reserved_sct16 * sector_size + 4 * next_cluster, SEEK_SET);
 			xread(fd, &next32, 4);
 			next_cluster = SWAP_LE32(next32) & 0x0fffffff;
 		}
-		if (ENABLE_FEATURE_CLEAN_UP)
-			free(buf);
 	} else {
-		/* FAT12/16: the root directory is a fixed-size area
-		 * right after the FAT tables */
+		// FAT12/16: the root directory is a fixed-size area
+		// right after the FAT tables
 		unsigned dir_entries;
-		unsigned size;
-		char *buf;
-		struct msdos_dir_entry *de;
+		unsigned buf_bytes;
 		unsigned after_fat_off; // not off_t: FAT12/16 are too small to overflow 32 bits
 
 		dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
-		size = dir_entries * sizeof(struct msdos_dir_entry);
+		buf_bytes = dir_entries * sizeof(struct msdos_dir_entry);
 // We did not verify dir_entries != 0 earlier - just skip if bogus
-		if (size != 0) {
-			buf = xmalloc(size);
+		if (buf_bytes != 0) {
+			rootdir_buf = xmalloc(buf_bytes);
 			after_fat_off = data_area_ofs_sct * sector_size;
 			xlseek(fd, after_fat_off, SEEK_SET);
-			xread(fd, buf, size);
-			de = find_label_in_dir((void*)buf, dir_entries);
-			if (de) {
-				memcpy(rootdir_label11, de->name, 11);
-				label_off = after_fat_off + ((char*)de - buf);
+			xread(fd, rootdir_buf, buf_bytes);
+			dirent = find_label_in_dir((void*)rootdir_buf, dir_entries);
+			if (dirent) {
+				label_off = after_fat_off + ((char*)dirent - rootdir_buf);
 			}
-			if (ENABLE_FEATURE_CLEAN_UP)
-				free(buf);
 		}
 	}
 
 	if (argv[1]) {
 		/* Set the label */
-		unsigned len = strlen(argv[1]);
+		unsigned len;
 		char volume_label11[12];
 //		unsigned i;
 
+		len = strlen(argv[1]);
 		if (len > 11)
 			bb_error_msg_and_die("label '%s' is too long", argv[1]);
 //		for (i = 0; i < len; i++) // is it all spaces?
@@ -475,7 +469,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 
 		/* Update the root directory label entry, if it exists.
 		 * (Creating one where none exists is not implemented.) */
-		if (label_off != 0) {
+		if (dirent) {
 			xlseek(fd, label_off, SEEK_SET);
 			xwrite(fd, volume_label11, 11);
 		}
@@ -485,8 +479,8 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		//}
 	} else {
 		/* Show the label */
-		if (label_off != 0)
-			print_label11(rootdir_label11);
+		if (dirent)
+			print_label11(dirent->name);
 		else
 		if (boot_label11)
 			print_label11(boot_label11);
