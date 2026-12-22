@@ -178,7 +178,7 @@ struct globals {
 	net2stdout_t    n2s;
 	struct termios  termios_def;
 	struct termios  termios_raw;
-// buf[] arrays in conn structs are conceptually cleaner, but they
+// buf[] arrays in stdin2net/net2stdout structs are conceptually cleaner, but they
 // make G.member offsets larger -> larger code
 #define BUF_TTY2NET     ((byte*)bb_common_bufsiz1)
 #define BUF_NET2TTY     G.buf2
@@ -191,6 +191,9 @@ struct globals {
 #define INIT_G() do { \
 	SET_PTR_TO_GLOBALS(xzalloc(sizeof(G))); \
 } while (0)
+
+// The CONN->member pointer syntax is more readable
+#define CONN (&G.conn)
 
 #if ENABLE_FEATURE_TELNET_WIDTH
 static void handle_SIGWINCH(int sig UNUSED_PARAM)
@@ -313,10 +316,9 @@ static int remaining_free_bytes(void)
 // for output to be possible. On write error, it empties the buffer.
 static void ensure_free_bytes(int n)
 {
-	connection_t *conn = &G.conn;
 	stdin2net_t *iobuf = &G.s2n;
 
-	if (conn->f21.write_fd < 0)
+	if (CONN->f21.write_fd < 0)
 		goto closed; // this flow is finished already
 
 	while (iobuf->size >= BUFSIZE - n) {
@@ -335,7 +337,7 @@ static void ensure_free_bytes(int n)
 				goto again;
 			}
 			// Error
-			exit_if_no_fds(ioloop_flow21_drop_write_fd(conn));
+			exit_if_no_fds(ioloop_flow21_drop_write_fd(CONN));
 			// Eat all output
 			goto closed;
 		}
@@ -517,22 +519,21 @@ static void put_iac_naws(void)
 
 static void update_write2net_polling(void)
 {
-	connection_t *conn = &G.conn;
 	stdin2net_t *iobuf = &G.s2n;
 
-	if (conn->f21.write_fd < 0) // this flow is finished
+	if (CONN->f21.write_fd < 0) // this flow is finished
 		return;
 
-	if (conn->f21.read_fd < 0 && iobuf->size == 0) {
+	if (CONN->f21.read_fd < 0 && iobuf->size == 0) {
 		// buffer drained and stdin EOF - signal EOF to server
 		shutdown(netfd, SHUT_WR); // f21.write_fd
-		exit_if_no_fds(ioloop_flow21_drop_write_fd(conn)); //IN2NET
+		exit_if_no_fds(ioloop_flow21_drop_write_fd(CONN)); //IN2NET
 		return;
 	}
 
 	// Write if we have data, or there are option or NAWS changes to send
 	dbg("want_write21:%d", iobuf->size != 0 || G_changes_or_WINCH != 0);
-	ioloop_want_write21(conn, iobuf->size != 0 || G_changes_or_WINCH != 0);
+	ioloop_want_write21(CONN, iobuf->size != 0 || G_changes_or_WINCH != 0);
 }
 
 static void handle_changes_in_options(void)
@@ -639,7 +640,6 @@ static void handle_changes_in_options(void)
 
 static int write_to_net(void *this UNUSED_PARAM)
 {
-	connection_t *conn = &G.conn;
 	stdin2net_t *iobuf = &G.s2n;
 	int count;
 
@@ -658,10 +658,10 @@ static int write_to_net(void *this UNUSED_PARAM)
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
-		full_write1_str("Error writing to foreign host\r\n");
+		bb_error_msg("Error sending to foreign host");
 		// Stop this flow (NET2OUT continues until netfd EOF)
-		ioloop_flow21_forget_read_fd(conn); //IN2NET
-		exit_if_no_fds(ioloop_flow21_drop_write_fd(conn)); //IN2NET
+		ioloop_flow21_forget_read_fd(CONN); //IN2NET
+		exit_if_no_fds(ioloop_flow21_drop_write_fd(CONN)); //IN2NET
 		return 0;
 	}
 
@@ -678,7 +678,6 @@ static int write_to_net(void *this UNUSED_PARAM)
 // No conversion here: data is processed by read_from_net function
 static int write_to_stdout(void *this UNUSED_PARAM)
 {
-	connection_t *conn = &G.conn;
 	net2stdout_t *iobuf = &G.n2s;
 	int count;
 
@@ -690,8 +689,8 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 		if (count < 0 && errno == EAGAIN)
 			return 0;
 		// Stop this flow (IN2NET continues until stdin EOF)
-		ioloop_flow12_drop_read_fd(conn); // NET2OUT
-		exit_if_no_fds(ioloop_flow12_forget_write_fd(conn)); //NET2OUT
+		ioloop_flow12_drop_read_fd(CONN); // NET2OUT
+		exit_if_no_fds(ioloop_flow12_forget_write_fd(CONN)); //NET2OUT
 		return 0;
 	}
 
@@ -700,16 +699,16 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 	if (iobuf->size == 0) {
 		iobuf->rdidx = 0;
 		iobuf->wridx = 0;
-		ioloop_want_write12(conn, 0); // have nothing to write anymore
-		if (conn->f12.read_fd < 0) {
+		ioloop_want_write12(CONN, 0); // have nothing to write anymore
+		if (CONN->f12.read_fd < 0) {
 			// We saw EOF on read a bit before. Report it now, after buffered data is shown
 			bb_error_msg("EOF on read from foreign host");
-			exit_if_no_fds(ioloop_flow12_forget_write_fd(conn)); //NET2OUT
+			exit_if_no_fds(ioloop_flow12_forget_write_fd(CONN)); //NET2OUT
 		}
 	}
-	if (conn->f12.read_fd >= 0) {
+	if (CONN->f12.read_fd >= 0) {
 		dbg("want_read12:%d", iobuf->size < BUFSIZE);
-		ioloop_want_read12(conn, iobuf->size < BUFSIZE); // have space to read into
+		ioloop_want_read12(CONN, iobuf->size < BUFSIZE); // have space to read into
 	}
 	return 0; // (ioloop only checks for < 0: "conn is gone")
 }
