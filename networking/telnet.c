@@ -59,18 +59,27 @@
 
 #ifdef __BIONIC__
 /* should be in arpa/telnet.h */
-# define IAC         255  /* interpret as command: */
-# define DONT        254  /* you are not to use option */
-# define DO          253  /* please, you use option */
-# define WONT        252  /* I won't use option */
-# define WILL        251  /* I will use option (if I see your "IAC DO <opt>" confirmation */
-# define SB          250  /* begin subnegotiation */
-# define SE          240  /* end subnegotiation */
-# define TELOPT_ECHO   1  /* echo */
-# define TELOPT_SGA    3  /* suppress go ahead */
-# define TELOPT_TTYPE 24  /* terminal type */
-# define TELOPT_NAWS  31  /* window size */
+# define IAC               255  // 377 0xFF interpret as command:
+# define DONT              254  // 376 0xFE you are not to use option
+# define DO                253  // 375 0xFD please, you use option
+# define WONT              252  // 374 0xFC I won't use option
+# define WILL              251  // 373 0xFB I will use option (if I see your "IAC DO <opt>" confirmation
+# define SB                250  // 372 0xFA begin subnegotiation
+# define SE                240  // 360 0xF0 end subnegotiation
+# define TELOPT_ECHO         1  // 001 0x01 echo
+# define TELOPT_SGA          3  // 003 0x03 suppress go ahead
+# define TELOPT_TTYPE       24  // 030 0x18 terminal type
+# define TELOPT_NAWS        31  // 037 0x1F window size
+# define TELOPT_NEW_ENVIRON 39  // 047 0x27 envvars
 #endif
+//A few other somewhat interesting opts:
+//#define TELOPT_BINARY        0  // 8-bit data path
+//#define TELOPT_STATUS        5  // give status
+//#define TELOPT_TSPEED       32  // terminal speed
+//#define TELOPT_LINEMODE     34  // Linemode option
+//#define TELOPT_XDISPLOC     35  // X Display Location
+//#define TELOPT_AUTHENTICATION 37// Authenticate
+//#define TELOPT_ENCRYPT      38  // Encryption option
 
 // -v option
 #define VERBOSE 0
@@ -149,10 +158,11 @@ struct globals {
 	byte                word_aligned_bytes[4];
 #define changes_seen        word_aligned_bytes[0]
 #define CHANGED_ECHO        (1 << 0) // change was seen (WILL<->WONT) or locally changed by user
-#define WILL_SGA_RECVD      (1 << 2) // WILL SGA was seen (one-shot)
-#define DO_NAWS_RECVD       (1 << 1) // DO NAWS seen: need to send initial NAWS
-#define SEND_TTYPE_RECVD    (1 << 3) // SB TTYPE SEND seen
-#define SEND_ENVIRON_RECVD  (1 << 4) // SB ENVIRON SEND seen
+#define WILL_SGA_RECVD      (1 << 1) // WILL SGA was seen (one-shot)
+#define DO_NAWS_RECVD       (1 << 2) // DO NAWS seen: need to send initial NAWS
+#define DO_xyz_RECVD        (1 << 3) // DO <something> seen (treated as signal to send our telnet init)
+#define SEND_TTYPE_RECVD    (1 << 4) // SB TTYPE SEND seen
+#define SEND_ENVIRON_RECVD  (1 << 5) // SB ENVIRON SEND seen
 // The second byte is changed async, by signal handler:
 #define got_SIGWINCH        word_aligned_bytes[1]
 #define G_changes_or_WINCH  (*(uint32_t*)G.word_aligned_bytes)
@@ -574,7 +584,7 @@ static void handle_changes_in_options(void)
 			count -= 3;
 			G.flags |= FLAGS_SGA_SEEN; // remember we did it
 		}
-		G.changes_seen &= ~(CHANGED_ECHO|WILL_SGA_RECVD);
+		G.changes_seen &= ~(CHANGED_ECHO|WILL_SGA_RECVD|DO_xyz_RECVD);
 
 		if (!(G.flags & INITIAL_SENT)) {
 			// From now on, we'll only do DO/DONT ECHO and maybe DO SGA
@@ -588,17 +598,13 @@ static void handle_changes_in_options(void)
 			put_byte3_IAC_x_y(WILL, TELOPT_NAWS);
 			count -= 3;
 #endif
-			if (G.ttype) {
-				log1("C:WILL %s", "TTYPE");
-				put_byte3_IAC_x_y(WILL, TELOPT_TTYPE);
-				count -= 3;
-			}
+			log1("C:WILL:%d %s", !!G.ttype, "TTYPE");
+			put_byte3_IAC_x_y(G.ttype ? WILL : WONT, TELOPT_TTYPE);
+			count -= 3;
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
-			if (G.autologin) {
-				log1("C:WILL %s", "NEW_ENVIRON");
-				put_byte3_IAC_x_y(WILL, TELOPT_NEW_ENVIRON);
-				count -= 3;
-			}
+			log1("C:WILL:%d %s", !!G.autologin, "NEW_ENVIRON");
+			put_byte3_IAC_x_y(G.autologin ? WILL : WONT, TELOPT_NEW_ENVIRON);
+			count -= 3;
 #endif
 		}
 	}
@@ -852,23 +858,22 @@ static int read_from_net(void *this UNUSED_PARAM)
 				default:
 					if (will) {
 						ensure_free_bytes(3);
+//is it okay to do this "best effort" instead of potentially blocking on write?
 						put_byte3_IAC_x_y(DONT, c);
 					}
 					break;
 				}
 			} else if (G.negotiation_verb == DO) {
+				if (!(G.flags & INITIAL_SENT))
+					// Looks like they do speak telnet: send our INIT
+					G.changes_seen |= DO_xyz_RECVD;
 				switch (c) {
 				case TELOPT_TTYPE: /* Local option: we send terminal type */
-					log1("TTYPE:'%s' %ssetting SEND_TTYPE_RECVD", G.ttype, G.ttype ? "" : "not ");
-					if (!G.ttype) goto refuse;
-					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
-					break;
 #if ENABLE_FEATURE_TELNET_AUTOLOGIN
 				case TELOPT_NEW_ENVIRON: /* Local option: we send username */
-					if (!G.autologin) goto refuse;
-					// else: we are sending our WILL during INITIAL_SENT, no need to ack this DO again
-					break;
 #endif
+					// We'll send our WILLs for these during INIT
+					break;
 #if ENABLE_FEATURE_TELNET_WIDTH
 				case TELOPT_NAWS: /* Local option: we send window size */
 					// we are sending our WILL during INITIAL_SENT, no need to ack this DO again
@@ -881,12 +886,11 @@ static int read_from_net(void *this UNUSED_PARAM)
 // More extreme example:
 //yes "`printf '\xFF\xFD\x20\xFF\xFD\x23'`" | tr -d '\n' | head -c 80000 >80k
 //tcpsvd -vE 127.0.0.1 23 sh -c 'cat 80k; echo Done'
-// (due to TCP buffer sizes, much larger blocks can fail to pass the tail with "Done")
-
+// (due to TCP buffer sizes, much larger blocks can fail to pass the tail with "Done"
+// when shell closes its stdout on exit)
 				default:
- refuse:
-					dbg("pending WONT %d", c);
 					ensure_free_bytes(3);
+//is it okay to do this "best effort" instead of potentially blocking on write?
 					put_byte3_IAC_x_y(WONT, c);
 					break;
 				}
