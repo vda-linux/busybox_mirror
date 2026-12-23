@@ -2260,12 +2260,12 @@ static int check_user_passwd(const char *path, char *user_and_passwd)
 				char *encrypted;
  IF_NOT_PAM(check_encrypted:)
 				/* encrypt pwd from peer and check match with local one */
-				encrypted = pw_encrypt(
+				encrypted = pw_encrypt_or_null(
 					/* pwd (from peer): */  colon_after_user + 1,
 					/* salt: */ passwd,
 					/* cleanup: */ 0
 				);
-				r = strcmp(encrypted, passwd);
+				r = (!encrypted || strcmp(encrypted, passwd) != 0);
 				free(encrypted);
 			} else {
 				/* local passwd is from httpd.conf and it's plaintext */

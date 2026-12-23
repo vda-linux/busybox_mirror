@@ -138,13 +138,11 @@ static void my_crypt_cleanup(void)
 	des_ctx = NULL;
 }
 
-char* FAST_FUNC pw_encrypt(const char *clear, const char *salt, int cleanup)
+char* FAST_FUNC pw_encrypt_or_null(const char *clear, const char *salt, int cleanup)
 {
 	char *encrypted;
 
 	encrypted = my_crypt(clear, salt);
-	if (!encrypted)
-		bb_simple_error_msg_and_die("bad salt");
 
 	if (cleanup)
 		my_crypt_cleanup();
@@ -154,7 +152,7 @@ char* FAST_FUNC pw_encrypt(const char *clear, const char *salt, int cleanup)
 
 #else /* if !ENABLE_USE_BB_CRYPT */
 
-char* FAST_FUNC pw_encrypt(const char *clear, const char *salt, int cleanup)
+char* FAST_FUNC pw_encrypt_or_null(const char *clear, const char *salt, int cleanup)
 {
 	char *encrypted;
 
@@ -171,8 +169,17 @@ char* FAST_FUNC pw_encrypt(const char *clear, const char *salt, int cleanup)
 	/* '$' salt and 13-char DES result? not ok, should be longer, non-DES result */
 	 || (salt[0] == '$' && strlen(encrypted) <= 13)
 	)
-		bb_simple_error_msg_and_die("bad salt");
+		return NULL;
 	return xstrdup(encrypted);
 }
 
 #endif
+
+char* FAST_FUNC pw_encrypt(const char *clear, const char *salt, int cleanup)
+{
+	char *encrypted = pw_encrypt_or_null(clear, salt, cleanup);
+
+	if (!encrypted)
+		bb_simple_error_msg_and_die("bad salt");
+	return encrypted;
+}

@@ -2092,8 +2092,12 @@ int ask_and_check_password(const struct passwd *pw) FAST_FUNC;
 /* Returns a malloced string */
 #if !ENABLE_USE_BB_CRYPT
 #define pw_encrypt(clear, salt, cleanup) pw_encrypt(clear, salt)
+#define pw_encrypt_or_null(clear, salt, cleanup) pw_encrypt_or_null(clear, salt)
 #endif
+/* Dies if it can't hash: only for making new hashes */
 extern char *pw_encrypt(const char *clear, const char *salt, int cleanup) FAST_FUNC;
+/* For checking a password, where a failure must count as a wrong one */
+extern char *pw_encrypt_or_null(const char *clear, const char *salt, int cleanup) FAST_FUNC;
 extern int obscure(const char *old, const char *newval, const struct passwd *pwdp) FAST_FUNC;
 /*
  * rnd is additional random input. New one is returned.

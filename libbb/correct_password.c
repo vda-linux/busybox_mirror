@@ -79,8 +79,9 @@ int FAST_FUNC check_password(const struct passwd *pw, const char *plaintext)
 		return CHECKPASS_PW_HAS_EMPTY_PASSWORD;
 	}
 
-	encrypted = pw_encrypt(plaintext, /*salt:*/ pw_pass, 1);
-	r = (strcmp(encrypted, pw_pass) == 0);
+	/* Not pw_encrypt(), it exits on failure, that would unlock vlock: */
+	encrypted = pw_encrypt_or_null(plaintext, /*salt:*/ pw_pass, 1);
+	r = (encrypted && strcmp(encrypted, pw_pass) == 0);
 	free(encrypted);
 	return r;
 }
