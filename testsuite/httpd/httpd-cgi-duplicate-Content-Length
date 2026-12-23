@@ -1,0 +1,74 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_HTTPD_CGI
+
+# A POST with two Content-Length headers must be rejected with 400.
+# RFC 7230 requires rejecting differing values; we reject duplicates
+# unconditionally (even identical ones) - guessing which value is the
+# real one is how request smuggling happens.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/httpd
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+mkdir -p http/cgi-bin
+cat >http/cgi-bin/echo.cgi <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+data=$(cat)
+echo "LEN=${#data}"
+echo "DATA=<$data>"
+EOF
+chmod +x http/cgi-bin/echo.cgi
+
+httpd -f -v -h http -p local:httpd.socket >httpd.log 2>&1 &
+HPID=$!
+trap 'kill $HPID 2>/dev/null' EXIT
+sleep 0.1
+test -S http/httpd.socket || die "No http/httpd.socket??"
+
+# Differing duplicate Content-Length: must be rejected
+printf 'POST /cgi-bin/echo.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: 26\r\nContent-Length: 0\r\n\r\nABCDEFGHIJKLMNOPQRSTUVWXYZ' \
+	| nc local:http/httpd.socket >RESPONSE1.log
+tr -d '\r' <RESPONSE1.log | grep -q '^HTTP/1.1 400 Bad Request$' || {
+	echo "--- got:"; cat RESPONSE1.log
+	die "FAIL: differing duplicate Content-Length not rejected"
+}
+
+# Identical duplicate Content-Length: rejected too (strict, RFC allows MAY)
+printf 'POST /cgi-bin/echo.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: 26\r\nContent-Length: 26\r\n\r\nABCDEFGHIJKLMNOPQRSTUVWXYZ' \
+	| nc local:http/httpd.socket >RESPONSE2.log
+tr -d '\r' <RESPONSE2.log | grep -q '^HTTP/1.1 400 Bad Request$' || {
+	echo "--- got:"; cat RESPONSE2.log
+	die "FAIL: identical duplicate Content-Length not rejected"
+}
+
+# And in both cases the CGI must not have run
+grep -q '^LEN=' RESPONSE1.log RESPONSE2.log && {
+	die "FAIL: CGI executed despite duplicate Content-Length"
+}
+echo "PASS: ${0##*/}"
+
+kill "$HPID" 2>/dev/null
+wait 2>/dev/null || true
+trap - EXIT
+u=`pidof httpd` || true
+test "$u" && echo "httpd process(es) still exist? pids: $u"
+true

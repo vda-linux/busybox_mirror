@@ -1495,6 +1495,11 @@ static NOINLINE void cgi_io_loop_and_exit(int fromCgi_rd, int toCgi_wr)
 					IF_FEATURE_HTTPD_CGI(alarm(G.cgi_kill_timeout);)
 				} else {
 					/* proxying a socket, there is no CGI */
+					/* Nothing more will be sent to the backend:
+					 * let it see EOF, so that backends waiting
+					 * for the next request on a keep-alive
+					 * connection do not hang until their timeout */
+					shutdown(toCgi_wr, SHUT_WR);
 					alarm(0);
 				}
 				toCgi_wr = 0;
@@ -2342,18 +2347,23 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr) NOR
 static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 {
 	struct stat sb;
-	char *urlcopy;
-	char *urlp;
+	char *urlcopy = urlcopy;
+	char *urlp = urlp;
 	char *tptr;
 #if ENABLE_FEATURE_HTTPD_ACL_IP
 	uint32_t remote_ip;
 #endif
 #if ENABLE_FEATURE_HTTPD_CGI
 	unsigned total_headers_len;
+#endif
+#if ENABLE_FEATURE_HTTPD_CGI || ENABLE_FEATURE_HTTPD_PROXY
+	bool saw_cl = 0; /* "Content-Length:" was not seen yet */
+#endif
+#if ENABLE_FEATURE_HTTPD_CGI
 	unsigned un;
 #endif
-	const char *prequest;
 	static const char request_GET[]  ALIGN1 = "GET";
+	const char *prequest = request_GET;
 	static const char request_HEAD[] ALIGN1 = "HEAD";
 #if ENABLE_FEATURE_HTTPD_CGI
 	static const char request_POST[] ALIGN1 = "POST";
@@ -2366,6 +2376,9 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 #endif
 #if ENABLE_FEATURE_HTTPD_PROXY
 	Htaccess_Proxy *proxy_entry;
+	int proxy_fd = proxy_fd;
+#else
+	enum { proxy_entry = 0 };
 #endif
 #if ENABLE_FEATURE_HTTPD_BASIC_AUTH
 	smallint authorized = -1;
@@ -2436,7 +2449,6 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 #if ENABLE_FEATURE_HTTPD_PROXY
 	proxy_entry = find_proxy_entry(urlp);
 	if (proxy_entry) {
-		int proxy_fd;
 		len_and_sockaddr *lsa;
 
 		if (VERBOSE_2)
@@ -2450,9 +2462,6 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 		if (connect(proxy_fd, &lsa->u.sa, lsa->len) < 0)
 			send_headers_and_exit(HTTP_INTERNAL_SERVER_ERROR);
 
-		/* Disable header reading timeout */
-		prepare_write_timeout();
-
 		/* Config directive was of the form:
 		 *   P:/url:[http://]hostname[:port]/new/path
 		 * When /urlSFX is requested, reverse proxy it
@@ -2464,15 +2473,16 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 				urlp + strlen(proxy_entry->url_from), /* "SFX" */
 				HTTP_slash /* "HTTP/xyz" */
 		);
-		/* The above also allows http2 which starts with a fixed
-		 * "PRI * HTTP/2.0" line
-		 */
-		G.POST_len = INT_MAX; /* hack */
-		cgi_io_loop_and_exit(proxy_fd, proxy_fd);
+		//G.POST_len = INT_MAX; /* hack */
+		//cgi_io_loop_and_exit(proxy_fd, proxy_fd);
+		// ^^^ can't just do the above: we must limit the amount
+		// by Content-Length, otherwise the proxy can get
+		// the next pipelined request too (!!).
+		// And for this, we have to _parse_ Content-Length...
+		goto proxy_headers;
 	}
 #endif
 	/* Determine METHOD of request (GET/POST/...). Case-sensitive (rfc7230,rfc9110) */
-	prequest = request_GET;
 	if (strcmp(iobuf, prequest) == 0)
 		goto found;
 	prequest = request_HEAD;
@@ -2596,6 +2606,11 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 	urlp[0] = '\0';
 #endif
 
+#if ENABLE_FEATURE_HTTPD_PROXY
+ proxy_headers:
+	/* Proxied request: the code above (method/URL processing, CGI
+	 * detection, auth setup) does not apply to it */
+#endif
 #if ENABLE_FEATURE_HTTPD_CGI
 	total_headers_len = 0;
 #endif
@@ -2605,19 +2620,27 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 		unsigned iobuf_len = get_line();
 		if (!iobuf_len)
 			break; /* EOF or error or empty line */
-#if ENABLE_FEATURE_HTTPD_CGI
-		/* Prevent unlimited growth of HTTP_xyz envvars */
-		total_headers_len += iobuf_len;
-		if (total_headers_len >= MAX_HTTP_HEADERS_SIZE)
-			send_headers_and_exit(HTTP_ENTITY_TOO_LARGE);
-#endif
 		dbg("header:'%s'\n", iobuf);
-#if ENABLE_FEATURE_HTTPD_CGI
-		/* Only POST needs to know POST_length */
-		if (prequest == request_POST && STRNCASECMP(iobuf, "Content-Length:") == 0) {
-			tptr = skip_whitespace(iobuf + sizeof("Content-Length:") - 1);
-			if (!tptr[0])
+#if ENABLE_FEATURE_HTTPD_PROXY
+		if (proxy_entry) {
+			/* We do not proxy chunked request bodies */
+			if (STRNCASECMP(iobuf, "Transfer-Encoding:") == 0)
 				send_headers_and_exit(HTTP_BAD_REQUEST);
+			/* Relay the header line to the backend */
+			fdprintf(proxy_fd, "%s\r\n", iobuf);
+		}
+#endif
+#if ENABLE_FEATURE_HTTPD_CGI || ENABLE_FEATURE_HTTPD_PROXY
+		/* POST (CGI) or any proxied request needs to know POST_len.
+		 * NB: proxy_entry is tested first: prequest is not set
+		 * for proxied requests. */
+		if ((proxy_entry IF_FEATURE_HTTPD_CGI(|| prequest == request_POST))
+		 && STRNCASECMP(iobuf, "Content-Length:") == 0
+		) {
+			tptr = skip_whitespace(iobuf + sizeof("Content-Length:") - 1);
+			if (!tptr[0] || saw_cl)
+				send_headers_and_exit(HTTP_BAD_REQUEST);
+			saw_cl = 1;
 			/* not using strtoul: it ignores leading minus! */
 			G.POST_len = (int)bb_strtou(tptr, NULL, 10);
 			/* we need to pass it to int later */
@@ -2625,6 +2648,14 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 				send_headers_and_exit(HTTP_BAD_REQUEST);
 			continue;
 		}
+#endif
+		if (proxy_entry)
+			continue;
+#if ENABLE_FEATURE_HTTPD_CGI
+		/* Prevent unlimited growth of HTTP_xyz envvars */
+		total_headers_len += iobuf_len;
+		if (total_headers_len >= MAX_HTTP_HEADERS_SIZE)
+			send_headers_and_exit(HTTP_ENTITY_TOO_LARGE);
 #endif
 #if ENABLE_FEATURE_HTTPD_BASIC_AUTH
 		if (STRNCASECMP(iobuf, "Authorization:") == 0) {
@@ -2717,6 +2748,14 @@ static void handle_incoming_and_exit(const len_and_sockaddr_large *fromAddr)
 
 	/* We are done reading headers, disable header timeout */
 	prepare_write_timeout();
+
+#if ENABLE_FEATURE_HTTPD_PROXY
+	if (proxy_entry) {
+		/* End of the relayed header block */
+		full_write(proxy_fd, "\r\n", 2);
+		cgi_io_loop_and_exit(proxy_fd, proxy_fd);
+	}
+#endif
 
 	if (strcmp(bb_basename(urlcopy), HTTPD_CONF) == 0) {
 		/* protect listing [/path]/httpd.conf or IP deny */
