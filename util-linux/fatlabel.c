@@ -192,7 +192,7 @@ struct bug_check {
 //   a root directory label entry, taking up a free directory slot);
 // - sector size can be 512...4096, not just 512.
 
-/* Print an 11-byte space-padded label, trailing spaces removed */
+// Print an 11-byte space-padded label, trailing spaces removed
 static void print_label11(const char *label11)
 {
 	int sz = strnlen(label11, 11);
@@ -204,7 +204,7 @@ static void print_label11(const char *label11)
 int fatlabel_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 {
-	char sector1[1 * SECTOR_SIZE];
+	char sector1[SECTOR_SIZE];
 	struct msdos_boot_sector *boot_blk16 = (void*)sector1;
 	struct msdos_boot_sector32 *boot_blk32 = (void*)sector1;
 	unsigned data_area_ofs_sct; // data area (first cluster) start, in sectors
@@ -222,13 +222,13 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	fd = xopen(argv[0], argv[1] ? O_RDWR : O_RDONLY);
 	xread(fd, sector1, sizeof(sector1));
 
-	sector_size = FETCH_LE16(boot_blk32->m_sector_size);
-	sect_per_clust = boot_blk32->m_cluster_size_sct; // 8-bit
-	reserved_sct16 = FETCH_LE16(boot_blk32->m_reserved_sct);
+	sector_size = FETCH_LE16(boot_blk16->m_sector_size);
+	sect_per_clust = boot_blk16->m_cluster_size_sct; // 8-bit
+	reserved_sct16 = FETCH_LE16(boot_blk16->m_reserved_sct);
 
 	// Do the checks which allow to avoid overflow/underflow checks later
 	// We are not fsck - don't check every imaginable breakage: only as necessary
-	if ((uint8_t)(boot_blk32->m_fats - 1) > 1  // 0 or >2 FATs
+	if ((uint8_t)(boot_blk16->m_fats - 1) > 1  // 0 or >2 FATs
 	 || !good_blocksize_512_to_4k(sector_size) // Linux kernel does not support >4k sectors
 	 || sect_per_clust == 0               // need to check this: we can div/0 otherwise
 //	 || (sect_per_clust & (sect_per_clust - 1))
@@ -237,8 +237,8 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		bb_error_msg_and_die("'%s' is not a FAT filesystem", argv[0]);
 	}
 
-	/* Determine FAT type (and the FAT table size) the way the Linux kernel does: */
-	fat_size_sct = FETCH_LE16(boot_blk32->m_fat_size_sct16);
+	// Determine FAT type (and FAT table size) the way Linux kernel does:
+	fat_size_sct = FETCH_LE16(boot_blk16->m_fat_size_sct16);
 	fat32 = (fat_size_sct == 0);
 	if (fat32) {
 		fat_size_sct = FETCH_LE32(boot_blk32->m_fat32_fat_size_sct32);
@@ -250,11 +250,12 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		) {
 			bb_error_msg_and_die("'%s' is not a FAT filesystem", argv[0]);
 		}
-	} else {
-//		if (boot_blk16->m_dir_entries == 0) { /* must be nonzero for FAT12/16 */
+	}
+//	else {
+//		if (boot_blk16->m_dir_entries == 0) { // must be nonzero for FAT12/16
 //			bb_error_msg_and_die("'%s' is not a FAT filesystem", argv[0]);
 //		}
-	}
+//	}
 
 	/* Boot sector label (exists only if ext_boot_sign is 0x29) */
 	boot_label11 = NULL;
@@ -288,9 +289,10 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 			volume_size_sct32 = FETCH_LE32(boot_blk32->m_volume_size_sct32);
 		cluster_count32 = volume_size_sct32 - data_area_ofs_sct;
 		//if (!fat32) {
-		//	/* FAT12/16: subtract the fixed-size root directory area */
+		//	// FAT12/16: subtract the fixed-size root directory area
 		//	unsigned dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
 		//	cluster_count32 -= (dir_entries * sizeof(struct vfat_dir_entry) - 1) / sector_size + 1;
+		//	//^^^ NB: this logic requires dir_entries != 0
 		//}
 		if (cluster_count32 > volume_size_sct32 // subtraction underflowed?
 		 || (cluster_count32 /= sect_per_clust) == 0 // data area can't be missing
@@ -318,13 +320,13 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 			if (next_cluster >= cluster_count32)
 				break; // also catches if was < 2
 
+			off = (uoff_t)(data_area_ofs_sct + next_cluster * sect_per_clust) * sector_size;
 			// overflow-safe because:
 			//	data_area_ofs_sct + cluster_count32 * sect_per_clust
 			// is known to fit into 32 bits (see how cluster_count32 is derived)
-			off = (uoff_t)(data_area_ofs_sct + next_cluster * sect_per_clust) * sector_size;
 			xlseek(fd, off, SEEK_SET);
 			xread(fd, rootdir_buf, buf_bytes);
-			dirent_label = find_label_in_vfat_dir(rootdir_buf, buf_bytes / 0x20);
+			dirent_label = find_label_in_vfat_dir(rootdir_buf, buf_bytes / sizeof(struct vfat_dir_entry));
 			if (dirent_label) {
 				dirent_ofs = off + (dirent_label - rootdir_buf);
 				break;
@@ -370,7 +372,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 //			if (argv[1][i] != ' ')
 //				break;
 //		if (i == len)
-//			bb_simple_error_msg_and_die("labels can't be empty or white space only");
+//			bb_simple_error_msg_and_die("labels can't be empty or spaces only");
 //		for (i = 0; i < len; i++) {
 //			if (argv[1][i] >= 'a' && argv[1][i] <= 'z') {
 //				bb_simple_error_msg("warning - lowercase labels might not work properly on some systems");
@@ -389,7 +391,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 			 * sector 1). Let's also not accept large values. */
 			backup_bootsector_ofs = FETCH_LE16(boot_blk32->m_fat32_backup_boot_sct);
 			if (backup_bootsector_ofs > 1 && backup_bootsector_ofs < 0x100) {
-//				char sector2[1 * SECTOR_SIZE];
+//				char sector2[SECTOR_SIZE];
 				backup_bootsector_ofs *= sector_size;
 //				xlseek(fd, backup_bootsector_ofs, SEEK_SET);
 //				xread(fd, sector2, sizeof(sector2));

@@ -1650,10 +1650,10 @@ int mkfs_exfat_main(int argc UNUSED_PARAM, char **argv)
 	if (opts & EXOPT_L) {
 		label_len = strlen(arg_label);
 		if (label_len > 15)
-			bb_error_msg_and_die("volume label '%s' is too long (max 15 chars)", arg_label);
+			bb_error_msg_and_die("label '%s' is too long", arg_label);
 		for (i = 0; i < label_len; i++) {
 			if (arg_label[i] & 0x80)
-				bb_error_msg_and_die("volume label '%s' is not ASCII (not supported)", arg_label);
+				bb_error_msg_and_die("label '%s' is not ASCII", arg_label);
 		}
 	}
 	if (opts & EXOPT_U)
