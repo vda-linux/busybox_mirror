@@ -63,20 +63,6 @@
 //   "NO NAME    " here means "no label" (this special case does not apply
 //   to the root directory entry, where "NO NAME" is a valid label).
 
-struct msdos_dir_entry {
-	char     name[11];       // 000 name and extension
-	uint8_t  attr;           // 00b attribute bits
-	uint8_t  lcase;          // 00c case for base and extension
-	uint8_t  ctime_cs;       // 00d creation time, centiseconds (0-199)
-	uint16_t ctime;          // 00e creation time
-	uint16_t cdate;          // 010 creation date
-	uint16_t adate;          // 012 last access date
-	uint16_t starthi;        // 014 high 16 bits of cluster in FAT32
-	uint16_t time;           // 016 time
-	uint16_t date;           // 018 date
-	uint16_t start;          // 01a first cluster
-	uint32_t size;           // 01c file size in bytes
-} PACKED;
 #define ATTR_RO         0x01
 #define ATTR_HIDDEN     0x02
 #define ATTR_SYSTEM     0x04
@@ -91,14 +77,13 @@ struct msdos_dir_entry {
 // special value for name[0]:
 #define ENTRY_FREE      0xe5
 
-/* Example of boot sector's beginning:
-0000  eb 58 90 4d 53 57 49 4e  34 2e 31 00 02 08 26 00  |...MSWIN4.1...&.|
-0010  02 00 00 00 00 f8 00 00  3f 00 ff 00 3f 00 00 00  |........?...?...|
-0020  54 9b d0 00 0d 34 00 00  00 00 00 00 02 00 00 00  |T....4..........|
-0030  01 00 06 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
-0040  80 00 29 71 df 51 e0 4e  4f 20 4e 41 4d 45 20 20  |..)q.Q.NO NAME  |
-0050  20 20 46 41 54 33 32 20  20 20 33 c9 8e d1 bc f4  |  FAT32   3.....|
-*/
+// Example of boot sector's beginning:
+//0000  eb 58 90 4d 53 57 49 4e  34 2e 31 00 02 08 26 00  |...MSWIN4.1...&.|
+//0010  02 00 00 00 00 f8 00 00  3f 00 ff 00 3f 00 00 00  |........?...?...|
+//0020  54 9b d0 00 0d 34 00 00  00 00 00 00 02 00 00 00  |T....4..........|
+//0030  01 00 06 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|
+//0040  80 00 29 71 df 51 e0 4e  4f 20 4e 41 4d 45 20 20  |..)q.Q.NO NAME  |
+//0050  20 20 46 41 54 33 32 20  20 20 33 c9 8e d1 bc f4  |  FAT32   3.....|
 struct msdos_boot_sector {
 	uint8_t  m_boot_jump[3];
 	char     m_system_id[8];          // 003 name - can be used to special case partition manager volumes
@@ -181,7 +166,7 @@ struct msdos_boot_sector32 {
 // as rootdir's starting cluster. Nice. Evidently did not get much traction.
 
 struct bug_check {
-	char BUG1[sizeof(struct msdos_dir_entry      ) == 0x20 ? 1 : -1];
+	char BUG1[sizeof(struct vfat_dir_entry       ) == 0x20 ? 1 : -1];
 	char BUG2[sizeof(struct msdos_boot_sector    ) == 0x200 ? 1 : -1];
 	char BUG4[sizeof(struct msdos_boot_sector32  ) == 0x200 ? 1 : -1];
 };
@@ -207,39 +192,6 @@ struct bug_check {
 //   a root directory label entry, taking up a free directory slot);
 // - sector size can be 512...4096, not just 512.
 
-/* Scan directory entries for the volume label entry.
- * Returns it, or NULL if not found. */
-static struct msdos_dir_entry *
-find_label_in_dir(struct msdos_dir_entry *dir, int count)
-{
-	for (; --count >= 0; dir++) {
-		// end of directory marker
-		if (dir->name[0] == 0x00)
-			break;
-
-// In normal operation, deleting of label probably would reset the attr too, just to be sure?
-// Hmm let's check for this anyway.
-		// empty (deleted) entry
-		if (dir->name[0] == ENTRY_FREE)
-			continue;
-
-		// This does not match "attr == ATTR_VOLUME" anyway:
-		//// long name entry
-		//if ((dir->attr & ATTR_MASK) == ATTR_LONG_NAME)
-		//	continue;
-
-		// Correctly created labels have exactly this one bit set in attrs byte.
-		// No known new/fancy additions to FAT dir handling use entries with just this bit set.
-		if (dir->attr == ATTR_VOLUME
-		// && dir->starthi == 0
-		// && dir->start == 0
-		) {
-			return dir;
-		}
-	}
-	return NULL;
-}
-
 /* Print an 11-byte space-padded label, trailing spaces removed */
 static void print_label11(const char *label11)
 {
@@ -255,12 +207,12 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 	char sector1[1 * SECTOR_SIZE];
 	struct msdos_boot_sector *boot_blk16 = (void*)sector1;
 	struct msdos_boot_sector32 *boot_blk32 = (void*)sector1;
-	unsigned data_area_ofs_sct;   // data area (first cluster) start, in sectors
+	unsigned data_area_ofs_sct; // data area (first cluster) start, in sectors
 	unsigned sector_size, sect_per_clust, reserved_sct16, fat_size_sct;
 	unsigned fat32;
-	uoff_t label_off = label_off; // offset of the root directory label entry
-	const char *boot_label11;     // 11-byte boot sector label, NULL if none
-	struct msdos_dir_entry *dirent;
+	const char *boot_label11; // 11-byte boot sector label, NULL if none
+	uoff_t dirent_ofs = dirent_ofs; // byte offset from start of blockdev
+	char *dirent_label;
 	char *rootdir_buf;
 	int fd;
 
@@ -319,7 +271,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 
 	/* Find the label entry in the root directory */
 	data_area_ofs_sct = reserved_sct16 + fat_size_sct * boot_blk32->m_fats;
-	dirent = NULL;
+	dirent_label = NULL;
 	if (fat32) {
 		// FAT32: the root directory is a cluster chain like any other
 		// directory. A label entry can be in any cluster of the chain.
@@ -338,7 +290,7 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		//if (!fat32) {
 		//	/* FAT12/16: subtract the fixed-size root directory area */
 		//	unsigned dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
-		//	cluster_count32 -= (dir_entries * sizeof(struct msdos_dir_entry) - 1) / sector_size + 1;
+		//	cluster_count32 -= (dir_entries * sizeof(struct vfat_dir_entry) - 1) / sector_size + 1;
 		//}
 		if (cluster_count32 > volume_size_sct32 // subtraction underflowed?
 		 || (cluster_count32 /= sect_per_clust) == 0 // data area can't be missing
@@ -372,9 +324,9 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 			off = (uoff_t)(data_area_ofs_sct + next_cluster * sect_per_clust) * sector_size;
 			xlseek(fd, off, SEEK_SET);
 			xread(fd, rootdir_buf, buf_bytes);
-			dirent = find_label_in_dir((void*)rootdir_buf, buf_bytes / sizeof(*dirent));
-			if (dirent) {
-				label_off = off + ((char*)dirent - rootdir_buf);
+			dirent_label = find_label_in_vfat_dir(rootdir_buf, buf_bytes / 0x20);
+			if (dirent_label) {
+				dirent_ofs = off + (dirent_label - rootdir_buf);
 				break;
 			}
 
@@ -391,16 +343,16 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		unsigned after_fat_off; // not off_t: FAT12/16 are too small to overflow 32 bits
 
 		dir_entries = FETCH_LE16(boot_blk16->m_dir_entries);
-		buf_bytes = dir_entries * sizeof(struct msdos_dir_entry);
+		buf_bytes = dir_entries * sizeof(struct vfat_dir_entry);
 // We did not verify dir_entries != 0 earlier - just skip if bogus
 		if (buf_bytes != 0) {
 			rootdir_buf = xmalloc(buf_bytes);
 			after_fat_off = data_area_ofs_sct * sector_size;
 			xlseek(fd, after_fat_off, SEEK_SET);
 			xread(fd, rootdir_buf, buf_bytes);
-			dirent = find_label_in_dir((void*)rootdir_buf, dir_entries);
-			if (dirent) {
-				label_off = after_fat_off + ((char*)dirent - rootdir_buf);
+			dirent_label = find_label_in_vfat_dir(rootdir_buf, dir_entries);
+			if (dirent_label) {
+				dirent_ofs = after_fat_off + (dirent_label - rootdir_buf);
 			}
 		}
 	}
@@ -469,8 +421,8 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 
 		/* Update the root directory label entry, if it exists.
 		 * (Creating one where none exists is not implemented.) */
-		if (dirent) {
-			xlseek(fd, label_off, SEEK_SET);
+		if (dirent_label) {
+			xlseek(fd, dirent_ofs, SEEK_SET);
 			xwrite(fd, volume_label11, 11);
 		}
 		//else {
@@ -479,8 +431,8 @@ int fatlabel_main(int argc UNUSED_PARAM, char **argv)
 		//}
 	} else {
 		/* Show the label */
-		if (dirent)
-			print_label11(dirent->name);
+		if (dirent_label)
+			print_label11(dirent_label);
 		else
 		if (boot_label11)
 			print_label11(boot_label11);

@@ -732,9 +732,24 @@ uoff_t FAST_FUNC get_volume_size_in_bytes(int fd,
 		const char *override,
 		unsigned override_units,
 		unsigned minsize_extend);
-
 int FAST_FUNC good_blocksize_512(unsigned blksz);
 int FAST_FUNC good_blocksize_512_to_4k(unsigned blksz);
+
+struct vfat_dir_entry {
+	char     name[11]; // 000 name and extension
+	uint8_t  attr;     // 00b attribute bits
+	uint8_t  lcase;    // 00c WinNT+ lowercase bits: 3:basename 4:extension (names are stored in uppercase, bits indicate how to convert)
+	uint8_t  ctime_cs; // 00d creation time, centiseconds (0-199)
+	uint16_t ctime;    // 00e creation time
+	uint16_t cdate;    // 010 creation date
+	uint16_t adate;    // 012 last access date
+	uint16_t starthi;  // 014 high 16 bits of cluster in FAT32
+	uint16_t time;     // 016 time
+	uint16_t date;     // 018 date
+	uint16_t start;    // 01a first cluster
+	uint32_t size;     // 01c file size in bytes
+} PACKED;
+char* FAST_FUNC find_label_in_vfat_dir(void *d, int count);
 
 void xpipe(int *filedes) FAST_FUNC;
 /* In this form code with pipes is much more readable */
@@ -742,14 +757,12 @@ struct fd_pair { int rd; int wr; };
 #define piped_pair(pair)  pipe(&((pair).rd))
 #define xpiped_pair(pair) xpipe(&((pair).rd))
 
-
 int parse_datestr(const char *date_str, struct tm *ptm) FAST_FUNC;
 time_t validate_tm_time(const char *date_str, struct tm *ptm) FAST_FUNC;
 char *strftime_HHMMSS(char *buf, unsigned len, time_t *tp) FAST_FUNC;
 char *strftime_YYYYMMDDHHMMSS(char *buf, unsigned len, time_t *tp) FAST_FUNC;
 void xgettimeofday(struct timeval *tv) FAST_FUNC;
 void xsettimeofday(const struct timeval *tv) FAST_FUNC;
-
 
 /* Generic I/O loop */
 struct connection;
