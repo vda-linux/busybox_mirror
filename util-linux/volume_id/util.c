@@ -176,6 +176,7 @@ set:
 void* FAST_FUNC volume_id_get_buffer(struct volume_id *id, uint64_t off, size_t len)
 {
 	uint8_t *dst;
+	uint8_t *ret;
 	ssize_t read_len;
 
 	if (off + len < off)
@@ -194,14 +195,14 @@ void* FAST_FUNC volume_id_get_buffer(struct volume_id *id, uint64_t off, size_t 
 		if (id->sbbuf == NULL)
 			id->sbbuf = xmalloc(SB_BUFFER_SIZE);
 
+		dst = id->sbbuf;
+		ret = dst + (unsigned)off;
 		/* check if we need to read */
 		len += off;
 		if (len <= id->sbbuf_len)
-			return id->sbbuf + off; /* we already have it */
-
+			return ret; /* we already have it */
 		dbg("read sbbuf len:0x%zx", len);
 		id->sbbuf_len = len;
-		dst = id->sbbuf;
 		off = 0;
 		goto do_read;
 	}
@@ -223,6 +224,7 @@ void* FAST_FUNC volume_id_get_buffer(struct volume_id *id, uint64_t off, size_t 
 	id->seekbuf_len = len;
 	id->seekbuf = xrealloc(id->seekbuf, len);
 	dst = id->seekbuf;
+	ret = dst;
 	dbg("read seekbuf off:0x%llx len:0x%zx",
 				(unsigned long long) off, len);
  do_read:
@@ -260,7 +262,7 @@ void* FAST_FUNC volume_id_get_buffer(struct volume_id *id, uint64_t off, size_t 
 		return NULL; /* "we can't read what you asked for" */
 	}
 
-	return dst;
+	return ret;
 }
 
 void FAST_FUNC volume_id_free_buffer(struct volume_id *id)

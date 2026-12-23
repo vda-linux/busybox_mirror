@@ -48,4 +48,29 @@ testing "blkid minimal FAT32 image (3k)" \
 ' \
 	"" ""
 
+optional MKFS_VFAT FEATURE_DD_STATUS
+# Erase boot sector's label, check that blkid can find the one in rootdir
+testing "blkid FAT12 64k image with different rootdir label" \
+	"mkfs.vfat -F12 -n ROOTONLY input 64
+	dd if=/dev/zero of=input bs=1 seek=$((0x2b)) count=11 conv=notrunc status=none
+	blkid input | sed 's/\"....-....\"/\"xxxx-xxxx\"/'; echo \$?" \
+'input: LABEL="ROOTONLY" UUID="xxxx-xxxx" TYPE="vfat"
+0
+' \
+	"" ""
+SKIP=
+
+optional MKFS_VFAT FEATURE_DD_STATUS
+# Erase boot sector's label, check that blkid can find the one in rootdir
+# This tests read offset >64k
+testing "blkid FAT12 256k image with different rootdir label at large offset" \
+	"mkfs.vfat -R256 -F12 -n ROOTONLY input 256
+	dd if=/dev/zero of=input bs=1 seek=$((0x2b)) count=11 conv=notrunc status=none
+	blkid input | sed 's/\"....-....\"/\"xxxx-xxxx\"/'; echo \$?" \
+'input: LABEL="ROOTONLY" UUID="xxxx-xxxx" TYPE="vfat"
+0
+' \
+	"" ""
+SKIP=
+
 exit $FAILCOUNT
