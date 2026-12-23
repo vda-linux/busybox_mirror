@@ -117,6 +117,7 @@ static unsigned expand(char *arg, char **buffer_p)
 			if (*z == '-') {
 				/* "\-X" isn't a range, but a literal dash and X */
 				buffer[pos++] = '-';
+				arg++; /* skip '-' */
 				continue;
 			}
 			ac = bb_process_escape_sequence((void*)&z);

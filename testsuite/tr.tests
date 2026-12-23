@@ -19,6 +19,10 @@ testing "tr does not treat [p\\-r] as a range" \
 	"tr '[p\\-r]' '+'" \
 	"o+q+s+\n" "" "opqrs-\n"
 
+testing "tr counts \\- once in a set" \
+	"tr '\\-_' '+/'" \
+	"ab+cd/ef\n" "" "ab-cd_ef\n"
+
 optional FEATURE_TR_CLASSES
 testing "tr understands [:xdigit:]" \
 	"tr -cd '[:xdigit:]'" \
