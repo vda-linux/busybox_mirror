@@ -1116,8 +1116,8 @@ typedef struct tls_state {
 	int     outbuf_size;
 
 	int     inbuf_size;
-	int     ofs_to_buffered;
-	int     buffered_size;
+	int     inbuf_ofs_to_buffered;
+	int     inbuf_buffered;
 	uint8_t *inbuf;
 
 	struct tls_handshake_data *hsd;

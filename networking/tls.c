@@ -666,17 +666,10 @@ static void bad_record_die(tls_state_t *tls, const char *expected, int len)
 	tls_die();
 }
 
-static void tls_error_die(tls_state_t *tls, int line)
-{
-	dump_tls_record(tls->inbuf, tls->ofs_to_buffered + tls->buffered_size);
-	tls_error_msg_and_die("tls error at line %d cipher:%04x", line, tls->cipher_id);
-}
-#define tls_error_die(tls) tls_error_die(tls, __LINE__)
-
 #if 0 //UNUSED
 static void tls_free_inbuf(tls_state_t *tls)
 {
-	if (tls->buffered_size == 0) {
+	if (tls->inbuf_buffered == 0) {
 		free(tls->inbuf);
 		tls->inbuf_size = 0;
 		tls->inbuf = NULL;
@@ -710,6 +703,11 @@ static void *tls_get_zeroed_outbuf(tls_state_t *tls, int len)
 	return record;
 }
 
+static ALWAYS_INLINE void twrite(tls_state_t *tls, const void *data, unsigned len)
+{
+	xwrite(tls->ofd, data, len);
+}
+
 /* Calculate the HMAC over the list of blocks */
 #if !ENABLE_FEATURE_TLS_SHA1
 #define hmac_blocks(tls,out,key,key_size,...) \
@@ -733,7 +731,7 @@ static unsigned hmac_blocks(tls_state_t *tls, uint8_t *out, uint8_t *key, unsign
 	return hmac_end(&ctx, out);
 }
 
-static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, unsigned type)
 {
 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
 	struct record_hdr *xhdr;
@@ -805,7 +803,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
 		xhdr->len16_hi = size >> 8;
 		xhdr->len16_lo = size; // & 0xff implicit
 		dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-		xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+		twrite(tls, xhdr, RECHDR_LEN + size);
 		dbg("wrote %u bytes (NULL crypt, SHA256 hash)", size);
 		return;
 	}
@@ -886,7 +884,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
 	xhdr->len16_hi = size >> 8;
 	xhdr->len16_lo = size; // & 0xff implicit
 	dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-	xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+	twrite(tls, xhdr, RECHDR_LEN + size);
 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
 }
 
@@ -900,7 +898,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
  * sent: 17 03 03 00 34|00 00 00 00 00 00 00 01|f7 8a b2 8f 78 0e f6 d5 76 17 2e b5 6d 46 59 56 8b 46 9f 0b d9 2c 35 28 13 66 19 be|c2 86 ce 4a 50 4a d0 aa 50 b3 76 5c 49 2a 3f 33
  * .............................................^^ buf points here
  */
-static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned type)
 {
 #define COUNTER(v) (*(uint32_t*)(v + 12))
 
@@ -915,7 +913,7 @@ static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	uint64_t t64;
 
 	buf = tls->outbuf + OUTBUF_PFX; /* see above for the byte it points to */
-	dump_hex("xwrite_encrypted_aesgcm plaintext:%s", buf, size);
+	dump_hex("twrite_encrypted_aesgcm plaintext:%s", buf, size);
 
 	xhdr = (void*)(buf - 8 - RECHDR_LEN);
 	xhdr->type = type; /* do it here so that "type" param no longer used */
@@ -971,21 +969,21 @@ static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	xhdr->len16_lo = size; // & 0xff implicit
 	size += RECHDR_LEN;
 	dump_raw_out(">> %s", xhdr, size);
-	xwrite(tls->ofd, xhdr, size);
+	twrite(tls, xhdr, size);
 	dbg("wrote %u bytes", size);
 #undef COUNTER
 }
 
-static void xwrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
 {
 	if (!(tls->flags & ENCRYPTION_AESGCM)) {
-		xwrite_encrypted_and_hmac_signed(tls, size, type);
+		twrite_encrypted_and_hmac_signed(tls, size, type);
 		return;
 	}
-	xwrite_encrypted_aesgcm(tls, size, type);
+	twrite_encrypted_aesgcm(tls, size, type);
 }
 
-static void xwrite_handshake_record(tls_state_t *tls, unsigned size)
+static void twrite_handshake_record(tls_state_t *tls, unsigned size)
 {
 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
 	struct record_hdr *xhdr = (void*)(buf - RECHDR_LEN);
@@ -996,14 +994,14 @@ static void xwrite_handshake_record(tls_state_t *tls, unsigned size)
 	xhdr->len16_hi = size >> 8;
 	xhdr->len16_lo = size; // & 0xff implicit
 	dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-	xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+	twrite(tls, xhdr, RECHDR_LEN + size);
 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
 }
 
-static void xwrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
+static void twrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
 {
 	uint8_t *buf;
-	xwrite_handshake_record(tls, size);
+	twrite_handshake_record(tls, size);
 	/* Handshake hash does not include record headers */
 	buf = tls->outbuf + OUTBUF_PFX;
 	hash_handshake(tls, ">> hash:%s", buf, size);
@@ -1011,13 +1009,13 @@ static void xwrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
 
 static int tls_has_buffered_record(tls_state_t *tls)
 {
-	int buffered = tls->buffered_size;
+	int buffered = tls->inbuf_buffered;
 	struct record_hdr *xhdr;
 	int rec_size;
 
 	if (buffered < RECHDR_LEN)
 		return 0;
-	xhdr = (void*)(tls->inbuf + tls->ofs_to_buffered);
+	xhdr = (void*)(tls->inbuf + tls->inbuf_ofs_to_buffered);
 	rec_size = RECHDR_LEN + (0x100 * xhdr->len16_hi + xhdr->len16_lo);
 	if (buffered < rec_size)
 		return 0;
@@ -1124,11 +1122,11 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 	int target;
 
  again:
-	dbg("ofs_to_buffered:%u buffered_size:%u", tls->ofs_to_buffered, tls->buffered_size);
-	total = tls->buffered_size;
+	dbg("inbuf_ofs_to_buffered:%u inbuf_buffered:%u", tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
+	total = tls->inbuf_buffered;
 	if (total != 0) {
-		memmove(tls->inbuf, tls->inbuf + tls->ofs_to_buffered, total);
-		//dbg("<< remaining at %d [%d] ", tls->ofs_to_buffered, total);
+		memmove(tls->inbuf, tls->inbuf + tls->inbuf_ofs_to_buffered, total);
+		//dbg("<< remaining at %d [%d] ", tls->inbuf_ofs_to_buffered, total);
 		//dump_raw_in("<< %s", tls->inbuf, total);
 	}
 	errno = 0;
@@ -1170,7 +1168,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 			if (sz == 0 && total == 0) {
 				/* "Abrupt" EOF, no TLS shutdown (seen from kernel.org) */
 				dbg("EOF (without TLS shutdown) from peer");
-				tls->buffered_size = 0;
+				tls->inbuf_buffered = 0;
 				goto end;
 			}
 			/* Used to say "wget: short read, have only 186" here. More informative: */
@@ -1181,10 +1179,10 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 		dump_raw_in("<< %s", tls->inbuf + total, sz);
 		total += sz;
 	}
-	tls->buffered_size = total - target;
-	tls->ofs_to_buffered = target;
-	//dbg("<< stashing at %d [%d] ", tls->ofs_to_buffered, tls->buffered_size);
-	//dump_hex("<< %s", tls->inbuf + tls->ofs_to_buffered, tls->buffered_size);
+	tls->inbuf_buffered = total - target;
+	tls->inbuf_ofs_to_buffered = target;
+	//dbg("<< stashing at %d [%d] ", tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
+	//dump_hex("<< %s", tls->inbuf + tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
 
 	sz = target - RECHDR_LEN;
 
@@ -1276,13 +1274,6 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 	return sz;
 }
 
-static void binary_to_pstm(pstm_int *pstm_n, uint8_t *bin_ptr, unsigned len)
-{
-	pstm_init_for_read_unsigned_bin(/*pool:*/ NULL, pstm_n, len);
-	pstm_read_unsigned_bin(pstm_n, bin_ptr, len);
-	//return bin_ptr + len;
-}
-
 /*
  * DER parsing routines
  */
@@ -1346,6 +1337,13 @@ static uint8_t *skip_der_item(ERRJMP_PARAM uint8_t *der, uint8_t *end)
 	new_der += len;
 	dbg_der("skipped der 0x%02x, next byte 0x%02x", der[0], new_der[0]);
 	return new_der;
+}
+
+static void binary_to_pstm(pstm_int *pstm_n, uint8_t *bin_ptr, unsigned len)
+{
+	pstm_init_for_read_unsigned_bin(/*pool:*/ NULL, pstm_n, len);
+	pstm_read_unsigned_bin(pstm_n, bin_ptr, len);
+	//return bin_ptr + len;
 }
 
 static void der_binary_to_pstm(ERRJMP_PARAM pstm_int *pstm_n, uint8_t *der, uint8_t *end)
@@ -1706,9 +1704,9 @@ static void send_client_hello_and_alloc_hsd(tls_state_t *tls, const char *sni)
 	 * So far we do know: it's sha256:
 	 */
 	sha256_begin(&tls->hsd->handshake_hash_ctx);
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 	/* if this would become infeasible: save tls->hsd->saved_client_hello,
-	 * use "xwrite_handshake_record(tls, len)" here,
+	 * use "twrite_handshake_record(tls, len)" here,
 	 * and hash saved_client_hello later.
 	 */
 }
@@ -1805,13 +1803,18 @@ static void get_server_cert(tls_state_t *tls)
 	// 0b  00|11|24 00|11|21 00|05|b0 30|82|05|ac|30|82|04|94|a0|03|02|01|02|02|11|00|9f|85|bf|66|4b|0c|dd|af|ca|50|86|79|50|1b|2b|e4|30|0d...
 	//Cert len=4388 ChainLen CertLen^ DER encoded X509 starts here. openssl x509 -in FILE -inform DER -noout -text
 	len1 = get24be(certbuf + 1);
-	if (len1 > len - 4) tls_error_die(tls);
+	if (len1 > len - 4) {
+ malformed:
+		tls_simple_error_msg_and_die("malformed server certificate");
+	}
 	len = len1;
 	len1 = get24be(certbuf + 4);
-	if (len1 > len - 3) tls_error_die(tls);
+	if (len1 > len - 3)
+		goto malformed;
 	len = len1;
 	len1 = get24be(certbuf + 7);
-	if (len1 > len - 3) tls_error_die(tls);
+	if (len1 > len - 3)
+		goto malformed;
 	len = len1;
 
 	if (len)
@@ -1865,9 +1868,13 @@ static void process_server_key(tls_state_t *tls, int len)
 
 	/* Get and verify length */
 	len1 = get24be(keybuf + 1);
-	if (len1 > len - 4) tls_error_die(tls);
+	if (len1 > len - 4) {
+ malformed:
+		tls_simple_error_msg_and_die("malformed server key");
+	}
 	len = len1;
-	if (len < (1+2+1+32)) tls_error_die(tls);
+	if (len < (1+2+1+32))
+		goto malformed;
 	keybuf += 4;
 
 #if BB_BIG_ENDIAN
@@ -1891,11 +1898,11 @@ static void process_server_key(tls_state_t *tls, int len)
 		 * (first byte is 3 or 2) or uncompressed (4).
 		 */
 		if (*keybuf++ != 4)
-			bb_simple_error_msg_and_die("compressed EC points not supported");
+			tls_simple_error_msg_and_die("compressed EC points not supported");
 		memcpy(tls->hsd->ecc_pub_key32, keybuf, 2 * 32);
 		break;
 	default:
-		bb_error_msg_and_die("elliptic curve is not x25519 or P256: 0x%08x", t32);
+		tls_error_msg_and_die("elliptic curve is not x25519 or P256: 0x%08x", t32);
 	}
 
 	tls->flags |= GOT_EC_KEY;
@@ -1912,7 +1919,7 @@ static void send_empty_client_cert(tls_state_t *tls)
 
 	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_CERTIFICATE, sizeof(*record));
 	dbg(">> CERTIFICATE");
-	xwrite_and_update_handshake_hash(tls, sizeof(*record));
+	twrite_and_update_handshake_hash(tls, sizeof(*record));
 }
 
 static void derive_master_secret_and_keys(tls_state_t *tls, uint8_t *premaster, int premaster_size)
@@ -2072,7 +2079,7 @@ static void send_client_key_exchange(tls_state_t *tls)
 	len += 4;
 
 	dbg(">> CLIENT_KEY_EXCHANGE");
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 
 	derive_master_secret_and_keys(tls, premaster, premaster_size);
 	// The key_block is partitioned as follows:
@@ -2100,7 +2107,7 @@ static const uint8_t rec_CHANGE_CIPHER_SPEC[] ALIGN1 = {
 static void send_change_cipher_spec(tls_state_t *tls)
 {
 	dbg(">> CHANGE_CIPHER_SPEC");
-	xwrite(tls->ofd, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
+	twrite(tls, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
 }
 
 // 7.4.9.  Finished
@@ -2167,7 +2174,7 @@ static void send_finished(tls_state_t *tls, const char *msg_to_encrypt)
 	dump_hex("=> digest: %s", record->prf_result, sizeof(record->prf_result));
 
 	dbg(">> FINISHED");
-	xwrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
+	twrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
 }
 
 /* Receive and process ChangeCipherSpec */
@@ -2326,10 +2333,10 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	tls->hsd = NULL;
 }
 
-static void tls_xwrite(tls_state_t *tls, int len)
+static void tls_twrite(tls_state_t *tls, int len)
 {
 	dbg(">> DATA");
-	xwrite_encrypted(tls, len, RECORD_TYPE_APPLICATION_DATA);
+	twrite_encrypted(tls, len, RECORD_TYPE_APPLICATION_DATA);
 }
 
 // To run a test server using openssl:
@@ -2439,7 +2446,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 //it can be killed by SIGPIPE because server has already exited.
 //(If we disable SIGPIPE, it would die on write error).
 //Which means it won't get and won't print to stdout the server's response!
-				tls_xwrite(tls, nread);
+				tls_twrite(tls, nread);
 			}
 		}
 		if (pfds[1].revents) {
@@ -2470,7 +2477,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 
 #if TLS_SERVER
 
-/* =============== SERVER-SIDE CODE =============== */
+// Server-side code
 
 static void get_client_hello(tls_state_t *tls)
 {
@@ -2690,7 +2697,7 @@ static void send_server_hello(tls_state_t *tls)
 	}
 
 	dbg(">> SERVER_HELLO");
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 }
 
 static void send_server_certificate(tls_state_t *tls)
@@ -2702,7 +2709,7 @@ static void send_server_certificate(tls_state_t *tls)
 	record = tls_get_outbuf(tls, sz);
 	memcpy(record, tls->hsd->certs[n], sz);
 	dbg(">> CERTIFICATE");
-	xwrite_and_update_handshake_hash(tls, sz);
+	twrite_and_update_handshake_hash(tls, sz);
 }
 
 static void send_server_key_exchange(tls_state_t *tls)
@@ -2798,7 +2805,7 @@ static void send_server_key_exchange(tls_state_t *tls)
 	total_len += 4; /* type + len24 */
 
 	dbg(">> SERVER_KEY_EXCHANGE");
-	xwrite_and_update_handshake_hash(tls, total_len);
+	twrite_and_update_handshake_hash(tls, total_len);
 }
 
 static void send_server_hello_done(tls_state_t *tls)
@@ -2812,7 +2819,7 @@ static void send_server_hello_done(tls_state_t *tls)
 	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_SERVER_HELLO_DONE, sizeof(*record));
 
 	dbg(">> SERVER_HELLO_DONE");
-	xwrite_and_update_handshake_hash(tls, sizeof(*record));
+	twrite_and_update_handshake_hash(tls, sizeof(*record));
 }
 
 /* Receive and process ClientKeyExchange */
