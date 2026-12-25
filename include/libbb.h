@@ -388,9 +388,16 @@ struct BUG_off_t_size_is_misdetected {
 # define BB_GLOBAL_CONST const
 #endif
 
+// C library's jmp_buf type is a typedef of an _array_ type,
+// which is rather unusual and leads to confusing syntax.
+// Wrapping it in a struct allows for more readable code.
+typedef struct {
+	jmp_buf jmp;
+} bb_jmp;
+
 #if defined(errno)
 /* If errno is a define, assume it's "define errno (*__errno_location())"
- * and we will cache it's result in this variable */
+ * and we will cache its result in this variable */
 extern int *BB_GLOBAL_CONST bb_errno;
 # undef errno
 # define errno (*bb_errno)
@@ -1079,6 +1086,9 @@ struct hostent *xgethostbyname(const char *name) FAST_FUNC;
 // + inet_common.c has additional IPv4-only stuff
 
 
+#define TLS_SERVER (ENABLE_SSL_SERVER || ENABLE_FEATURE_UHTTPD_HTTPS)
+#define TLS_ASYNC  ENABLE_FEATURE_UHTTPD_HTTPS
+
 struct tls_aes {
 	uint32_t key[60];
 	unsigned rounds;
@@ -1093,7 +1103,7 @@ typedef struct tls_state {
 	int ofd;
 	int ifd;
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 	smallint expecting_first_packet;
 #endif
 	uint16_t cipher_id;
@@ -1139,9 +1149,17 @@ typedef struct tls_state {
 	struct tls_aes aes_decrypt;
 	uint8_t H[16]; //used by AES_GCM
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 	/* For ECDHE: server's ephemeral EC private key */
 	//uint8_t ecc_priv_key32[32];
+#endif
+#if TLS_ASYNC
+	// Error handling: error sites print a message and longjmp here.
+	// Use in the API:
+	// tls_handshake(): uses internally to die on errors
+	// tls_run_copy_loop(): uses internally to die on errors
+	// tls_handshake_as_server(): uses internally to die on errors
+	bb_jmp err; // the jmp_buf itself is "err.jmp"
 #endif
 } tls_state_t;
 

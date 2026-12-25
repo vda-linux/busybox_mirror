@@ -9,6 +9,16 @@
 //config:	default y
 //config:	help
 //config:	HTTP server.
+//config:
+//config:config FEATURE_UHTTPD_HTTPS
+//config:	bool "HTTPS support (TLS)"
+//config:	default y
+//config:	depends on UHTTPD
+//config:	select TLS
+//config:	help
+//config:	Serve HTTPS on -s [IP:]PORT ports, using the built-in TLS
+//config:	code (shared with wget's HTTPS client and ssl_server).
+//config:	-C and -K load the server certificate and key (PEM).
 
 //applet:IF_UHTTPD(APPLET(uhttpd, BB_DIR_USR_SBIN, BB_SUID_DROP))
 

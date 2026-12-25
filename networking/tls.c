@@ -318,7 +318,7 @@ enum {
 	ENCRYPTION_AESGCM      = 1 << 5, // else AES-SHA (or NULL-SHA if ALLOW_RSA_NULL_SHA256=1)
 };
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 /* Note: return value matches KEY_RSA (0) / KEY_ECDSA (1) enum values */
 static int is_cipher_ECDSA(const uint8_t *cipherid)
 {
@@ -407,7 +407,7 @@ struct tls_handshake_data {
 	//unsigned saved_client_hello_size;
 	//uint8_t saved_client_hello[1];
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 	smallint reneg_info_requested;
 	/* Server certificate and key data */
 	char *keys[2];
@@ -431,7 +431,7 @@ static unsigned get24be(const uint8_t *p)
 	return 0x100*(0x100*p[0] + p[1]) + p[2];
 }
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 static int is_minor_version_valid(tls_state_t *tls, uint8_t minor_ver)
 {
 	if (tls->expecting_first_packet == 1) {
@@ -611,6 +611,45 @@ static void prf_hmac_sha256(/*tls_state_t *tls,*/
 #undef SEED
 }
 
+#if TLS_ASYNC
+// Error containment: every TLS "can't continue" site prints a message
+// and longjmps to tls->err_jmp
+static void tls_longjmp(bb_jmp *err) NORETURN;
+static void tls_longjmp(bb_jmp *err)
+{
+	longjmp(err->jmp, 1);
+}
+#define ERRJMP_PARAM bb_jmp *err,
+#define TLS_ERRJMP   &tls->err,
+#define ERRJMP       err,
+#define der_die()    tls_longjmp(err)
+#define der_simple_error_msg_and_die(...) do { \
+	bb_simple_error_msg(__VA_ARGS__); \
+	tls_longjmp(err); \
+} while (0)
+#define tls_die() tls_longjmp(&tls->err)
+#define tls_error_msg_and_die(...) do { \
+	bb_error_msg(__VA_ARGS__); \
+	tls_longjmp(&tls->err); \
+} while (0)
+#define tls_simple_error_msg_and_die(...) do { \
+	bb_simple_error_msg(__VA_ARGS__); \
+	tls_longjmp(&tls->err); \
+} while (0)
+
+#else
+
+#define ERRJMP_PARAM /* nothing */
+#define TLS_ERRJMP   /* nothing */
+#define ERRJMP       /* nothing */
+#define der_die() xfunc_die()
+#define der_simple_error_msg_and_die(...) bb_simple_error_msg_and_die(__VA_ARGS__)
+#define tls_die() xfunc_die()
+#define tls_error_msg_and_die(...)        bb_error_msg_and_die(__VA_ARGS__)
+#define tls_simple_error_msg_and_die(...) bb_simple_error_msg_and_die(__VA_ARGS__)
+
+#endif
+
 static void bad_record_die(tls_state_t *tls, const char *expected, int len)
 {
 	bb_error_msg("got bad TLS record (len:%d) while expecting %s", len, expected);
@@ -624,13 +663,13 @@ static void bad_record_die(tls_state_t *tls, const char *expected, int len)
 		} while (len != 0);
 		fputc('\n', stderr);
 	}
-	xfunc_die();
+	tls_die();
 }
 
 static void tls_error_die(tls_state_t *tls, int line)
 {
 	dump_tls_record(tls->inbuf, tls->ofs_to_buffered + tls->buffered_size);
-	bb_error_msg_and_die("tls error at line %d cipher:%04x", line, tls->cipher_id);
+	tls_error_msg_and_die("tls error at line %d cipher:%04x", line, tls->cipher_id);
 }
 #define tls_error_die(tls) tls_error_die(tls, __LINE__)
 
@@ -1136,8 +1175,8 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 			}
 			/* Used to say "wget: short read, have only 186" here. More informative: */
 			if (total < RECHDR_LEN)
-				bb_perror_msg_and_die("%s header: got %d bytes", "truncated TLS record", total);
-			bb_perror_msg_and_die("%s: expected %d, got %d bytes", "truncated TLS record", target, total);
+				tls_error_msg_and_die("%s header: got %d bytes", "truncated TLS record", total);
+			tls_error_msg_and_die("%s: expected %d, got %d bytes", "truncated TLS record", target, total);
 		}
 		dump_raw_in("<< %s", tls->inbuf + total, sz);
 		total += sz;
@@ -1152,7 +1191,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 	/* Needs to be decrypted? */
 	if (tls->min_encrypted_len_on_read != 0) {
 		if (sz < (int)tls->min_encrypted_len_on_read)
-			bb_error_msg_and_die("bad encrypted len:%u", sz);
+			tls_error_msg_and_die("bad encrypted len:%u", sz);
 
 		if (tls->flags & ENCRYPTION_AESGCM) {
 			/* AESGCM */
@@ -1168,7 +1207,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 			int padding_len;
 
 			if (sz & (AES_BLOCK_SIZE-1))
-				bb_error_msg_and_die("bad encrypted len:%u", sz);
+				tls_error_msg_and_die("bad encrypted len:%u", sz);
 
 			/* Decrypt content+MAC+padding, moving it over IV in the process */
 			sz -= AES_BLOCK_SIZE; /* we will overwrite IV now */
@@ -1189,7 +1228,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 		}
 	}
 	if (sz < 0)
-		bb_simple_error_msg_and_die("encrypted data too short");
+		tls_simple_error_msg_and_die("encrypted data too short");
 
 	//dump_hex("<< %s", tls->inbuf, RECHDR_LEN + sz);
 
@@ -1198,7 +1237,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 		uint8_t *p = tls->inbuf + RECHDR_LEN;
 		dbg("ALERT size:%d level:%d description:%d", sz, p[0], p[1]);
 		if (p[0] == 2) { /* fatal */
-			bb_error_msg_and_die("TLS %s from peer (alert code %d): %s",
+			tls_error_msg_and_die("TLS %s from peer (alert code %d): %s",
 				"error",
 				p[1], alert_text(p[1])
 			);
@@ -1247,14 +1286,14 @@ static void binary_to_pstm(pstm_int *pstm_n, uint8_t *bin_ptr, unsigned len)
 /*
  * DER parsing routines
  */
-static unsigned get_der_len(uint8_t **bodyp, uint8_t *der, uint8_t *end)
+static unsigned get_der_len(ERRJMP_PARAM uint8_t **bodyp, uint8_t *der, uint8_t *end)
 {
 	unsigned len, len1;
 
 	if (end - der < 2)
-		xfunc_die();
+		der_die();
 //	if ((der[0] & 0x1f) == 0x1f) /* not single-byte item code? */
-//		xfunc_die();
+//		der_die();
 
 	len = der[1]; /* maybe it's short len */
 	if (len >= 0x80) {
@@ -1263,13 +1302,13 @@ static unsigned get_der_len(uint8_t **bodyp, uint8_t *der, uint8_t *end)
 		if (len == 0x80 || end - der < (int)(len - 0x7e)) {
 			/* 0x80 is "0 bytes of len", invalid DER: must use short len if can */
 			/* need 3 or 4 bytes for 81, 82 */
-			xfunc_die();
+			der_die();
 		}
 
 		len1 = der[2]; /* if (len == 0x81) it's "ii 81 xx", fetch xx */
 		if (len > 0x82) {
 			/* >0x82 is "3+ bytes of len", should not happen realistically */
-			xfunc_die();
+			der_die();
 		}
 		if (len == 0x82) { /* it's "ii 82 xx yy" */
 			len1 = 0x100*len1 + der[3];
@@ -1278,41 +1317,41 @@ static unsigned get_der_len(uint8_t **bodyp, uint8_t *der, uint8_t *end)
 		der += 1; /* skip [xx] */
 		len = len1;
 //		if (len < 0x80)
-//			xfunc_die(); /* invalid DER: must use short len if can */
+//			der_die(); /* invalid DER: must use short len if can */
 	}
 	der += 2; /* skip [code]+[1byte] */
 
 	if (end - der < (int)len)
-		xfunc_die();
+		der_die();
 	*bodyp = der;
 
 	return len;
 }
 
-static uint8_t *enter_der_item(uint8_t *der, uint8_t **endp)
+static uint8_t *enter_der_item(ERRJMP_PARAM uint8_t *der, uint8_t **endp)
 {
 	uint8_t *new_der;
-	unsigned len = get_der_len(&new_der, der, *endp);
+	unsigned len = get_der_len(ERRJMP &new_der, der, *endp);
 	dbg_der("entered der @%p:0x%02x len:%u inner_byte @%p:0x%02x", der, der[0], len, new_der, new_der[0]);
 	/* Move "end" position to cover only this item */
 	*endp = new_der + len;
 	return new_der;
 }
 
-static uint8_t *skip_der_item(uint8_t *der, uint8_t *end)
+static uint8_t *skip_der_item(ERRJMP_PARAM uint8_t *der, uint8_t *end)
 {
 	uint8_t *new_der;
-	unsigned len = get_der_len(&new_der, der, end);
+	unsigned len = get_der_len(ERRJMP &new_der, der, end);
 	/* Skip body */
 	new_der += len;
 	dbg_der("skipped der 0x%02x, next byte 0x%02x", der[0], new_der[0]);
 	return new_der;
 }
 
-static void der_binary_to_pstm(pstm_int *pstm_n, uint8_t *der, uint8_t *end)
+static void der_binary_to_pstm(ERRJMP_PARAM pstm_int *pstm_n, uint8_t *der, uint8_t *end)
 {
 	uint8_t *bin_ptr;
-	unsigned len = get_der_len(&bin_ptr, der, end);
+	unsigned len = get_der_len(ERRJMP &bin_ptr, der, end);
 
 	dbg_der("binary bytes:%u, first:0x%02x", len, bin_ptr[0]);
 	binary_to_pstm(pstm_n, bin_ptr, len);
@@ -1414,10 +1453,10 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 	uint8_t *end = der + len;
 
 	/* enter "Certificate" item: [der, end) will be only Cert */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 
 	/* enter "tbsCertificate" item: [der, end) will be only tbsCert */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 
 	/*
 	 * Skip version field only if it is present. For a v1 certificate, the
@@ -1432,17 +1471,17 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 	/* bit 5: 1 */
 	/* bits 4-0: 00000 */
 	if (der[0] == 0xa0)
-		der = skip_der_item(der, end); /* version */
+		der = skip_der_item(TLS_ERRJMP der, end); /* version */
 
 	/* skip up to subjectPublicKeyInfo */
-	der = skip_der_item(der, end); /* serialNumber */
-	der = skip_der_item(der, end); /* signatureAlgo */
-	der = skip_der_item(der, end); /* issuer */
-	der = skip_der_item(der, end); /* validity */
-	der = skip_der_item(der, end); /* subject */
+	der = skip_der_item(TLS_ERRJMP der, end); /* serialNumber */
+	der = skip_der_item(TLS_ERRJMP der, end); /* signatureAlgo */
+	der = skip_der_item(TLS_ERRJMP der, end); /* issuer */
+	der = skip_der_item(TLS_ERRJMP der, end); /* validity */
+	der = skip_der_item(TLS_ERRJMP der, end); /* subject */
 
 	/* enter subjectPublicKeyInfo */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 	{ /* check subjectPublicKeyInfo.algorithm */
 		static const uint8_t OID_RSA_KEY_ALG[] ALIGN1 = {
 			0x30,0x0d, // SEQ 13 bytes
@@ -1467,22 +1506,23 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 		if (memcmp(der, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
 			dbg("ECDSA key");
 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
-		} else
-			bb_simple_error_msg_and_die("not RSA or ECDSA cert");
+		} else {
+			tls_simple_error_msg_and_die("not RSA or ECDSA cert");
+		}
 	}
 
 	if (tls->flags & GOT_CERT_RSA_KEY_ALG) {
 		/* parse RSA key: */
 	//based on getAsnRsaPubKey(), pkcs1ParsePrivBin() is also of note
 		/* skip subjectPublicKeyInfo.algorithm */
-		der = skip_der_item(der, end);
+		der = skip_der_item(TLS_ERRJMP der, end);
 		/* enter subjectPublicKeyInfo.publicKey */
 		//die_if_not_this_der_type(der, end, 0x03); /* must be BITSTRING */
-		der = enter_der_item(der, &end);
+		der = enter_der_item(TLS_ERRJMP der, &end);
 
 		dbg("key bytes:%u, first:0x%02x", (int)(end - der), der[0]);
 		if (end - der < 14)
-			xfunc_die();
+			tls_die();
 		/* example format:
 		 * ignore bits: 00
 		 * SEQ 0x018a/394 bytes: 3082018a
@@ -1490,13 +1530,13 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 		 *   INTEGER 3 bytes (exponent): 0203 010001
 		 */
 		if (*der != 0) /* "ignore bits", should be 0 */
-			xfunc_die();
+			tls_die();
 		der++;
-		der = enter_der_item(der, &end); /* enter SEQ */
+		der = enter_der_item(TLS_ERRJMP der, &end); /* enter SEQ */
 		/* memset(tls->hsd->server_rsa_pub_key, 0, sizeof(tls->hsd->server_rsa_pub_key)); - already is */
-		der_binary_to_pstm(&tls->hsd->server_rsa_pub_key.N, der, end); /* modulus */
-		der = skip_der_item(der, end);
-		der_binary_to_pstm(&tls->hsd->server_rsa_pub_key.e, der, end); /* exponent */
+		der_binary_to_pstm(TLS_ERRJMP &tls->hsd->server_rsa_pub_key.N, der, end); /* modulus */
+		der = skip_der_item(TLS_ERRJMP der, end);
+		der_binary_to_pstm(TLS_ERRJMP &tls->hsd->server_rsa_pub_key.e, der, end); /* exponent */
 		tls->hsd->server_rsa_pub_key.size = pstm_unsigned_bin_size(&tls->hsd->server_rsa_pub_key.N);
 		dbg("server_rsa_pub_key.size:%d", tls->hsd->server_rsa_pub_key.size);
 	}
@@ -2196,7 +2236,11 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	// Application Data     <------>     Application Data
 	int len;
 	int got_cert_req;
-
+#if TLS_ASYNC
+	// Errors longjmp here
+	if (setjmp(tls->err.jmp))
+		xfunc_die();
+#endif
 	send_client_hello_and_alloc_hsd(tls, sni);
 	get_server_hello(tls);
 
@@ -2302,6 +2346,11 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 	int inbuf_size;
 	const int INBUF_STEP = 4 * 1024;
 	struct pollfd pfds[2];
+#if TLS_ASYNC
+	// Errors longjmp here
+	if (setjmp(tls->err.jmp))
+		xfunc_die();
+#endif
 
 #if 0
 // Debug aid for comparing P256 implementations.
@@ -2419,7 +2468,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 	}
 }
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 
 /* =============== SERVER-SIDE CODE =============== */
 
@@ -2461,7 +2510,7 @@ static void get_client_hello(tls_state_t *tls)
 
 	/* Parse cipher suites to select one we support */
 	if (len < 2) {
-		bb_simple_error_msg_and_die("malformed ClientHello");
+		tls_simple_error_msg_and_die("malformed ClientHello");
 	}
 	cipher_list_len = (p[0] << 8) | p[1];
 	p += 2;
@@ -2470,7 +2519,7 @@ static void get_client_hello(tls_state_t *tls)
 	if (len <= cipher_list_len) {
 		/* The "<=" is subtle: it aborts even if we do have cipher list,
 		 * but have no compression size byte after it */
-		bb_simple_error_msg_and_die("malformed ClientHello");
+		tls_simple_error_msg_and_die("malformed ClientHello");
 	}
 
 	/* Check whether we have TLS_EMPTY_RENEGOTIATION_INFO_SCSV */
@@ -2516,7 +2565,7 @@ static void get_client_hello(tls_state_t *tls)
 		}
 		/* try our next cipherid */
 	}
-	bb_simple_error_msg_and_die("no common cipher suites");
+	tls_simple_error_msg_and_die("no common cipher suites");
 
  cipher_selected:
 	/* Skip past cipher list */
@@ -2731,7 +2780,7 @@ static void send_server_key_exchange(tls_state_t *tls)
 	sig_len = privRsaEncryptSignedElement(NULL, &tls->hsd->rsa_priv_key,
 		hash, 32, p + 2, 512, NULL);
 	if (sig_len < 0) {
-		bb_simple_error_msg_and_die("RSA signature failed");
+		tls_simple_error_msg_and_die("RSA signature failed");
 	}
 
 	/* Signature length (2 bytes, big-endian) */
@@ -2799,7 +2848,7 @@ static void get_client_key_exchange(tls_state_t *tls)
 		dbg("enckey_len:%d len:%d", enckey_len, len);
 
 		if (enckey_len < 128 || enckey_len > 512) {
-			bb_simple_error_msg_and_die("bad encrypted premaster length");
+			tls_simple_error_msg_and_die("bad encrypted premaster length");
 		}
 
 		/* Decrypt the premaster secret using server's private RSA key */
@@ -2814,14 +2863,14 @@ static void get_client_key_exchange(tls_state_t *tls)
 			                       premaster, plen, NULL);
 
 			if (ret != RSA_PREMASTER_SIZE) {
-				bb_error_msg_and_die("RSA decrypt failed or wrong premaster size: %d", ret);
+				tls_error_msg_and_die("RSA decrypt failed or wrong premaster size: %d", ret);
 			}
 
 			dbg("Decrypted premaster secret (%d bytes)", ret);
 
 			/* Verify premaster format: should start with version 0x03 0x03 (TLS 1.2) */
 			if (premaster[0] != 0x03 || premaster[1] != 0x03) {
-				bb_simple_error_msg_and_die("bad premaster secret version");
+				tls_simple_error_msg_and_die("bad premaster secret version");
 			}
 		}
 		premaster_size = RSA_PREMASTER_SIZE;
@@ -2840,7 +2889,7 @@ static void get_client_key_exchange(tls_state_t *tls)
 		if (tls->flags & USE_EC_CURVE_X25519) {
 			/* x25519 */
 			if (pubkey_len != CURVE25519_KEYSIZE) {
-				bb_simple_error_msg_and_die("bad x25519 public key length");
+				tls_simple_error_msg_and_die("bad x25519 public key length");
 			}
 			curve_x25519_compute_premaster(
 				tls->hsd->ecc_priv_key32, client_pubkey,
@@ -2850,10 +2899,10 @@ static void get_client_key_exchange(tls_state_t *tls)
 		} else {
 			/* P256 */
 			if (pubkey_len != 1 + 2 * P256_KEYSIZE) {
-				bb_simple_error_msg_and_die("bad P256 public key length");
+				tls_simple_error_msg_and_die("bad P256 public key length");
 			}
 			if (*client_pubkey++ != 0x04) {
-				bb_simple_error_msg_and_die("compressed EC points not supported");
+				tls_simple_error_msg_and_die("compressed EC points not supported");
 			}
 			curve_P256_compute_premaster(
 				tls->hsd->ecc_priv_key32, client_pubkey,
@@ -2902,7 +2951,7 @@ static void get_client_key_exchange(tls_state_t *tls)
  * }
  */
 static NOINLINE /* don't inline - large stack use */
-void load_rsa_priv_key(psRsaKey_t *key, uint8_t *buf, ssize_t sz)
+void load_rsa_priv_key(ERRJMP_PARAM psRsaKey_t *key, uint8_t *buf, ssize_t sz)
 {
 	uint8_t *der, *end;
 
@@ -2910,57 +2959,57 @@ void load_rsa_priv_key(psRsaKey_t *key, uint8_t *buf, ssize_t sz)
 	end = der + sz;
 
 	/* Enter the outer SEQUENCE */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(ERRJMP der, &end);
 
 	/* Check if this is PKCS#8 or PKCS#1 format
 	 * PKCS#8 starts with version 0 (02 01 00) followed by AlgorithmIdentifier (30 0d...)
 	 * PKCS#1 starts with version 0 (02 01 00) followed by modulus (02 82...)
 	 * We can distinguish by checking if the second element is a SEQUENCE (0x30) or INTEGER (0x02)
 	 */
-	der = skip_der_item(der, end); /* Skip version */
+	der = skip_der_item(ERRJMP der, end); /* Skip version */
 
 	if (*der == 0x30) {
 		/* PKCS#8 format - skip AlgorithmIdentifier and enter OCTET STRING */
-		der = skip_der_item(der, end); /* Skip AlgorithmIdentifier */
-		der = enter_der_item(der, &end); /* Enter OCTET STRING containing PKCS#1 key */
-		der = enter_der_item(der, &end); /* Enter the PKCS#1 SEQUENCE */
-		der = skip_der_item(der, end); /* Skip version again */
+		der = skip_der_item(ERRJMP der, end); /* Skip AlgorithmIdentifier */
+		der = enter_der_item(ERRJMP der, &end); /* Enter OCTET STRING containing PKCS#1 key */
+		der = enter_der_item(ERRJMP der, &end); /* Enter the PKCS#1 SEQUENCE */
+		der = skip_der_item(ERRJMP der, end); /* Skip version again */
 	}
 	/* else: PKCS#1 format - we already skipped the version */
 
 	/* Read the key components */
-	der_binary_to_pstm(&key->N, der, end);    /* modulus */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->N, der, end);    /* modulus */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->e, der, end);    /* publicExponent */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->e, der, end);    /* publicExponent */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->d, der, end);    /* privateExponent */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->d, der, end);    /* privateExponent */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->p, der, end);    /* prime1 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->p, der, end);    /* prime1 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->q, der, end);    /* prime2 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->q, der, end);    /* prime2 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->dP, der, end);   /* exponent1 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->dP, der, end);   /* exponent1 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->dQ, der, end);   /* exponent2 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->dQ, der, end);   /* exponent2 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->qP, der, end);   /* coefficient */
+	der_binary_to_pstm(ERRJMP &key->qP, der, end);   /* coefficient */
 
 	key->size = pstm_unsigned_bin_size(&key->N);
 	key->optimized = 1; /* We have CRT parameters */
 }
 
-static char *decode_base64_or_die(char *dst, const char *src)
+static char *decode_base64_or_die(ERRJMP_PARAM char *dst, const char *src)
 {
 	char *dst_end = decode_base64(dst, &src);
 	if (*src != '\0')
-		bb_simple_error_msg_and_die("base64 decode error");
+		der_simple_error_msg_and_die("base64 decode error");
 	return dst_end;
 }
 
@@ -2998,6 +3047,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 
 	p = pem_data;
 	while (1) {
+		char *pp;
 		unsigned n;
 		char *block_end;
 		char *block_type_end;
@@ -3006,9 +3056,13 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 		p = skip_whitespace(p);
 		if (*p == '\0')
 			break; /* end of file */
-		p = is_prefixed_with(p, "-----BEGIN ");
-		if (!p)
+		// NB: don't clobber p: the err path reports through it
+		// (this was a NULL-deref crash on any PEM file with
+		// trailing garbage)
+		pp = is_prefixed_with(p, "-----BEGIN ");
+		if (!pp)
 			goto err;
+		p = pp;
 		block_type_end = strstr(p, "-----\n");
 		if (!block_type_end)
 			goto err;
@@ -3038,7 +3092,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 //                         ^block_end
 		n = index_in_strings(BLOCK_NAMES, p);
 		if ((int)n < 0)
-			bb_error_msg_and_die("'%s': unknown PEM block '%s'", pem_filename, p);
+			tls_error_msg_and_die("'%s': unknown PEM block '%s'", pem_filename, p);
 
 		/* Note: may point to "\n" or even NUL */
 		p = block_end;
@@ -3063,7 +3117,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 			unsigned start;
 
 			if (keyidx < 0)
-				bb_error_msg_and_die("'%s': certificate must be after key", pem_filename);
+				tls_error_msg_and_die("'%s': certificate must be after key", pem_filename);
 
 			/* We create or update a full HANDSHAKE_CERTIFICATE message */
 			if (der_size == 0) {
@@ -3080,7 +3134,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 			start = der_size;
 			der_size += block_end - block_type_end; /* worst case size */
 			der_data = xrealloc(der_data, der_size);
-			der_size = decode_base64_or_die(der_data + start, block_type_end) - der_data;
+			der_size = decode_base64_or_die(TLS_ERRJMP der_data + start, block_type_end) - der_data;
 			der_data = xrealloc(der_data, der_size);
 
 			/* Fill last cert's len24 */
@@ -3109,12 +3163,12 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 		/* Decode BASE64 */
 		der_size = block_end - block_type_end; /* worst case size */
 		der_data = xmalloc(der_size);
-		der_size = decode_base64_or_die(der_data, block_type_end) - der_data;
+		der_size = decode_base64_or_die(TLS_ERRJMP der_data, block_type_end) - der_data;
 		der_data = xrealloc(der_data, der_size);
 
 		keyidx = (n == str_EC_KEY) ? KEY_ECDSA : KEY_RSA;
 		if (tls->hsd->keys[keyidx])
-			bb_error_msg_and_die("'%s': more than one key", pem_filename);
+			tls_error_msg_and_die("'%s': more than one key", pem_filename);
 		tls->hsd->keys[keyidx] = der_data;
 		tls->hsd->keysize[keyidx] = der_size;
 
@@ -3124,28 +3178,32 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 	free(pem_data);
 
 	if (!tls->hsd->keys[KEY_RSA] && !tls->hsd->keys[KEY_ECDSA])
-		bb_error_msg_and_die("'%s': no private keys", pem_filename);
+		tls_error_msg_and_die("'%s': no private keys", pem_filename);
 
 	if (tls->hsd->keys[KEY_RSA]) {
 		if (!tls->hsd->certs[KEY_RSA])
-			bb_error_msg_and_die("'%s': key with no cert", pem_filename);
+			tls_error_msg_and_die("'%s': key with no cert", pem_filename);
 		/* Parse RSA key from DER */
-		load_rsa_priv_key(&tls->hsd->rsa_priv_key, (uint8_t*)tls->hsd->keys[KEY_RSA], tls->hsd->keysize[KEY_RSA]);
+		load_rsa_priv_key(TLS_ERRJMP &tls->hsd->rsa_priv_key, (uint8_t*)tls->hsd->keys[KEY_RSA], tls->hsd->keysize[KEY_RSA]);
 	}
 	if (tls->hsd->keys[KEY_ECDSA]) {
 		if (!tls->hsd->certs[KEY_ECDSA])
-			bb_error_msg_and_die("'%s': key with no cert", pem_filename);
-		bb_error_msg("'%s': ECDSA keys not supported", pem_filename);
+			tls_error_msg_and_die("'%s': key with no cert", pem_filename);
+		tls_error_msg_and_die("'%s': ECDSA keys not supported", pem_filename);
 	}
 
 	return;
  err:
-	bb_error_msg_and_die("malformed PEM file at '%.*s'", (int)(skip_whitespace(p) - p), p);
+	tls_error_msg_and_die("malformed PEM file at '%.*s'", (int)(skip_whitespace(p) - p), p);
 }
 
 void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
 	const char *pem_filename)
 {
+#if TLS_ASYNC
+	if (setjmp(tls->err.jmp))
+		xfunc_die();
+#endif
 	/* Allocate handshake data */
 	tls->hsd = xzalloc(sizeof(*tls->hsd));
 
