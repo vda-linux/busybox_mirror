@@ -28,9 +28,9 @@
 //>+  -f              Do not fork to background
 //>   -c file         Configuration file, default is '/etc/httpd.conf'
 //>+  -p [addr:]port  Bind to specified address and port, multiple allowed
-//    -s [addr:]port  Like -p but provide HTTPS on this port
-//    -C file         ASN.1 server certificate file
-//    -K file         ASN.1 server private key file
+//+   -s [addr:]port  Like -p but provide HTTPS on this port
+//+   -C file         Server certificate file (PEM; key+cert combined if no -K)
+//+   -K file         Server private key file (PEM)
 //    -P ciphers      Colon separated list of allowed TLS ciphers
 //    -q              Redirect all HTTP requests to HTTPS
 //>+  -h directory    Specify the document root, default is '.'
@@ -66,12 +66,18 @@
 
 //usage:#define uhttpd_trivial_usage
 //usage:       "[-fv[v]] [-p [IP:]PORT]... [-h HOME] [-I INDEX]... [-x PREFIX] [-N MAXCONN] [-T|k|A|t SEC]"
+//usage:	IF_FEATURE_UHTTPD_HTTPS(" [-s [IP:]PORT]... [-C CERT] [-K KEY]")
 //usage:	IF_LONG_OPTS(" [--workers N]")
 //usage:#define uhttpd_full_usage "\n\n"
 //usage:       "Listen for incoming HTTP requests\n"
 //usage:     "\n	-f		Run in foreground"
 //usage:     "\n	-v[v]		Verbose"
 //usage:     "\n	-p [IP:]PORT	Bind to IP:PORT (default 80)"
+//usage:	IF_FEATURE_UHTTPD_HTTPS(
+//usage:     "\n	-s [IP:]PORT	Like -p, but HTTPS (TLS)"
+//usage:     "\n	-C FILE		PEM server certificate (key+cert file if no -K)"
+//usage:     "\n	-K FILE		PEM server private key"
+//usage:	)
 //usage:     "\n	-h HOME		Home directory (default .)"
 //usage:     "\n	-I INDEX	Index file for directories (default index.html)"
 //usage:     "\n	-N MAX		Max connections (default: as many as ulimit -n allows)"
@@ -151,7 +157,8 @@
  * CGI's stdout (uhttpd_dirlist.c, #included).
  *
  * TODO (in rough order): chunked responses (keep-alive for CGIs without Content-Length),
- * -i .ext=path interpreters, splice() CGI stdout -> socket, TLS.
+ * -i .ext=path interpreters, splice() CGI stdout -> socket,
+ * -P cipher allowlist and -q redirect (see the OpenWRT matrix above).
  */
 #include "libbb.h"
 #include <netinet/tcp.h>
@@ -469,6 +476,10 @@ struct globals {
 	// (mmap'ed before the workers are forked, inherited)
 	int *cgi_counts;
 //TODO: space the counters one per 64-byte cacheline?
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	// Server key/cert loaded once (-C/-K), shared by all workers
+	struct tls_server_ctx *server_ctx;
+#endif
 
 	// CGI environ construction (see ENVBUF_SIZE):
 	// [constructed strings]...[envp[] pointer array][NULL]
@@ -484,6 +495,11 @@ enum {
 	f_opt_foreground, // f
 	h_opt_home_httpd, // h
 	p_opt_port      , // p
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	s_opt_tls_port  , // s
+	C_opt_cert      , // C
+	K_opt_key       , // K
+#endif
 	v_opt_verbose   , // v
 	T_opt_net_tmout , // T
 	k_opt_idle_tmout, // k
@@ -545,6 +561,10 @@ typedef struct http_conn {
 	hdr_scan_t req_scan;    // header scan state of rdbuf[]
 //we never scan both in parallel - use one struct for both?
 	hdr_scan_t cgi_scan;    // header scan state of CGI's output headers, in xbuf[XBUF_CGI_OFS]
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	tls_state_t *tls;       // non-NULL for -s ports: TLS byte transform.
+	                        // Handshake progress: tls->handshake_step == 5 == done.
+#endif
 	char ipstr[DOTTED_IP_STR_SIZE];
 	char rdbuf[REQ_BUFSIZE] ALIGN8;
 	char xbuf[XBUF_SIZE];
@@ -603,6 +623,14 @@ static void resume_all_listening_sockets(void);
 static int close_conn_return_minus_1(http_conn_t *c, int rst)
 {
 	release_cgi_slot(c); // -n: our CGI (if any) is over with this conn
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (c->tls) {
+		if (!rst && c->tls->handshake_step == 5)
+			tls_send_close_notify(c->tls); // best effort, one flush try
+		tls_free_state(c->tls);
+		c->tls = NULL;
+	}
+#endif
 	if (rst) {
 		// Send RST, discard unsent data. Plain close() would send FIN
 		// and the kernel would keep trying to send buffered data
@@ -820,11 +848,11 @@ static char *get_line(char **pp, smallint hdr_name)
 	return s;
 }
 
-/*
- * CGI
- */
+// CGI
+
 static int close_conn_or_switch_to_reading_next_req(http_conn_t *c);
 static int http_send_to_net(void *this);
+static int http_recv_from_net(void *this);
 
 // Does this (decoded) URL fall under the CGI prefix (-x)?
 static int url_is_cgi(const char *url)
@@ -852,7 +880,12 @@ static int cgi_set_polling_return_0(http_conn_t *c)
 	 * all the way to the CGI) */
 	ioloop_want_read21(c, c->f21.read_fd >= 0
 			&& c->xlen < XBUF_SIZE);
-	ioloop_want_write21(c, c->xsent < c->xlen);
+	ioloop_want_write21(c, c->xsent < c->xlen
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+		// TLS: not-yet-flushed records count as "unsent" too
+		|| (c->tls && c->tls->out_queue_size != 0)
+#endif
+	);
 	return 0;
 }
 
@@ -862,38 +895,74 @@ static int cgi_write_stdin(void *this)
 	http_conn_t *c = this;
 	ssize_t n;
 
-	if (c->rdlen != 0 && c->content_length_from_peer > 0) {
-		unsigned len = c->rdlen;
+	for (;;) {
+		if (c->rdlen != 0 && c->content_length_from_peer > 0) {
+			unsigned len = c->rdlen;
 
-		// rdbuf[] may also hold a pipelined request behind the body
-		if (len > c->content_length_from_peer)
-			len = c->content_length_from_peer;
-		n = safe_write(c->f12.write_fd, c->rdbuf, len);
-		if (n < 0) {
-			if (errno == EAGAIN)
-				goto set_polling;
-			// EPIPE: the CGI has closed its stdin.
-			// The CGI may still be alive and generate output.
-			// Drop the data we tried to write to CGI.
-			n = len;
-		}
-		c->content_length_from_peer -= n;
-		c->rdlen -= n;
-		memmove(c->rdbuf, c->rdbuf + n, c->rdlen);
-		// If rdlen is nonzero yet:
-		//  content_length_from_peer is zero,
-		//  rdbuf[] now holds next pipelined request.
-		// If rdlen become zero:
-		//  rdbuf[] is empty.
-		//  If content_length_from_peer is NOT zero,
-		//  there is still data for CGI not yet read from network!
-		refresh_conn_close_deadline(c);
+			// rdbuf[] may also hold a pipelined request behind the body
+			if (len > c->content_length_from_peer)
+				len = c->content_length_from_peer;
+			n = safe_write(c->f12.write_fd, c->rdbuf, len);
+			if (n < 0) {
+				if (errno == EAGAIN)
+					goto set_polling;
+				// EPIPE: the CGI has closed its stdin.
+				// The CGI may still be alive and generate output.
+				// Drop the data we tried to write to CGI.
+				n = len;
+			}
+			c->content_length_from_peer -= n;
+			c->rdlen -= n;
+			memmove(c->rdbuf, c->rdbuf + n, c->rdlen);
+			// If rdlen is nonzero yet:
+			//  content_length_from_peer is zero,
+			//  rdbuf[] now holds next pipelined request.
+			// If rdlen become zero:
+			//  rdbuf[] is empty.
+			//  If content_length_from_peer is NOT zero,
+			//  there is still data for CGI not yet read from network!
+			refresh_conn_close_deadline(c);
 //TODO: do we really drop conns after -T SEC even if they are for CGI, not for a file?
-	}
-	if (c->content_length_from_peer <= 0 && c->f12.write_fd >= 0) {
-		// The body is fully forwarded (or there is none):
-		// the CGI sees EOF on its stdin
-		ioloop_flow12_drop_write_fd(c);
+		}
+		if (c->content_length_from_peer <= 0) {
+			if (c->f12.write_fd >= 0) {
+				// The body is fully forwarded (or there is none):
+				// the CGI sees EOF on its stdin
+				ioloop_flow12_drop_write_fd(c);
+			}
+		}
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+		// TLS: more body bytes may be waiting in the clear window
+		// while the socket itself is idle (a record can hold more
+		// than rdbuf's free space): pull them now that we have room
+		else if (c->tls
+		 && c->f12.read_fd >= 0
+		 && c->content_length_from_peer > c->rdlen
+		 && c->rdlen < sizeof(c->rdbuf)
+		) {
+///subtract
+			unsigned space = sizeof(c->rdbuf) - c->rdlen;
+			off_t may_read = c->content_length_from_peer - c->rdlen;
+			if (space > may_read)
+				space = may_read;
+			n = tls_read(c->tls, c->rdbuf + c->rdlen, space);
+			if (n == TLS_WANT_READ)
+				break; // nothing more to pull now
+			if (n > 0) {
+				c->rdlen += n;
+				refresh_conn_close_deadline(c);
+				continue; // forward what we just pulled
+			}
+			// n == 0 (EOF) or TLS_FATAL: the body is short.
+			// Mirror the plain-path EOF handling.
+			ioloop_flow12_drop_read_fd(c);
+			c->content_length_from_peer = c->rdlen;
+			c->persistent = 0;
+			if (c->rdlen == 0)
+				ioloop_flow12_drop_write_fd(c);
+		}
+#endif
+		break;
 	}
  set_polling:
 	return cgi_set_polling_return_0(c); // 0
@@ -934,8 +1003,36 @@ static int cgi_send_to_net(http_conn_t *c)
 	 * (For HEAD requests the read side simply never lets body
 	 * bytes into the region - it discards them as they arrive.
 	 * Nothing in this function needs to know about HEAD) */
-	if (c->xsent < c->xlen) {
-		n = send(c->f21.write_fd, c->xbuf + c->xsent, c->xlen - c->xsent, 0);
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (c->tls) {
+		int r;
+		r = tls_write_flush(c->tls);
+		if (r == TLS_FATAL)
+			goto abort;
+		if (r == TLS_OK) {
+			n = c->xlen - c->xsent;
+			if (n > 0) {
+				// tls_write() consumes the whole region at once
+				r = tls_write(c->tls, c->xbuf + c->xsent, n);
+				if (r == TLS_FATAL)
+					goto abort;
+				refresh_conn_close_deadline(c);
+				c->response_sent += c->xlen - c->xsent;
+				c->xsent = c->xlen;
+			}
+		}
+		if (r == TLS_WANT_WRITE)
+			goto wait;
+		// One chunk fully flushed: restart counters (as below)
+		c->xsent = c->xlen = 0;
+		if (c->f21.read_fd < 0)
+			return 1; // CGI's stdout is closed (EOF was seen): response is complete
+		goto wait;
+	}
+#endif
+	n = c->xlen - c->xsent;
+	if (n > 0) {
+		n = safe_write(c->f21.write_fd, c->xbuf + c->xsent, n);
 		if (n < 0) {
 			if (errno == EAGAIN)
 				goto wait;
@@ -973,8 +1070,8 @@ static int cgi_send_to_net(http_conn_t *c)
  * (up to xlen). Build our response head in the reserved xbuf[0..OFS)
  * area (status line from "Status:" or generated, maybe
  * "Connection: close"), remove what must not be relayed to the client,
- * slide the [block|body] flush behind the head (all -> contiguous),
- * and switch the conn to CS_CGI_SEND. (nph output: not touched at all)
+ * slide the [block|body] flush behind the head,
+ * and switch the conn to CS_CGI_SEND. nph output: not touched at all.
  */
 static void cgi_parse_headers(http_conn_t *c, unsigned hdrlen)
 {
@@ -2096,11 +2193,68 @@ static int http_timeout(void *this)
 // Returns 1: all sent, 0: wait until socket is writable, < 0: c is freed.
 static int file_send_to_net(http_conn_t *c)
 {
-	ssize_t n;
+	int n;
 
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (c->tls) {
+		// TLS: no sendfile() - everything goes through the record
+		// layer. Headers/body boundaries don't matter to it.
+		// Chunked as TLS_MAX_OUTBUF-sized (16k) records; xbuf[] is
+		// the file-read buffer once the headers are queued (8k).
+		for (;;) {
+			off_t sz;
+			int r;
+
+			// First flush what earlier iterations queued
+			r = tls_write_flush(c->tls);
+			if (r == TLS_WANT_WRITE)
+				return 0;
+			if (r == TLS_FATAL)
+				goto close_conn; // Write error
+
+			if (c->state == CS_SEND_HDRS) {
+				n = c->xlen - c->xsent;
+				if (n > 0) {
+					r = tls_write(c->tls, c->xbuf + c->xsent, n);
+					if (r == TLS_FATAL)
+						goto close_conn;
+					c->response_sent += n;
+					c->xsent += n;
+					if (r == TLS_WANT_WRITE)
+						return 0;
+					// r == TLS_OK: all written
+				}
+//make file open code have f21.read_fd < 0 if zero size?
+				if (c->f21.read_fd < 0 || c->file_end == c->file_ofs)
+					return 1; // "all is sent" (no body to send)
+				c->state = CS_SEND_FILE;
+			}
+
+			// CS_SEND_FILE: send one file chunk via xbuf[]
+			sz = c->file_end - c->file_ofs;
+			if (sz <= 0)
+				return 1;
+			if (sz > sizeof(c->xbuf))
+				sz = sizeof(c->xbuf);
+			n = safe_read(c->f21.read_fd, c->xbuf, sz);
+			if (n <= 0)
+				goto close_conn; // File shrank, can't fix Content-Length we sent
+			r = tls_write(c->tls, c->xbuf, n);
+			if (r == TLS_FATAL)
+				goto close_conn; // Write error
+			c->response_sent += n;
+			c->file_ofs += n;
+			if (r == TLS_WANT_WRITE)
+				return 0;
+			// loop: flush, then maybe read the next chunk
+			// (fairness: the flush above runs every iteration)
+		} // for (;;)
+	}
+#endif
 	if (c->state == CS_SEND_HDRS) {
 		// MSG_MORE: headers and the start of the body in one segment
 		int more = (c->f21.read_fd >= 0 && c->file_end != c->file_ofs) ? MSG_MORE : 0;
+//is NORE worth it? measure it
 		n = send(c->f21.write_fd, c->xbuf + c->xsent, c->xlen - c->xsent, more);
 		if (n < 0)
 			goto err;
@@ -2124,7 +2278,7 @@ static int file_send_to_net(http_conn_t *c)
 		if (n < 0)
 			goto err;
 		// File shrank, can't fix Content-Length we sent
-		goto abort;
+		goto close_conn;
 	}
 	refresh_conn_close_deadline(c);
 	c->response_sent += n;
@@ -2134,19 +2288,18 @@ static int file_send_to_net(http_conn_t *c)
  err:
 	if (errno == EAGAIN)
 		return 0;
- abort:
+ close_conn:
 	return close_conn_return_minus_1(c, /*RST:*/ 1); // -1: "error, conn is closed and removed"
 }
 
-/* Respond to buffered request(s) as far as possible without blocking,
- * then poll for what we need next. Returns < 0 if c is freed.
- * Optimistic write: when a response is ready, the socket is very likely
- * writable (its send buffer is usually empty): send right away instead
- * of polling for writability first. In the common case (small response,
- * persistent conn) we never stop polling for reading, and never poll
- * for writing: no polling changes (no epoll_ctl() calls) per request.
- * Returns < 0 if c is freed, 0 otherwise.
- */
+// Respond to buffered request(s) as far as possible without blocking,
+// then poll for what we need next. Returns < 0 if c is freed.
+// Optimistic write: when a response is ready, the socket is very likely
+// writable (its send buffer is usually empty): send right away instead
+// of polling for writability first. In the common case (small response,
+// persistent conn) we never stop polling for reading, and never poll
+// for writing: no polling changes (no epoll_ctl() calls) per request.
+// Returns < 0 if c is freed, 0 otherwise.
 static int http_send_to_net(void *this)
 {
 	http_conn_t *c = this;
@@ -2154,7 +2307,37 @@ static int http_send_to_net(void *this)
 	for (;;) {
 		int r;
 
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+		if (c->tls && c->tls->handshake_step != 5) {
+			// Writable socket during the handshake: flush the
+			// pending handshake records and resume the step.
+			// http_recv_from_net() is the handshake driver.
+			return http_recv_from_net(c);
+		}
+#endif
 		if (c->state == CS_READ_REQ && !try_to_handle_request(c)) {
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+			// TLS: pipelined request bytes may sit in the TLS
+			// layer's clear window while the socket is idle:
+			// pull them before deciding to poll the socket
+			if (c->tls
+			 && c->tls->clear_end > c->tls->clear_ofs
+			) {
+				int n = REQ_BUFSIZE - c->rdlen;
+				if (n > 0) {
+					n = tls_read(c->tls, c->rdbuf + c->rdlen, n);
+					if (n > 0) {
+						c->rdlen += n;
+						continue; // we may have a full request now
+					}
+					if (n != TLS_WANT_READ) {
+						// n == 0 (EOF) or TLS_FATAL
+						return close_conn_return_minus_1(c, /*RST:*/ 0);
+					}
+					// n == TLS_WANT_READ: fall through to polling
+				}
+			}
+#endif
 			// Need more request data
 			ioloop_want_write21(c, 0);
 			ioloop_want_read12(c, 1);
@@ -2191,36 +2374,108 @@ static int http_send_to_net(void *this)
 static int http_recv_from_net(void *this)
 {
 	http_conn_t *c = this;
-	ssize_t n;
+	off_t may_read;
+	unsigned space;
+	int n;
 
-	if (c->state != CS_READ_REQ) {
-		// CGI: reading the request body, cgi_write_stdin()
-		// forwards it to the CGI's stdin
-		unsigned space = sizeof(c->rdbuf) - c->rdlen;
-		off_t may_read;
-
-		// Never read past the body: what follows may be
-		// a pipelined next request. content_length_from_peer
-		// counts body bytes not yet written to the CGI's stdin.
-		// rdlen can be larger (content body AND a pipelined request
-		// behind it), but in this case we should never end up here...
-		may_read = c->content_length_from_peer - c->rdlen;
-		if (may_read < 0)
-			goto bug;
-		if (space > may_read)
-			space = may_read;
-		if (space == 0) { // can't happen: polling is off when there is nowhere to read into
- bug:
-			bb_error_msg("BUG in %s", __func__);
-			ioloop_want_read12(c, 0);
-			return 0;
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (c->tls && c->tls->handshake_step != 5) {
+		// Drive the handshake first (state stays CS_READ_REQ:
+		// the conn looks "idle" to eviction,
+		// which is correct - the client can always reconnect).
+		// NB: in this branch, we might be called by http_send_to_net(),
+		// not by ioloop, want_read12() might be _off_ in this case.
+		n = tls_handshake_server_step(c->tls);
+		if (n < 0) {
+			if (n == TLS_WANT_READ
+			 || n == TLS_WANT_WRITE
+			) {
+				// Handshake incomplete, set polling the way it needs to continue:
+				ioloop_want_write21(c, n == TLS_WANT_WRITE);
+				ioloop_want_read12(c, n == TLS_WANT_READ);
+				return 0;
+			}
+			// FATAL or EOF, handshake failed
+			return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 		}
+		// TLS_OK: initial handshake finished.
+		// Fall through to reading the request.
+		// The optimistic read below may already have data
+		// waiting in the TLS layer's buffers.
+		ioloop_want_write21(c, 0); // in case handshake left it on
+	}
+#endif
+	if (c->state == CS_READ_REQ) {
+		// -N MAXCONN eviction code needs to know when header reading started
+		if (c->rdlen == 0)
+			c->request_start_us = monotonic_us();
+		// Reading requests: rdbuf is never full here (if it fills up
+		// without a complete request, we respond with 431 and stop reading)
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+		if (c->tls) {
+			n = tls_read(c->tls, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
+			if (n <= 0) {
+				if (n == TLS_WANT_READ)
+					return 0;
+				// Premature EOF or error from network
+				return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
+			}
+		} else
+#endif
+		{
+			n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
+			if (n <= 0) {
+				if (n < 0 && errno == EAGAIN) {
+					// Needed if called from accept_new_client(), else a NOP.
+					// We do it here, _after_ read, in order to avoid epoll_ctl()
+					// syscall if read succeeds immediately.
+					ioloop_want_read12(c, 1);
+					return 0;
+				}
+				// Premature EOF or error from network
+				return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
+			}
+		}
+		c->rdlen += n;
+		refresh_conn_close_deadline(c);
+		// Responds to the request(s) we may now have
+		return http_send_to_net(c); // 0 or -1
+	}
+
+	// CGI: reading the request body, cgi_write_stdin()
+	// forwards it to the CGI's stdin
+	space = sizeof(c->rdbuf) - c->rdlen;
+
+	// Never read past the body: what follows may be
+	// a pipelined next request. content_length_from_peer
+	// counts body bytes not yet written to the CGI's stdin.
+	// rdlen can be larger (content body AND a pipelined request
+	// behind it), but in this case we should never end up here...
+	may_read = c->content_length_from_peer - c->rdlen;
+	if (may_read < 0 || space == 0) { // can't happen: polling is off when there is nowhere to read into
+		bb_error_msg_and_die("BUG in %s", __func__);
+	}
+	if (space > may_read)
+		space = may_read;
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (c->tls) {
+		n = tls_read(c->tls, c->rdbuf + c->rdlen, space);
+		if (n <= 0) {
+			if (n == TLS_WANT_READ)
+				return 0; // polling is already on
+			// EOF (close_notify) or error: like a short body
+			goto premature_end;
+		}
+	} else
+#endif
+	{
 		n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, space);
 		if (n <= 0) {
 			if (n < 0 && errno == EAGAIN) {
 				//cgi_set_polling_return_0(c); // not needed: nothing changed, polling can't change too
 				return 0;
 			}
+ IF_FEATURE_UHTTPD_HTTPS(premature_end:)
 			// EOF: the body is short. Stop reading the socket;
 			// the response (if any) is still delivered, then close
 			ioloop_flow12_drop_read_fd(c);
@@ -2237,47 +2492,24 @@ static int http_recv_from_net(void *this)
 				ioloop_flow12_drop_write_fd(c);
 			return cgi_set_polling_return_0(c); // 0
 		}
-		c->rdlen += n;
-		refresh_conn_close_deadline(c);
-		return cgi_write_stdin(c);
-	}
-
-	// -N MAXCONN eviction code needs to know when header reading started
-	if (c->rdlen == 0)
-		c->request_start_us = monotonic_us();
-	// Reading requests: rdbuf is never full here (if it fills up
-	// without a complete request, we respond with 431 and stop reading)
-	n = safe_read(c->f12.read_fd, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
-	if (n <= 0) {
-		if (n < 0 && errno == EAGAIN) {
-			// Needed if called from accept_new_client(), else a NOP.
-			// We do it here, _after_ read, in order to avoid epoll_ctl()
-			// syscall if read succeeds immediately.
-			ioloop_want_read12(c, 1);
-			return 0;
-		}
-		// Premature EOF or error from network
-		return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 	}
 	c->rdlen += n;
 	refresh_conn_close_deadline(c);
-	// Responds to the request(s) we may now have
-	return http_send_to_net(c); // 0 or -1
+	return cgi_write_stdin(c);
 }
 
-/*
- * Listening socket
- */
+// Listening socket
+
 // Uses only flow 12, only for reading
 typedef struct accept_conn {
 	STRUCT_CONNECTION
+	IF_FEATURE_UHTTPD_HTTPS(smallint is_tls;) // -s listener
 	struct accept_conn *next_accept_conn; // G.accept_conns list
 } accept_conn_t;
 
-/* Timer: backoff after accept() failure ended, or periodic retry while full.
- * Poll this listening socket again (if we are still full,
- * accept_new_client() tries to evict, or pauses again)
- */
+// Timer: backoff after accept() failure ended, or periodic retry while full.
+// Poll this listening socket again (if we are still full,
+// accept_new_client() tries to evict, or pauses again)
 static int retry_accepting(void *this)
 {
 	ioloop_want_read12(this, 2); // 2: wake only one worker
@@ -2424,14 +2656,13 @@ static int accept_new_client(void *this)
 	if (fd < 0) {
 		int err = errno;
 		switch (err) {
-		/* No backoff if known type of transient error. These must
-		 * not stop us from accepting: e.g. (on BSD at least) anyone
-		 * can cause ECONNABORTED by resetting a connection before
-		 * we accept it. accept(2) says Linux also reports network
-		 * errors of the new connection via accept() ("treat them like
-		 * EAGAIN"), but current kernels don't seem to: they are
-		 * commented out below.
-		 */
+		// No backoff if known type of transient error. These must
+		// not stop us from accepting: e.g. (on BSD at least) anyone
+		// can cause ECONNABORTED by resetting a connection before
+		// we accept it. accept(2) says Linux also reports network
+		// errors of the new connection via accept() ("treat them like
+		// EAGAIN"), but current kernels don't seem to: they are
+		// commented out below.
 		case EAGAIN: // lost the accept() race to another worker
 		case EINTR:
 		case ECONNABORTED: // (not seen yet, but at least BSD is said to do this)
@@ -2474,13 +2705,23 @@ static int accept_new_client(void *this)
 	c->cgi_n_idx   = -1;  // -n: we occupy no CGI slot (0 is a valid spec idx)
 	c->f12.read_fd  = fd; // 12: read requests from socket
 	c->f21.write_fd = fd; // 21: write responses to socket
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (a->is_tls) {
+		// TLS byte transform on both flows. The handshake is
+		// driven from http_recv_from_net() (tls->handshake_step != 5).
+		c->tls = new_tls_state();
+		c->tls->async = 1;
+		c->tls->ifd = c->tls->ofd = fd;
+		c->tls->server_ctx = G.server_ctx;
+	}
+#endif
 	// state = CS_READ_REQ, rdlen = 0: done by memset
 	port = sockaddr2dotted_noport(c->ipstr, &peer.u.sa);
 	if (G.verbose) {
 		const char *fmt = "connected"; // we want to see AF_UNIX connects too (used in tests)
 		if (port >= 0) {
 			fmt = "connected %s:%u";
-			// my eyes!!!
+			// A protocol-specific hack. My eyes!!!
 			if (peer.u.sa.sa_family == AF_INET6)
 				fmt = "connected [%s]:%u";
 		}
@@ -2494,14 +2735,16 @@ static int accept_new_client(void *this)
 	G.nconns++;
 	refresh_conn_close_deadline(c);
 	dbg("accepted fd:%d", fd);
-	/* Optimistic read: with TCP_DEFER_ACCEPT, the request is usually
-	 * already here. Don't poll for it first: with "Connection: close",
-	 * the whole conn may be served without any polling changes.
-	 * (If not, http_recv_from_net() turns on polling for reading).
-	 * Freeing c (not "this") here is safe: ioloop_run() may have saved
-	 * a pointer to the next conn after "this", but c was just inserted
-	 * at the head of the list, it can't be that one.
-	 */
+
+	// Optimistic read: with TCP_DEFER_ACCEPT, the request is usually
+	// already here.
+	//ioloop_want_read12(c, 1); // No!
+	// Don't poll for it yet: with "Connection: close",
+	// the whole conn may be served without any polling changes.
+	// (If not, http_recv_from_net() turns on polling for reading).
+	// Freeing c (not "this") here is safe: ioloop_run() may have saved
+	// a pointer to the next conn after "this", but c was just inserted
+	// at the head of the list, it can't be that one.
 	http_recv_from_net(c);
 	return 0;
 
@@ -2569,11 +2812,11 @@ static void run_master(unsigned nworkers)
 			nworkers++;
 			bb_error_msg("worker %d exited (status 0x%x), restarting",
 					(int)pid, status);
-			/* The dead worker can't release its -n CGI slots
-			 * (they are forever held otherwise). Zero them all:
-			 * other workers' still-running CGIs become briefly
-			 * unaccounted, but their releases saturate at zero
-			 * (release_cgi_slot), so this heals by itself. */
+			// The dead worker can't release its -n CGI slots
+			// (they are forever held otherwise). Zero them all:
+			// other workers' still-running CGIs become briefly
+			// unaccounted, but their releases saturate at zero
+			// (release_cgi_slot), so this heals by itself.
 			if (G.n_cgi_limits)
 				memset(G.cgi_counts, 0,
 					G.n_cgi_limits * sizeof(G.cgi_counts[0]));
@@ -2588,7 +2831,11 @@ static void run_master(unsigned nworkers)
  * polling creates the epoll fd, which must happen after fork(),
  * every worker needs its own).
  */
-static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsigned tcp_ka_sec)
+#if !ENABLE_FEATURE_UHTTPD_HTTPS
+#define listen_on(bind,tmout,ka,tls) \
+	listen_on(bind,tmout,ka)
+#endif
+static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsigned tcp_ka_sec,	int is_tls)
 {
 	accept_conn_t *a;
 	unsigned port;
@@ -2655,6 +2902,7 @@ static void listen_on(const char *bind_addr_or_port, unsigned timeout_sec, unsig
 	a->f12.read    = accept_new_client;
 	a->f12.timeout = retry_accepting;
 	a->f12.read_fd = fd;
+	IF_FEATURE_UHTTPD_HTTPS(a->is_tls = is_tls;)
 	ioloop_insert_conn(&G.io, (connection_t*)a);
 	a->next_accept_conn = G.accept_conns;
 	G.accept_conns = a;
@@ -2702,6 +2950,11 @@ int uhttpd_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 {
 	llist_t *bind_list = NULL;
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	llist_t *tls_bind_list = NULL;
+	const char *tls_cert = NULL;
+	const char *tls_key = NULL;
+#endif
 	llist_t *cgi_limits_list = NULL;
 	accept_conn_t *a;
 	unsigned len;
@@ -2747,7 +3000,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	G.cgi_prefix = "/cgi-bin";
 	G.cgi_timeout_sec = 60; // same default as OpenWRT's uhttpd
 	opt = getopt32long(argv, "^"
-			"fh:p:*vT:+k:+A:+I:*N:+n:*x:t:+D"
+			"fh:p:*" IF_FEATURE_UHTTPD_HTTPS("s:*C:K:") "vT:+k:+A:+I:*N:+n:*x:t:+D"
 			"\0"
 			"vv" // -v counts
 			// We use long options for bbox-specific additions:
@@ -2758,7 +3011,11 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 //TODO: --workers-max N: "up to N workers": use min(N, auto count), where
 //auto count is approx. CPUs*2 maybe? Can allow scripts use
 //"--workers-max 64" without creating 64 workers on a wifi router with 2 CPUs.
-			, &G.home_httpd, &bind_list, &timeout_sec, &idle_sec, &tcp_ka_sec
+			, &G.home_httpd, &bind_list
+			IF_FEATURE_UHTTPD_HTTPS(
+				, &tls_bind_list, &tls_cert, &tls_key
+			)
+			, &timeout_sec, &idle_sec, &tcp_ka_sec
 			, &G.index_files, &max_conns, &cgi_limits_list, &G.cgi_prefix, &G.cgi_timeout_sec
 			IF_LONG_OPTS(
 				, &nworkers
@@ -2855,6 +3112,18 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		}
 	}
 
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	if (tls_bind_list) {
+		// -s given: load the server key/cert once, before the fork.
+		// Either -K key + -C cert, or a combined -C PEM file.
+		if (!tls_cert && !tls_key)
+			bb_simple_error_msg_and_die("-s requires -C or -K");
+		G.server_ctx = tls_create_server_ctx(tls_key, tls_cert);
+		if (!G.server_ctx)
+			bb_simple_error_msg_and_die("can not load TLS cert/key");
+	}
+#endif
+
 	// Daemonize before opening the socket: on NOMMU, this re-execs us
 	if (!(opt & OPT_FOREGROUND)) {
 		bb_daemonize_or_rexec(0, argv); // don't change current directory
@@ -2868,11 +3137,17 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		bb_sanitize_stdio();
 	}
 
-	if (!bind_list)
+	if (!bind_list
+	IF_FEATURE_UHTTPD_HTTPS(&& !tls_bind_list)
+	) {
 		llist_add_to_end(&bind_list, (char*)"80");
-	do
-		listen_on(llist_pop(&bind_list), timeout_sec, tcp_ka_sec);
-	while (bind_list);
+	}
+	while (bind_list)
+		listen_on(llist_pop(&bind_list), timeout_sec, tcp_ka_sec, /*is_tls:*/ 0);
+#if ENABLE_FEATURE_UHTTPD_HTTPS
+	while (tls_bind_list)
+		listen_on(llist_pop(&tls_bind_list), timeout_sec, tcp_ka_sec, /*is_tls:*/ 1);
+#endif
 
 	// After creating sockets: relative "local:PATH" is relative to our cwd
 	xchdir(G.home_httpd);
