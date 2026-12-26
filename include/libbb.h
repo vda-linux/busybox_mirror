@@ -1097,6 +1097,16 @@ struct tls_aes {
 #define TLS_MAX_KEY_SIZE 32
 #define TLS_MAX_IV_SIZE   4
 struct tls_handshake_data; /* opaque */
+struct tls_server_ctx; /* opaque */
+
+// Async (non-blocking) TLS API return codes.
+// The blocking users (wget, ssl_client, ssl_server) never see them:
+// TLS errors are fatal in sync mode.
+#define TLS_OK          0
+#define TLS_WANT_READ  (-1)  // poll ifd for readability, call again
+#define TLS_WANT_WRITE (-2)  // poll ofd for writability, call again
+#define TLS_FATAL      (-3)  // error, message already logged
+#define TLS_EOF        (-4)  // peer went away cleanly (close_notify / TCP EOF)
 typedef struct tls_state {
 	unsigned flags;
 
@@ -1105,6 +1115,17 @@ typedef struct tls_state {
 
 #if TLS_SERVER
 	smallint expecting_first_packet;
+	// Server handshake resume state, see tls_handshake_server_step()
+	smallint handshake_step;
+	// Loaded-once server key/cert material, shared by all connections
+	struct tls_server_ctx *server_ctx;
+#endif
+#if TLS_ASYNC
+	// 1: record writers only queue output, the event loop flushes it.
+	// 0 (default): queued records are flushed (blocking!) immediately,
+	// preserving the old xwrite() behavior for blocking users.
+	// (Unconditional: the record writers are shared by client code.)
+	smallint async;
 #endif
 	uint16_t cipher_id;
 	unsigned min_encrypted_len_on_read;
@@ -1118,8 +1139,20 @@ typedef struct tls_state {
 	int     inbuf_size;
 	int     inbuf_ofs_to_buffered;
 	int     inbuf_buffered;
+	// Decoded plaintext window in inbuf[]: [clear_ofs, clear_end).
+	// Set by tls_read() for APPLICATION_DATA records.
+	// Handshake-phase reads consume whole records and never look at it.
+//can be conditional?
+	int     clear_ofs;
+	int     clear_end;
 	uint8_t *inbuf;
 
+#if TLS_SERVER
+	// Encrypted output not yet written to ofd
+	int     out_queue_size;
+	int     out_queue_buffered;
+	uint8_t *out_queue;
+#endif
 	struct tls_handshake_data *hsd;
 
 	// RFC 5246
@@ -1159,6 +1192,11 @@ typedef struct tls_state {
 	// tls_handshake(): uses internally to die on errors
 	// tls_run_copy_loop(): uses internally to die on errors
 	// tls_handshake_as_server(): uses internally to die on errors
+	// tls_read/write(): uses internally to return TLS_FATAL
+	// tls_write_flush(): uses internally to return TLS_FATAL
+	// tls_send_close_notify(): uses internally to return TLS_FATAL
+	// tls_handshake_server_step(): uses internally to return TLS_FATAL
+	// tls_create_server_ctx(): uses internally to return NULL
 	bb_jmp err; // the jmp_buf itself is "err.jmp"
 #endif
 } tls_state_t;
@@ -1173,6 +1211,58 @@ void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
 	const char *pem_filename);
 #define TLSLOOP_EXIT_ON_LOCAL_EOF (1 << 0)
 void tls_run_copy_loop(tls_state_t *tls, unsigned flags) FAST_FUNC;
+
+#if TLS_SERVER
+/* Load key(s)+cert(s) from PEM file(s). Either may be NULL: then the
+ * other one must be a HAProxy-style combined key+cert PEM file.
+ * Returns NULL on error (message already logged) - startup-time use only.
+ * The returned ctx is read-only, shared by any number of connections
+ * and never freed (caller keeps it for the process lifetime). */
+struct tls_server_ctx *tls_create_server_ctx(const char *key_pem,
+	const char *cert_pem) FAST_FUNC;
+// Drive the server handshake to completion. All state is kept in tls:
+// on re-entry, queued output is flushed first, then the handshake
+// resumes where it stopped.
+// Return values:
+// TLS_OK: handshake complete, application data can be sent/received
+// TLS_WANT_READ: poll ifd for readability, then call again
+// TLS_WANT_WRITE: poll ofd for writability, then call again
+// TLS_EOF: peer went away cleanly mid-handshake, close the connection
+// TLS_FATAL: error, message already logged, close the connection
+int tls_handshake_server_step(tls_state_t *tls) FAST_FUNC;
+
+// Non-blocking read of decrypted application data.
+// Return values:
+// >0: that many plaintext bytes were copied to buf
+// 0: EOF (close_notify, or TCP EOF at a record boundary), close the connection
+// TLS_WANT_READ: no complete record is buffered yet, poll ifd, then call again
+// TLS_FATAL: protocol error, message already logged, close the connection
+int tls_read(tls_state_t *tls, void *buf, unsigned len) FAST_FUNC;
+
+// Encrypt and send. All of buf is always consumed (queued as records).
+// Return values:
+// TLS_OK: everything written to the socket
+// TLS_WANT_WRITE: everything queued, socket took only part of it,
+// poll ofd, then call tls_write_flush()
+// TLS_FATAL: error, message already logged, close the connection
+int tls_write(tls_state_t *tls, const void *buf, unsigned len) FAST_FUNC;
+
+// Continue sending after tls_write() returned TLS_WANT_WRITE.
+// Return values:
+// TLS_OK: queue drained
+// TLS_WANT_WRITE: still pending, poll ofd, then call again
+// TLS_FATAL: error, message already logged, close the connection
+int tls_write_flush(tls_state_t *tls) FAST_FUNC;
+
+// Send TLS "close notify" alert.
+// Does nothing if the handshake never completed (no keys yet).
+// TLS_FATAL here is normal (the peer may already be gone):
+// the message is logged, the return value may be ignored.
+int tls_send_close_notify(tls_state_t *tls) FAST_FUNC;
+
+// Free everything the state owns (except server_ctx)
+void tls_free_state(tls_state_t *tls) FAST_FUNC;
+#endif
 
 
 void socket_want_pktinfo(int fd) FAST_FUNC;
