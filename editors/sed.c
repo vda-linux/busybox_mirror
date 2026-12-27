@@ -1598,6 +1598,15 @@ int sed_main(int argc UNUSED_PARAM, char **argv)
 	}
 	/* Flush any unfinished commands. */
 	add_cmd("");
+	/* Die on a branch to a nonexistent label now, as GNU sed does,
+	 * not only when (and if) the branch is taken */
+	{
+		sed_cmd_t *sed_cmd;
+		for (sed_cmd = G.sed_cmd_head; sed_cmd; sed_cmd = sed_cmd->next) {
+			if (sed_cmd->string && strchr("btT", sed_cmd->cmd))
+				branch_to(sed_cmd->string);
+		}
+	}
 
 	/* By default, we write to stdout */
 	G.nonstdout = stdout;
