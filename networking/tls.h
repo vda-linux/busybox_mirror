@@ -96,8 +96,6 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
 
 /* Secure zerofill */
 #define memset_s(A,B,C,D) memset((A),(C),(D))
-/* Constant time memory comparison */
-#define memcmpct(s1, s2, len) memcmp((s1), (s2), (len))
 #undef  min
 #define min(x, y) ((x) < (y) ? (x) : (y))
 
