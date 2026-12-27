@@ -762,12 +762,12 @@ static int32 s_pstm_add(pstm_int *a, pstm_int *b, pstm_int *c)
 
 	t = 0;
 	for (x = 0; x < y; x++) {
-		if (a->used < x) {
+		if (a->used <= x) { //bbox: "<=" was "<"
 			adp = 0;
 		} else {
 			adp = (pstm_word)a->dp[x];
 		}
-		if (b->used < x) {
+		if (b->used <= x) { //bbox: "<=" was "<"
 			bdp = 0;
 		} else {
 			bdp = (pstm_word)b->dp[x];
@@ -2324,6 +2324,26 @@ BBUNIT_DEFINE_TEST(pstm_sub)
 	pstm_from_hex(&want, "04ffffffffffffffffffffffffffffffff");
 	pstm_from_hex(&c, "00");
 	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_sub(&a, &b, &c));
+	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
+
+	BBUNIT_ENDTEST;
+}
+
+BBUNIT_DEFINE_TEST(pstm_add)
+{
+	/* b fills its allocation: b_dp[1] is not part of it */
+	pstm_digit b_dp[2] = { 1, 0x55555555 };
+	pstm_int a, b, c, want;
+
+	b.dp = b_dp;
+	b.used = b.alloc = 1;
+	b.sign = PSTM_ZPOS;
+	pstm_from_hex(&a, "0100000000000000000000000000000000");
+	pstm_from_hex(&want, "0100000000000000000000000000000001");
+	pstm_from_hex(&c, "00");
+	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&a, &b, &c));
+	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
+	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&b, &a, &c));
 	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
 
 	BBUNIT_ENDTEST;
