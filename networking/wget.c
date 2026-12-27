@@ -263,10 +263,22 @@ struct globals {
 #endif
 	char *dir_prefix;
 #if ENABLE_FEATURE_WGET_LONG_OPTIONS
-	char *post_data;
+	char *post_str;
 	char *post_file;
+	int post_fd; // fd of --post-file
+	unsigned long long post_size; // remaining bytes to send (post_str or post_file)
+	unsigned post_rem; // how much is buffered in post_buf
+# define G_post_size G.post_size
 	char *extra_headers;
 	unsigned char user_headers; /* Headers mentioned by the user */
+# if SSL_SUPPORTED
+	smallint post_hack_delay;
+#  define G_post_hack_delay G.post_hack_delay
+# else
+#  define G_post_hack_delay 0
+# endif
+#else
+# define G_post_size 0
 #endif
 	char *fname_out;        /* where to direct output (-O) */
 	char *fname_log;        /* where to direct log (-o) */
@@ -287,6 +299,20 @@ struct globals {
 	 * an order of magnitude slower than with big one.
 	 */
 	char wget_buf[CONFIG_FEATURE_COPYBUF_KB*1024] ALIGNED(16);
+#if ENABLE_FEATURE_WGET_LONG_OPTIONS
+	// Our "simultaneous POST upload and data download" handling
+	// is deadlock-prone with HTTPS:
+	// tls_run_copy_loop() has no proper nonblocking
+	// I/O loop, thus it can produce too much output
+	// and block on write, not serving network input anymore.
+	// As a mitigation, deliberately have *small* POST buffer,
+	// and wait between POST writes (grep for post_hack_delay).
+	// You can try reproducing the bug by setting buffer size
+	// to several megabytes, disabling post_hack_delay,
+	// and running testsuite/uhttpd/uhttpd-tls-wget-post:
+#define FIRST_POSTDATA_SIZE 1024
+	char post_buf[1024];
+#endif
 } FIX_ALIASING;
 #define G (*ptr_to_globals)
 #define INIT_G() do { \
@@ -939,18 +965,64 @@ static FILE* prepare_ftp_session(FILE **dfpp, struct host_info *target, len_and_
 }
 #endif
 
+#if ENABLE_FEATURE_WGET_LONG_OPTIONS
+static int send_postdata(int fd, unsigned size)
+{
+	char *buf = G.post_buf;
+
+	if (G.post_rem == 0) {
+		if (size > G.post_size)
+			size = G.post_size;
+		if (size == 0) // already done?
+			return 1; // "do not poll for writability"
+		if (G.post_str) {
+			memcpy(buf, G.post_str, size);
+			G.post_str += size;
+		} else {
+			// callers are careful to never call with size > sizeof(buf)
+			xread(G.post_fd, buf, size);
+			//bb_error_msg("POST<%d", size);
+		}
+		G.post_rem = size;
+	}
+	size = safe_write(fd, buf, G.post_rem);
+	//bb_error_msg("POST>%d,%d", G.post_rem, size);
+	if ((int)size <= 0) {
+		if ((int)size < 0 && errno != EAGAIN)
+			bb_perror_msg_and_die("write error");
+		return 0;
+	}
+	G.post_rem -= size;
+	G.post_size -= size;
+	if (G.post_size == 0) {
+		if (G.post_str)
+			G.post_str = NULL;
+		else // wget --post-file FILE URL1 URL2 ... URL999: do not accumulate open fds
+			close(G.post_fd);
+		shutdown(fd, SHUT_WR);
+		return 1; // "do not poll for writability"
+	}
+	if (G.post_rem != 0)
+		memmove(buf, buf + size, G.post_rem);
+	return 0;
+}
+#endif
+
 /* Return 0 if successful, !0 if partial file gotten and then got EOF or error */
 static int NOINLINE retrieve_file_data(FILE *dfp)
 {
+#define POLLING (ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT || ENABLE_FEATURE_WGET_LONG_OPTIONS)
 	off_t pos;
-#if ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT
+#if POLLING
 # if ENABLE_FEATURE_WGET_TIMEOUT
 	unsigned second_cnt = G.timeout_seconds;
 # endif
 	struct pollfd polldata;
 
 	polldata.fd = fileno(dfp);
-	polldata.events = POLLIN | POLLPRI;
+	polldata.events = POLLIN;
+	if (G_post_size != 0) // need to also send POST data?
+		polldata.events |= POLLOUT;
 #endif
 	if (!(option_mask32 & WGET_OPT_QUIET)) {
 		if (G.output_fd == 1)
@@ -967,8 +1039,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 
 	/* Loops only if chunked */
 	while (1) {
-
-#if ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT
+#if POLLING
 		/* Must use nonblocking I/O, otherwise fread will loop
 		 * and *block* until it reads full buffer,
 		 * which messes up progress bar and/or timeout logic.
@@ -981,8 +1052,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 		while (1) {
 			int n;
 			unsigned rdsz;
-
-#if ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT
+#if POLLING
 			/* fread internally uses read loop, which in our case
 			 * is usually exited when we get EAGAIN.
 			 * In this case, libc sets error marker on the stream.
@@ -1039,8 +1109,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 				G.content_len = 1; /* treat end as error, not EOF */
 				goto EOF_err; /* EOF / error */
 			}
-
-#if ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT
+#if POLLING
 			/* It was EAGAIN. There is no data. Wait up to one second
 			 * then abort if timed out, or update the bar and try reading again.
 			 */
@@ -1058,6 +1127,25 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 				 * to try reading anyway.
 				 */
 			}
+# if ENABLE_FEATURE_WGET_LONG_OPTIONS
+			if (G.post_size != 0) { // still have POST data to send?
+				// network not ready for reading but ready for writing?
+				if ((polldata.revents & (POLLIN|POLLOUT)) == POLLOUT) {
+					polldata.events &= ~POLLOUT;
+					// send a bit of POST data
+					if (send_postdata(fileno(dfp), sizeof(G.post_buf)) == 0) {
+						// not all POST data is sent yet
+// HACK ALERT: if SSL helper is in use, we slow POST writes down:
+// we pause for a few ms to see whether network has something for us.
+// (without this, even post_buf[] as small as 1k is enough
+// to trigger deadlock)
+						if (G_post_hack_delay)
+							safe_poll(&polldata, 1, 5);
+						polldata.events |= POLLOUT;
+					} // else: all POST data sent, do not set POLLOUT
+				}
+			}
+# endif
 #endif
  bump:
 			/* Need to do it _every_ second for "stalled" indicator
@@ -1066,7 +1154,7 @@ static int NOINLINE retrieve_file_data(FILE *dfp)
 			progress_meter(PROGRESS_BUMP);
 		} /* while (reading data) */
 
-#if ENABLE_FEATURE_WGET_STATUSBAR || ENABLE_FEATURE_WGET_TIMEOUT
+#if POLLING
 		clearerr(dfp);
 		ndelay_off(polldata.fd); /* else fgets can get very unhappy */
 #endif
@@ -1302,13 +1390,17 @@ static void download_one_url(const char *url)
 			fputs(G.extra_headers, sfp);
 		}
 
-		if (option_mask32 & WGET_OPT_POST_FILE) {
-			int fd = xopen_stdin(G.post_file);
-			G.post_data = xmalloc_read(fd, NULL);
-			close(fd);
+		if (G.post_file) {
+			G.post_fd = xopen_stdin(G.post_file);
+			G.post_size = xfstat_size(G.post_fd, G.post_file);
+			if (G.post_size == 0)
+				close(G.post_fd);
+			//G.post_str = NULL; // already is, ensured by main()
+			goto send_post_headers;
 		}
-
-		if (G.post_data) {
+		if (G.post_str) {
+			G.post_size = strlen(G.post_str);
+ send_post_headers:
 			/* If user did not override it... */
 			if (!USR_HEADER_CONTENT_TYPE) {
 				SENDFMT(sfp,
@@ -1316,11 +1408,13 @@ static void download_one_url(const char *url)
 				);
 			}
 			SENDFMT(sfp,
-				"Content-Length: %u\r\n"
-				"\r\n"
-				"%s",
-				(int) strlen(G.post_data), G.post_data
+				"Content-Length: %llu\r\n"
+				"\r\n",
+				G.post_size
 			);
+# if SSL_SUPPORTED
+			G.post_hack_delay = (server.protocol == P_HTTPS);
+# endif
 		} else
 #endif
 		{
@@ -1334,12 +1428,15 @@ static void download_one_url(const char *url)
  */
 #if SSL_SUPPORTED
 		if (target.protocol == P_HTTPS) {
-			/* If we use SSL helper, keeping our end of the socket open for writing
-			 * makes our end (i.e. the same fd!) readable (EAGAIN instead of EOF)
-			 * even after child closes its copy of the fd.
-			 * This helps:
-			 */
-			shutdown(fileno(sfp), SHUT_WR);
+			if (G_post_size == 0) {
+				// If we use SSL helper, keeping our end of the socket open for writing
+				// makes our end (i.e. the same fd!) readable (EAGAIN instead of EOF)
+				// even after child closes its copy of the fd.
+				// This helps:
+				shutdown(fileno(sfp), SHUT_WR);
+			}
+			// else: --post-file: POST data is sent from retrieve_file_data(),
+			// keep our write side open until it's all sent
 		}
 #endif
 
@@ -1605,7 +1702,7 @@ IF_DESKTOP(	"no-parent\0"        No_argument       "\xf0")
 	G.user_agent = "Wget"; /* "User-Agent" header field */
 
 	GETOPT32(argv, "^"
-		"cqSO:o:P:Y:U:T:+"
+		"cqSO:o:P:Y:U:T:"IF_FEATURE_WGET_TIMEOUT("+") // ignore -T ARG if disabled in .config; else numeric
 		"t:+"
 		/*ignored:*/ "n::"
 		/* wget has exactly four -n<letter> opts, all of which we can ignore:
@@ -1629,7 +1726,7 @@ IF_DESKTOP(	"no-parent\0"        No_argument       "\xf0")
 		&G.tries, /* -t RETRIES */
 		NULL  /* -n[ARG] */
 		IF_FEATURE_WGET_LONG_OPTIONS(, &headers_llist)
-		IF_FEATURE_WGET_LONG_OPTIONS(, &G.post_data)
+		IF_FEATURE_WGET_LONG_OPTIONS(, &G.post_str)
 		IF_FEATURE_WGET_LONG_OPTIONS(, &G.post_file)
 	);
 #if 0 /* option bits debug */
@@ -1645,6 +1742,8 @@ IF_DESKTOP(	"no-parent\0"        No_argument       "\xf0")
 	argv += optind;
 
 #if ENABLE_FEATURE_WGET_LONG_OPTIONS
+	if (G.post_str && G.post_file)
+		bb_show_usage();
 	if (headers_llist) {
 		int size = 0;
 		char *hdr;
