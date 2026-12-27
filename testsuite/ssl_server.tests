@@ -43,6 +43,20 @@ QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
 -----END CERTIFICATE-----
 '
 
+# RFC 5246 Appendix E.1: the record layer version of a ClientHello can be
+# any {03,XX}. ssl_server must answer a ClientHello in a record with
+# version 03 00, as tlsfuzzer sends it, with a ServerHello:
+# 16 (handshake record) 03 03 (TLS 1.2) 00 2a (length) 02 (ServerHello).
+testing "ssl_server ClientHello in a record with version 03 00" \
+	"ssl_server -f input true 2>/dev/null | dd bs=1 count=6 2>/dev/null" \
+	"\x16\x03\x03\x00\x2a\x02" \
+	"$key$cert" \
+	"$(echo "
+	16030000 2d 01 000029 0303
+	0000000000000000000000000000000000000000000000000000000000000000
+	00 0002 009c 0100
+	" | tr -d ' \t\n' | sed 's/../\\x&/g')"
+
 optional SSL_CLIENT
 testing "ssl_server" \
 	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
