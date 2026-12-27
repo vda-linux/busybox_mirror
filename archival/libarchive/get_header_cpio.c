@@ -111,8 +111,11 @@ char FAST_FUNC get_header_cpio(archive_handle_t *archive_handle)
 		if (size == 0) {
 			new->next = archive_handle->cpio__hardlinks_to_create;
 			archive_handle->cpio__hardlinks_to_create = new;
+			/* It is created later, but list it (cpio -t/-v) now,
+			 * in archive order */
+			if (archive_handle->filter(archive_handle) == EXIT_SUCCESS)
+				archive_handle->action_header(archive_handle);
 			return EXIT_SUCCESS; /* Skip this one */
-			/* TODO: this breaks cpio -t (it does not show hardlinks) */
 		}
 		new->next = archive_handle->cpio__created_hardlinks;
 		archive_handle->cpio__created_hardlinks = new;
