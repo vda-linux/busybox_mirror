@@ -2802,28 +2802,24 @@ static void get_client_key_exchange(tls_state_t *tls)
 			bb_simple_error_msg_and_die("bad encrypted premaster length");
 		}
 
-		/* Decrypt the premaster secret using server's private RSA key */
-		{
-			int32 ret;
-			uint32 plen;
-			psRsaKey_t *key = &tls->hsd->rsa_priv_key;
-
-			plen = RSA_PREMASTER_SIZE;
-			ret = psRsaDecryptPriv(NULL, key,
-			                       key_data, enckey_len,
-			                       premaster, plen, NULL);
-
-			if (ret != RSA_PREMASTER_SIZE) {
-				bb_error_msg_and_die("RSA decrypt failed or wrong premaster size: %d", ret);
-			}
-
-			dbg("Decrypted premaster secret (%d bytes)", ret);
-
-			/* Verify premaster format: should start with version 0x03 0x03 (TLS 1.2) */
-			if (premaster[0] != 0x03 || premaster[1] != 0x03) {
-				bb_simple_error_msg_and_die("bad premaster secret version");
-			}
+		/* Decrypt the premaster secret using server's private RSA key.
+		 * RFC 5246 7.4.7.1: if it is not correctly padded, continue
+		 * with a random premaster secret (the handshake then fails
+		 * at the Finished). Failing here, or taking a different time,
+		 * would tell the client whether the padding was correct:
+		 * that is the oracle of Bleichenbacher's attack.
+		 */
+		tls_get_random(premaster, RSA_PREMASTER_SIZE);
+		if (psRsaDecryptPriv(NULL, &tls->hsd->rsa_priv_key,
+				key_data, enckey_len,
+				premaster, RSA_PREMASTER_SIZE, NULL) < 0
+		) {
+			bb_simple_error_msg_and_die("RSA decrypt failed");
 		}
+		/* The version is not checked (that would be an oracle too):
+		 * "pre_master_secret = ClientHello.client_version || M[2..47]" */
+		premaster[0] = TLS_MAJ;
+		premaster[1] = TLS_MIN;
 		premaster_size = RSA_PREMASTER_SIZE;
 	} else {
 		/* ECDHE key exchange */

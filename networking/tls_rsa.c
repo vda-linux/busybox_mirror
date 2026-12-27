@@ -169,13 +169,23 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 	}
 
 	*outlen = x;
-	/* Convert it */
-	memset(out, 0x0, x);
-
-	if (pstm_to_unsigned_bin(pool, &tmp, out+(x-pstm_unsigned_bin_size(&tmp)))
-			!= PS_SUCCESS) {
-		psTraceCrypto("psRsaCrypt error: pstm_to_unsigned_bin\n");
+	/* Convert it. bbox: not with pstm_to_unsigned_bin(), whose time
+	 * depends on the number of leading zero bytes: for a decrypted
+	 * PKCS#1 block, it tells whether the block starts with 00.
+	 * Take all digits up to the size of N, the same way for any value.
+	 */
+	if (pstm_grow(&tmp, (x + sizeof(pstm_digit) - 1) / sizeof(pstm_digit)) != PS_SUCCESS) {
+		psTraceCrypto("psRsaCrypt error: pstm_grow\n");
 		goto error;
+	}
+	{
+		uint32 n, i;
+		for (n = 0; n < x; n++) {
+			pstm_digit d;
+			i = n / sizeof(pstm_digit);
+			d = tmp.dp[i] & (0 - (pstm_digit)(i < (uint32)tmp.used));
+			out[x - 1 - n] = d >> (8 * (n % sizeof(pstm_digit)));
+		}
 	}
 	/* Clean up and return */
 	res = PS_SUCCESS;
@@ -305,66 +315,15 @@ int32 FAST_FUNC privRsaEncryptSignedElement(psPool_t *pool, psRsaKey_t *key, //b
 	return rc;
 }
 
-/* Remove PKCS#1 padding (Type 2) from decrypted data
- * Format: 00 || 02 || PS || 00 || M
- * Returns length of unpadded message, or negative on error
- */
-#define pkcs1Unpad(in, inlen, out, outlen) \
-        pkcs1Unpad(in, inlen, out, outlen)
-static //bbox
-int32 pkcs1Unpad(unsigned char *in, uint32 inlen, unsigned char *out,
-			uint32 outlen)
-{
-	unsigned char *c, *end;
-	uint32 msglen;
-
-	if (inlen < 11) {  /* Minimum: 00 02 [8 bytes PS] 00 */
-		psTraceCrypto("pkcs1Unpad: input too short\n");
-		return PS_FAILURE;
-	}
-
-	c = in;
-	end = in + inlen;
-
-	/* Check padding type byte */
-	if (*c++ != 0x00) {
-		psTraceCrypto("pkcs1Unpad: bad first byte\n");
-		return PS_FAILURE;
-	}
-	if (*c++ != 0x02) {
-		psTraceCrypto("pkcs1Unpad: bad padding type\n");
-		return PS_FAILURE;
-	}
-
-	/* Skip padding string (non-zero bytes) until we find 0x00 */
-	while (c < end && *c != 0x00) {
-		c++;
-	}
-
-	if (c >= end) {
-		psTraceCrypto("pkcs1Unpad: no 0x00 separator found\n");
-		return PS_FAILURE;
-	}
-
-	/* Skip the 0x00 separator */
-	c++;
-
-	/* Calculate message length */
-	msglen = (uint32)(end - c);
-
-	if (msglen > outlen) {
-		psTraceCrypto("pkcs1Unpad: output buffer too small\n");
-		return PS_FAILURE;
-	}
-
-	/* Copy message to output */
-	memcpy(out, c, msglen);
-
-	return msglen;
-}
-
-/* RSA private key decryption (PKCS#1 v1.5)
- * Decrypts with private key and removes PKCS#1 padding
+/* RSA private key decryption of a PKCS#1 v1.5 block (type 2)
+ * holding a message of exactly outlen bytes: 00 || 02 || PS || 00 || M,
+ * PS being at least 8 nonzero bytes.
+ * Whether the padding is correct must not be visible, neither in the
+ * result nor in the time it takes, or we are an oracle for Bleichenbacher's
+ * attack. The caller fills out[] with random bytes (RFC 5246 7.4.7.1):
+ * they are replaced by M only if the padding is correct, without
+ * branching on it. Errors are returned only for what does not depend
+ * on the decrypted data.
  */
 #define psRsaDecryptPriv(pool, key, in, inlen, out, outlen, data) \
         psRsaDecryptPriv(      key, in, inlen, out, outlen)
@@ -373,9 +332,10 @@ int32 FAST_FUNC psRsaDecryptPriv(psPool_t *pool, psRsaKey_t *key,
 						unsigned char *out, uint32 outlen, void *data)
 {
 	int32 err;
-	uint32 ptLen;
+	uint32 ptLen, i, zero;
+	unsigned bad, good;
 
-	if (inlen != key->size) {
+	if (inlen != key->size || inlen < outlen + 11) {
 		psTraceCrypto("Error on bad inlen parameter to psRsaDecryptPriv\n");
 		return PS_ARG_FAIL;
 	}
@@ -389,9 +349,18 @@ int32 FAST_FUNC psRsaDecryptPriv(psPool_t *pool, psRsaKey_t *key,
 		psTraceCrypto("Decrypted size error in psRsaDecryptPriv\n");
 		return PS_FAILURE;
 	}
-	err = pkcs1Unpad(in, inlen, out, outlen);
+
+	zero = inlen - outlen - 1; /* where the 00 before M must be */
+	bad = in[0] | (in[1] ^ 0x02) | in[zero];
+	for (i = 2; i < zero; i++)
+		bad |= ((unsigned)in[i] - 1) >> 8; /* nonzero if in[i] == 0 */
+	/* good = ~0 if bad == 0, else 0 */
+	good = ((bad | (0 - bad)) >> (sizeof(bad) * 8 - 1)) - 1;
+	for (i = 0; i < outlen; i++)
+		out[i] ^= (out[i] ^ in[zero + 1 + i]) & good;
+
 	memset(in, 0x0, inlen);
-	return err;
+	return outlen;
 }
 
 #endif /* server */
