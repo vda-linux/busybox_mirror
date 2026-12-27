@@ -664,7 +664,7 @@ static int write_to_net(void *this UNUSED_PARAM)
 	if (count <= 0) {
 		if (count < 0 && errno == EAGAIN)
 			return 0;
-		bb_error_msg("Error sending to foreign host");
+		bb_simple_error_msg("Error sending to foreign host");
 		// Stop this flow (NET2OUT continues until netfd EOF)
 		ioloop_flow21_forget_read_fd(CONN); //IN2NET
 		exit_if_no_fds(ioloop_flow21_drop_write_fd(CONN)); //IN2NET
@@ -708,7 +708,7 @@ static int write_to_stdout(void *this UNUSED_PARAM)
 		ioloop_want_write12(CONN, 0); // have nothing to write anymore
 		if (CONN->f12.read_fd < 0) {
 			// We saw EOF on read a bit before. Report it now, after buffered data is shown
-			bb_error_msg("EOF on read from foreign host");
+			bb_simple_error_msg("EOF on read from foreign host");
 			exit_if_no_fds(ioloop_flow12_forget_write_fd(CONN)); //NET2OUT
 		}
 	}
@@ -759,7 +759,7 @@ static int read_from_net(void *this UNUSED_PARAM)
 		ioloop_flow12_drop_read_fd(&G.conn);
 		if (iobuf->size == 0) { // buffer drained and network read EOF?
 			// we won't reach write_to_stdout(), say it here:
-			bb_error_msg("EOF on read from foreign host");
+			bb_simple_error_msg("EOF on read from foreign host");
 			// buffer drained and net EOF, if stdout happens to be a socket: signal EOF
 			shutdown(STDOUT_FILENO, SHUT_WR); // f12.write_fd
 			// remove stdout fd
