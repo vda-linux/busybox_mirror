@@ -127,6 +127,17 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 				psTraceCrypto("decrypt error: pstm_add tmp \n");
 				goto error;
 			}
+			/* bbox: check that tmp^e mod N gives the input back.
+			 * If one of the two halves above went wrong (e.g. due to
+			 * a hardware fault), the result can reveal the private key.
+			 */
+			if (pstm_exptmod(pool, &tmp, &key->e, &key->N, &tmpa) != PS_SUCCESS
+			 || pstm_read_unsigned_bin(&tmpb, (unsigned char *)in, inlen) != PS_SUCCESS
+			 || pstm_cmp(&tmpa, &tmpb) != PSTM_EQ
+			) {
+				psTraceCrypto("decrypt error: CRT result check failed\n");
+				goto error;
+			}
 		} else {
 			if (pstm_exptmod(pool, &tmp, &key->d, &key->N, &tmp) !=
 					PS_SUCCESS) {
