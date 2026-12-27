@@ -373,6 +373,7 @@ static void extract_cpio(int fd, const char *source_rpm)
 	setup_unzip_on_fd(archive_handle->src_fd, /*die_if_not_compressed:*/ 1);
 	while (get_header_cpio(archive_handle) == EXIT_SUCCESS)
 		continue;
+	restore_dir_attributes();
 }
 
 //usage:#define rpm_trivial_usage

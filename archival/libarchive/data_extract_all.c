@@ -5,11 +5,27 @@
 #include "libbb.h"
 #include "bb_archive.h"
 
+/* A directory whose owner, mode and mtime are set when all files
+ * are extracted, by restore_dir_attributes() */
+struct delayed_dir {
+	dev_t dev;
+	ino_t ino;
+	time_t mtime;
+	uid_t uid;
+	gid_t gid;
+	mode_t mode; /* (mode_t)-1: no chmod */
+	char name[1];
+};
+
+/* [0]: created by data_extract_all(), [1]: already there */
+static llist_t *delayed_dirs[2];
+static unsigned delayed_dirs_flags;
+
 void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 {
 	file_header_t *file_header = archive_handle->file_header;
 	int dst_fd;
-	int res;
+	int res = res; /* for compiler */
 	char *hard_link;
 #if ENABLE_FEATURE_TAR_LONG_OPTIONS
 	char *dst_name;
@@ -171,11 +187,18 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 		break;
 	}
 	case S_IFDIR:
-//TODO: this causes problems if tarball contains a r-xr-xr-x directory:
-// we create this directory, and then fail to create files inside it
-// (if tar xf isn't run as root).
-// GNU tar works around this by chmod-ing directories *after* all files are extracted.
-		res = mkdir(dst_name, file_header->mode);
+		/* As GNU tar does, set its owner, mode and mtime when all
+		 * files are extracted (see restore_dir_attributes()): create
+		 * it with rwx for us, so that files can be created in it
+		 * whatever its mode, and nothing for others, who could create
+		 * files in it meanwhile. With ARCHIVE_DONT_RESTORE_PERM, its
+		 * mode is the one mkdir gives it (the umask applied): add rwx
+		 * for us to it.
+		 */
+		res = mkdir(dst_name,
+			(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)
+				? file_header->mode | 0700 : 0700
+		);
 		if ((res != 0)
 		 && (errno != EISDIR) /* btw, Linux doesn't return this */
 		 && (errno != EEXIST)
@@ -226,22 +249,67 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 	}
 
 	if (!S_ISLNK(file_header->mode)) {
-		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER)) {
-			uid_t uid = file_header->uid;
-			gid_t gid = file_header->gid;
+		uid_t uid = file_header->uid;
+		gid_t gid = file_header->gid;
 #if ENABLE_FEATURE_TAR_UNAME_GNAME
-			if (!(archive_handle->ah_flags & ARCHIVE_NUMERIC_OWNER)) {
-				if (file_header->tar__uname) {
+		if (!(archive_handle->ah_flags & (ARCHIVE_DONT_RESTORE_OWNER | ARCHIVE_NUMERIC_OWNER))) {
+			if (file_header->tar__uname) {
 //TODO: cache last name/id pair?
-					struct passwd *pwd = getpwnam(file_header->tar__uname);
-					if (pwd) uid = pwd->pw_uid;
-				}
-				if (file_header->tar__gname) {
-					struct group *grp = getgrnam(file_header->tar__gname);
-					if (grp) gid = grp->gr_gid;
-				}
+				struct passwd *pwd = getpwnam(file_header->tar__uname);
+				if (pwd) uid = pwd->pw_uid;
 			}
+			if (file_header->tar__gname) {
+				struct group *grp = getgrnam(file_header->tar__gname);
+				if (grp) gid = grp->gr_gid;
+			}
+		}
 #endif
+		if (S_ISDIR(file_header->mode)) {
+			struct stat st;
+
+			if (lstat(dst_name, &st) == 0 && S_ISDIR(st.st_mode)) {
+				struct delayed_dir *dir;
+
+				dir = xmalloc(sizeof(*dir) + strlen(dst_name));
+				strcpy(dir->name, dst_name);
+				dir->dev = st.st_dev;
+				dir->ino = st.st_ino;
+				dir->uid = uid;
+				dir->gid = gid;
+				dir->mtime = file_header->mtime;
+				dir->mode = file_header->mode;
+				if (archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM) {
+					/* The mode mkdir gave it, without the bits for
+					 * us which we added; no chmod if it existed */
+					mode_t added = 0700 & ~file_header->mode;
+					dir->mode = (res == 0 && added) ? (st.st_mode & ~added) : (mode_t)-1;
+				}
+				llist_add_to(&delayed_dirs[res != 0], dir);
+				delayed_dirs_flags = archive_handle->ah_flags;
+				/* As GNU tar does, also if we die before the end */
+				die_func = restore_dir_attributes;
+				if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)) {
+					/* What is made in it meanwhile takes its group and
+					 * setgid bit: those of the archive, not one which
+					 * mkdir took from the directory it is in */
+					mode_t mode = file_header->mode & S_ISGID;
+					if (mode && !(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER))
+						chown(dst_name, (uid_t)-1, gid);
+					/* If it existed, its old mode may not let us create files in it */
+					if (res != 0)
+						mode = file_header->mode;
+					mode |= 0700;
+					if ((st.st_mode ^ mode) & 07777)
+						chmod(dst_name, mode);
+				}
+				/* If it is in the archive again,
+				 * ARCHIVE_EXTRACT_NEWER compares with its mtime */
+				goto set_date;
+			}
+			if (res == 0) /* we created it, but it is no directory now */
+				goto ret;
+		}
+		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_OWNER)) {
 			/* GNU tar 1.15.1 uses chown, not lchown */
 			chown(dst_name, uid, gid);
 		}
@@ -251,6 +319,7 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 		if (!(archive_handle->ah_flags & ARCHIVE_DONT_RESTORE_PERM)) {
 			chmod(dst_name, file_header->mode);
 		}
+ set_date:
 		if (archive_handle->ah_flags & ARCHIVE_RESTORE_DATE) {
 			struct timeval t[2];
 
@@ -267,4 +336,54 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 		setfscreatecon(NULL);
 	}
 #endif
+}
+
+static void restore_dirs(llist_t *list)
+{
+	unsigned ah_flags = delayed_dirs_flags;
+
+	while (list) {
+		struct delayed_dir *dir = (void*)list->data;
+		struct stat st;
+		/* O_NOFOLLOW and the inode check: not if something else,
+		 * a symlink for example, was put in place of the directory */
+		int fd = open(dir->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+
+		if (fd >= 0) {
+			if (fstat(fd, &st) == 0
+			 && st.st_dev == dir->dev
+			 && st.st_ino == dir->ino
+			) {
+				if (!(ah_flags & ARCHIVE_DONT_RESTORE_OWNER))
+					fchown(fd, dir->uid, dir->gid);
+				if (dir->mode != (mode_t)-1)
+					fchmod(fd, dir->mode);
+				if (ah_flags & ARCHIVE_RESTORE_DATE) {
+					struct timespec ts[2];
+
+					ts[1].tv_sec = ts[0].tv_sec = dir->mtime;
+					ts[1].tv_nsec = ts[0].tv_nsec = 0;
+					futimens(fd, ts);
+				}
+			}
+			close(fd);
+		}
+		list = list->link;
+	}
+}
+
+/* Not FAST_FUNC: it is also die_func */
+void restore_dir_attributes(void)
+{
+	llist_t *created = delayed_dirs[0];
+	llist_t *existed = delayed_dirs[1];
+
+	die_func = NULL;
+	delayed_dirs[0] = delayed_dirs[1] = NULL;
+	/* The directories which data_extract_all() created, in reverse
+	 * order: subdirectories before the directory they are in */
+	restore_dirs(created);
+	/* Then those which already existed, in archive order: for one
+	 * which is in the archive more than once, its last entry wins */
+	restore_dirs(llist_rev(existed));
 }

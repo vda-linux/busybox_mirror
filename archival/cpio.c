@@ -576,6 +576,7 @@ int cpio_main(int argc UNUSED_PARAM, char **argv)
 		continue;
 
 	create_links_from_list(archive_handle->link_placeholders);
+	restore_dir_attributes();
 
 	if (archive_handle->cpio__blocks != (off_t)-1
 	 && !(opt & OPT_QUIET)

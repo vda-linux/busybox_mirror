@@ -127,6 +127,95 @@ testing "cpio extracts in existing directory" \
 " "" ""
 SKIP=
 
+# Needs to be run under non-root for meaningful test
+rm -rf cpio.testdir
+mkdir -p cpio.testdir/dir
+echo data >cpio.testdir/dir/file
+optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
+testing "cpio -idmu over an existing 0555 directory" '\
+cd cpio.testdir || exit 1
+find dir | cpio -o -H newc >pack.cpio 2>/dev/null
+rm -r dir; mkdir dir; chmod 555 dir
+cpio -idmu <pack.cpio 2>&1; echo $?
+cat dir/file
+stat -c "%a %n" dir
+' "\
+1 blocks
+0
+data
+755 dir
+" "" ""
+SKIP=
+
+# Needs to be run under non-root for meaningful test
+rm -rf cpio.testdir
+mkdir -p cpio.testdir/dir
+echo data >cpio.testdir/dir/file
+chmod 555 cpio.testdir/dir
+optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
+testing "cpio -idmu over an existing directory, 0555 in the archive" '\
+cd cpio.testdir || exit 1
+find dir | cpio -o -H newc >pack.cpio 2>/dev/null
+chmod 755 dir; rm -r dir; mkdir dir
+cpio -idmu <pack.cpio 2>&1; echo $?
+cat dir/file
+stat -c "%a %n" dir
+chmod 755 dir
+' "\
+1 blocks
+0
+data
+555 dir
+" "" ""
+SKIP=
+
+# A directory made for a path takes the setgid bit of the directory it is
+# in, if the entry of that directory has it
+rm -rf cpio.testdir
+mkdir -p cpio.testdir/dir/sub cpio.testdir/dir/plain/sub
+>cpio.testdir/dir/sub/file
+>cpio.testdir/dir/plain/sub/file
+chmod 2755 cpio.testdir/dir
+chmod 755 cpio.testdir/dir/plain
+optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
+testing "cpio -id: directories made for paths take the setgid bit of their parent" '\
+cd cpio.testdir || exit 1
+printf "dir\ndir/sub/file\ndir/plain\ndir/plain/sub/file\n" | cpio -o -H newc >pack.cpio 2>/dev/null
+rm -r dir
+cpio -id <pack.cpio 2>&1; echo $?
+stat -c "%a %n" dir dir/sub dir/plain dir/plain/sub
+' "\
+2 blocks
+0
+2755 dir
+2755 dir/sub
+755 dir/plain
+755 dir/plain/sub
+" "" ""
+SKIP=
+
+# The last entry of a directory which is in the archive twice wins
+rm -rf cpio.testdir
+mkdir -p cpio.testdir/d
+optional FEATURE_CPIO_O FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
+testing "cpio -idm with a directory twice in the archive" '\
+cd cpio.testdir || exit 1
+chmod 750 d; touch -t 200102030405 d
+echo d | cpio -o -H newc >1.cpio 2>/dev/null
+chmod 500 d; touch -t 200202030405 d ref
+echo d | cpio -o -H newc >2.cpio 2>/dev/null
+rmdir d
+# 1.cpio without its trailer: the entry of d is 112 bytes
+{ dd bs=112 count=1 <1.cpio; cat 2.cpio; } 2>/dev/null | cpio -idm 2>&1; echo $?
+t=$(stat -c %Y ref)
+stat -c "%a %Y %n" d | sed "s/ $t / ref /"
+' "\
+1 blocks
+0
+500 ref d
+" "" ""
+SKIP=
+
 optional FEATURE_CPIO_O
 testing "cpio uses by default uid/gid" \
 "echo $0 | cpio -o -H newc | cpio -tv 2>&1 | head -n1 | awk ' { print \$2 } '; echo \$?" \
