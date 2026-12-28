@@ -522,7 +522,7 @@ SKIP=
 
 # testing "description" "command" "result" "infile" "stdin"
 testing 'awk negative field access' \
-	'awk 2>&1 -- '\''{ $(-1) }'\' \
+	'awk 2>&1 -- '$sq'{ $(-1) }'$sq \
 	"awk: cmd. line:1: Access to negative field\n" \
 	'' \
 	'anything'
@@ -838,5 +838,13 @@ testing "awk mktime() beyond 2038" \
 	"2147483648 2208988800\n" \
 	"" ""
 SKIP=
+
+# testing "description" "command" "result" "infile" "stdin"
+
+# The strings will still be incorrect (our strings are ASCIIZ and can't contain NULs)
+testing 'awk \0 in string literal' \
+	'awk '$sq'BEGIN { str="\0"; str="\00"; str="\000"; print "script parsing does not abort"; }'$sq \
+	'script parsing does not abort\n' \
+	'' ''
 
 exit $FAILCOUNT
