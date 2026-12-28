@@ -2779,7 +2779,7 @@ struct globals;
  * If you want to assign a value, use SET_PTR_TO_GLOBALS(x) */
 extern struct globals *BB_GLOBAL_CONST ptr_to_globals;
 
-#define barrier() asm volatile ("":::"memory")
+#define barrier() asm volatile("":::"memory")
 
 #if defined(__clang_major__) && __clang_major__ >= 9
 /* {ASSIGN,XZALLOC}_CONST_PTR() are out-of-line functions

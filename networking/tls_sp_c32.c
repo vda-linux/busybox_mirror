@@ -215,7 +215,7 @@ static int sp_256_add_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 {
 #if ALLOW_ASM && defined(__GNUC__) && defined(__i386__)
 	sp_digit reg;
-	asm volatile (
+	asm volatile(
 "\n		movl	(%0), %3"
 "\n		addl	(%1), %3"
 "\n		movl	%3, (%2)"
@@ -257,7 +257,7 @@ static int sp_256_add_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 	return reg;
 #elif ALLOW_ASM && defined(__GNUC__) && defined(__x86_64__)
 	uint64_t reg;
-	asm volatile (
+	asm volatile(
 "\n		movq	(%0), %3"
 "\n		addq	(%1), %3"
 "\n		movq	%3, (%2)"
@@ -311,7 +311,7 @@ static int sp_256_sub_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 {
 #if ALLOW_ASM && defined(__GNUC__) && defined(__i386__)
 	sp_digit reg;
-	asm volatile (
+	asm volatile(
 "\n		movl	(%0), %3"
 "\n		subl	(%1), %3"
 "\n		movl	%3, (%2)"
@@ -353,7 +353,7 @@ static int sp_256_sub_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 	return reg;
 #elif ALLOW_ASM && defined(__GNUC__) && defined(__x86_64__)
 	uint64_t reg;
-	asm volatile (
+	asm volatile(
 "\n		movq	(%0), %3"
 "\n		subq	(%1), %3"
 "\n		movq	%3, (%2)"
@@ -407,7 +407,7 @@ static int sp_256_sub_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 static void sp_256_sub_8_p256_mod(sp_digit* r)
 {
 //p256_mod[7..0] = ffffffff 00000001 00000000 00000000 00000000 ffffffff ffffffff ffffffff
-	asm volatile (
+	asm volatile(
 "\n		subl	$0xffffffff, (%0)"
 "\n		sbbl	$0xffffffff, 1*4(%0)"
 "\n		sbbl	$0xffffffff, 2*4(%0)"
@@ -431,7 +431,7 @@ static void sp_256_sub_8_p256_mod(sp_digit* r)
 	// uses buggy "push $-1; pop %rax" insns to load 00000000ffffffff
 	uint64_t reg;
 	uint64_t ooff;
-	asm volatile (
+	asm volatile(
 "\n		subq	$0xffffffffffffffff, (%0)"
 "\n		sbbq	%1, 1*8(%0)" // %1 = 00000000ffffffff
 "\n		sbbq	$0x0000000000000000, 2*8(%0)"
@@ -448,7 +448,7 @@ static void sp_256_sub_8_p256_mod(sp_digit* r)
 # else // let's do it by hand:
 	uint64_t reg;
 	uint64_t rax;
-	asm volatile (
+	asm volatile(
 "\n		orl	$0xffffffff, %%eax" // %1 (rax) = 00000000ffffffff
 "\n		subq	$0xffffffffffffffff, (%0)"
 "\n		sbbq	%1, 1*8(%0)"
@@ -496,7 +496,7 @@ static void sp_256to512_mul_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 //			uint64_t m = ((uint64_t)a[i]) * b[j];
 //			acc_hi:acch:accl += m;
 			long eax_clobbered;
-			asm volatile (
+			asm volatile(
 			// a[i] is already loaded in %%eax
 "\n			mull	%8"
 "\n			addl	%%eax, %0"
@@ -549,7 +549,7 @@ static void sp_256to512_mul_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 //			uint128_t m = ((uint128_t)a[i]) * b[j];
 //			acc_hi:acch:accl += m;
 			long rax_clobbered;
-			asm volatile (
+			asm volatile(
 			// aa[i] is already loaded in %%rax
 "\n			mulq	%8"
 "\n			addq	%%rax, %0"
@@ -570,7 +570,7 @@ static void sp_256to512_mul_8(sp_digit* r, const sp_digit* a, const sp_digit* b)
 	rr[7] = accl;
 #elif 0
 	//TODO: arm assembly (untested)
-	asm volatile (
+	asm volatile(
 "\n		mov	r5, #0"
 "\n		mov	r6, #0"
 "\n		mov	r7, #0"

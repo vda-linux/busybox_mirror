@@ -189,7 +189,7 @@
 static ALWAYS_INLINE int atomic_dec_and_test_negative(volatile int *p)
 {
 	int result;
-	asm volatile (
+	asm volatile(
 "\n	lock decl	%0"
 	: "+m" (*p), "=@ccs" (result) // this is a GCC feature which exposes SF flag directly
 	:
@@ -199,7 +199,7 @@ static ALWAYS_INLINE int atomic_dec_and_test_negative(volatile int *p)
 }
 static ALWAYS_INLINE void atomic_inc(volatile int *p)
 {
-	asm volatile (
+	asm volatile(
 "\n	lock incl	%0"
 	: "+m" (*p)
 	:
@@ -215,7 +215,7 @@ static ALWAYS_INLINE void atomic_dec_if_not_zero(volatile int *p)
 static ALWAYS_INLINE int atomic_exchange_and_inc(volatile int *p)
 {
 	int reg = 1;
-	asm volatile (
+	asm volatile(
 "\n	lock xaddl	%1,%0"
 	: "+m" (*p), "=r" (reg)
 	: "1" (reg)
@@ -225,7 +225,7 @@ static ALWAYS_INLINE int atomic_exchange_and_inc(volatile int *p)
 }
 static ALWAYS_INLINE void atomic_exchange_and_inc_undo(volatile int *p)
 {
-	asm volatile (
+	asm volatile(
 "\n	lock decl	%0"
 	: "+m" (*p)
 	:
