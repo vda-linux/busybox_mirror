@@ -1337,7 +1337,8 @@ static void send_headers(unsigned responseNum)
 	iobuf[len++] = '\n';
 	if (infoString) {
 		len += sprintf(iobuf + len,
-				"<HTML><HEAD><TITLE>%u %s</TITLE></HEAD>\n"
+				"<HTML><HEAD><TITLE>%u %s</TITLE>\n"
+				"<meta name=\"color-scheme\" content=\"light dark\"></HEAD>\n"
 				"<BODY><H1>%u %s</H1>\n"
 				"%s\n"
 				"</BODY></HTML>\n",
