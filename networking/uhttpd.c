@@ -400,14 +400,6 @@ struct cgi_limit {
 	unsigned t_sec;     // -t override for matching CGIs (0: use global -t)
 };
 
-// Scan state of a header block (rdbuf[] request headers, CGI output
-// headers in xbuf[]). We scan the buffer on every read; without
-// remembering the position we'd rescan the same bytes again and again.
-typedef struct hdr_scan {
-	unsigned pos;   // offset of current (maybe still incomplete) line
-	unsigned lines; // complete lines seen so far (the empty terminator line is not one)
-} hdr_scan_t;
-
 struct globals {
 	int verbose; // must be int (used by getopt32); keep at offset 0 - many users
 	ioloop_state_t io;
@@ -519,9 +511,14 @@ typedef struct http_conn {
 	unsigned rdlen;         // bytes in rdbuf[]
 	unsigned xlen;          // bytes valid in xbuf[] (see XBUF_SIZE)
 	unsigned xsent;         // of them: the first byte not yet sent
-	hdr_scan_t req_scan;    // header scan state of rdbuf[]
-//we never scan both in parallel - use one struct for both?
-	hdr_scan_t cgi_scan;    // header scan state of CGI's output headers, in xbuf[XBUF_CGI_OFS]
+
+// Scan state of rdbuf[] request headers or CGI output headers in xbuf[].
+// We scan the buffer on every read; without remembering the position
+// we'd rescan the same bytes again and again.
+// When to re-init: every time when state is set to CS_READ_REQ or CS_CGI_HDRS.
+	unsigned hdr_pos;       // offset of current (maybe still incomplete) line
+	unsigned hdr_linecnt;   // complete lines seen so far, empty terminator line excluded
+
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	tls_state_t *tls;       // non-NULL for -s ports: TLS byte transform.
 	                        // Handshake progress: tls->handshake_step == 5 == done.
@@ -721,32 +718,32 @@ static void set_up_error_in_xbuf(http_conn_t *c, int status)
 //the URL. A raw NUL etc in a value lands in the CGI env as-is
 //(sprintf "%s" cuts at it - not a framing hazard, just ugly).
 
-// Returns >0: length of request line + headers (incl. the empty line).
-// 0: not complete yet. Accepts both CRLF and bare LF line ends.
-// Also counts lines in hs->lines - callers may bail out on too many
-static unsigned find_end_of_headers(hdr_scan_t *hs, const char *buf, unsigned len)
+// Returns:
+// >0: length of request line + headers (incl. the empty line).
+// 0: not complete yet.
+// Accepts both CRLF and bare LF line ends.
+// Also counts lines in c->hdr_linecnt - callers may bail out on too many.
+static unsigned find_end_of_headers(http_conn_t *c, const char *buf, unsigned len)
 {
-	unsigned lines = hs->lines;
+	int n;
 
-	while (hs->pos < len) {
-		const char *line = buf + hs->pos;
-		const char *nl = memchr(line, '\n', len - hs->pos);
+	while ((n = len - c->hdr_pos) > 0) { // c->hdr_pos < len?
 		unsigned linelen;
+		const char *line = buf + c->hdr_pos;
+		const char *nl = memchr(line, '\n', n);
 
 		if (!nl) {
 			// The last line is not complete yet
 			break;
 		}
+		c->hdr_pos = nl + 1 - buf; // points past '\n'
 		linelen = nl - line;
-		if (linelen == 0 || (linelen == 1 && *line == '\r')) {
+		if (linelen == 0 || (linelen == 1 && nl[-1] == '\r')) {
 			// Empty line: the header block ends here
-			hs->lines = lines;
-			return nl + 1 - buf;
+			return c->hdr_pos;
 		}
-		hs->pos = nl + 1 - buf;
-		hs->lines = ++lines;
+		c->hdr_linecnt++;
 	}
-	hs->lines = lines;
 	return 0;
 }
 
@@ -1214,11 +1211,11 @@ static int cgi_read_stdout(void *this)
 		c->xlen += n;
 	refresh_conn_close_deadline(c);
 	if (c->state == CS_CGI_HDRS) {
-		unsigned hdrlen = find_end_of_headers(&c->cgi_scan,
+		unsigned hdrlen = find_end_of_headers(c,
 				c->xbuf + XBUF_CGI_OFS,
 				c->xlen - XBUF_CGI_OFS);
-
 		if (hdrlen == 0) {
+			// Headers are not complete yet
 			if (c->xlen != XBUF_SIZE) {
 				return cgi_set_polling_return_0(c); // 0
 			}
@@ -1227,10 +1224,11 @@ static int cgi_read_stdout(void *this)
 				bb_simple_error_msg("headers sent by CGI are too big");
 			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
+		// Have complete headers
 		cgi_parse_headers(c, hdrlen);
 	}
-	/* Send what we have (optimistic write).
-	 * (Can't be "all sent" here: the CGI's stdout is still open) */
+	// Send what we have (optimistic write).
+	// (Can't be "all sent" here: the CGI's stdout is still open)
 	return cgi_send_to_net(c);
 }
 
@@ -1578,19 +1576,18 @@ static int cgi_start(http_conn_t *c,
 	//close_on_exec_on(toCgi[1]);   // done by pipe2(O_CLOEXEC)
 	//close_on_exec_on(fromCgi[0]); // done by pipe2(O_CLOEXEC)
 	c->state = CS_CGI_HDRS;
-	/* The CGI's output is collected at xbuf[XBUF_CGI_OFS...]:
-	 * counters start there (see XBUF_SIZE comment) */
+	c->hdr_pos = c->hdr_linecnt = 0;
+	// The CGI's output is collected at xbuf[XBUF_CGI_OFS...]:
+	// counters start there (see XBUF_SIZE comment)
 	c->xlen = c->xsent = XBUF_CGI_OFS;
-	memset(&c->cgi_scan, 0, sizeof(c->cgi_scan)); // new output headers
-	/* The last deadline so far was armed back when the request
-	 * was still being received (plain -T). Re-arm it with the
-	 * CGI's -t: a CGI which produces nothing for up to -T SEC
-	 * (but not past -t) must not get the conn killed mid-compute.
-	 * Works even if no further progress event ever comes
-	 * (bodyless request, silent CGI). */
+	// The last deadline so far was armed back when the request
+	// was still being received (plain -T). Re-arm it with the
+	// CGI's -t: a CGI which produces nothing for up to -T SEC
+	// (but not past -t) must not get the conn killed mid-compute.
+	// Works even if no further progress event ever comes
+	// (bodyless request, silent CGI).
 	refresh_conn_close_deadline(c);
 	return 1;
-
  err:
 	c->persistent = 0;
 	set_up_error_in_xbuf(c, ST_SERVICE_UNAVAILABLE);
@@ -2101,9 +2098,9 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 // Returns 0 if more request data is needed.
 static int try_to_handle_request(http_conn_t *c)
 {
-	unsigned reqlen = find_end_of_headers(&c->req_scan, c->rdbuf, c->rdlen);
+	unsigned reqlen = find_end_of_headers(c, c->rdbuf, c->rdlen);
 
-	if (c->req_scan.lines > MAX_HDR_LINES)
+	if (c->hdr_linecnt > MAX_HDR_LINES)
 		goto too_large; // even a complete block: too many lines to be nice
 	if (reqlen == 0) {
 		if (c->rdlen != REQ_BUFSIZE)
@@ -2114,14 +2111,10 @@ static int try_to_handle_request(http_conn_t *c)
 		c->persistent = 0;
 		c->drain_net_input = 1; // client may still be sending headers
 		c->rdlen = 0;
-		memset(&c->req_scan, 0, sizeof(c->req_scan));
 		set_up_error_in_xbuf(c, ST_HDRS_TOO_LARGE);
 		return 1;
 	}
 	handle_request(c, reqlen);
-	// Whatever is in rdbuf[] now, it is the next request's beginning
-	// (or body bytes to forward): the line scanner starts over
-	memset(&c->req_scan, 0, sizeof(c->req_scan));
 	if (c->state == CS_CGI_HDRS) {
 		// CGI started: it took over rdbuf[] (the request, and any
 		// body bytes which arrived with it)
@@ -2160,6 +2153,7 @@ static int close_conn_or_switch_to_reading_next_req(http_conn_t *c)
 		return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 	}
 	c->state = CS_READ_REQ;
+	c->hdr_pos = c->hdr_linecnt = 0;
 	// Idle between requests
 	ioloop_set_timer12(c, G.idle_us); // postpone conn close by -k SECS
 	return 0;
