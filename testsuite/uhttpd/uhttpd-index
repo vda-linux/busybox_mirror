@@ -70,19 +70,19 @@ last=/none/; req custom.socket  /both/ /dflt/ /skip/ /none/ >RESPONSE2.log
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE1.log >RESPONSE1.cmp
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE2.log >RESPONSE2.cmp
-ok() { printf "HTTP/1.1 200 OK\r\nContent-Type: $1\r\nAccept-Ranges: bytes\r\nContent-Length: $2\r\n\r\n$3"; }
-nf='HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+ok() { printf "HTTP/1.1 200 \r\nContent-Type: $1\r\nAccept-Ranges: bytes\r\nContent-Length: $2\r\n\r\n$3"; }
+nf='HTTP/1.1 404 \r\nConnection: close\r\n\r\n'
 # Default list: index.html
 {
 ok text/html 6 'index\n'
-printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 404 \r\nContent-Length: 0\r\n\r\n'
 ok text/html 7 'index2\n'
 printf "$nf"
 } >EXPECTED1.cmp
 # -I home.txt -I index.html: order matters, type comes from index file name
 {
 ok text/plain 5 'home\n'
-printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 404 \r\nContent-Length: 0\r\n\r\n'
 ok text/html 7 'index2\n'
 printf "$nf"
 } >EXPECTED2.cmp

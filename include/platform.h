@@ -239,6 +239,7 @@
 # define PACK32_BYTES(a,b,c,d) (uint32_t)((a)+((b)<<8)+((c)<<16)+((d)<<24))
 # define PACK64_LITERAL_STR(s) (((uint64_t)PACK32_BYTES((s)[4],(s)[5],(s)[6],(s)[7])<<32) + PACK32_BYTES((s)[0],(s)[1],(s)[2],(s)[3]))
 #endif
+# define PACK32_LITERAL_STR(s) PACK32_BYTES((s)[0],(s)[1],(s)[2],(s)[3])
 
 
 /* ---- Unaligned access ------------------------------------ */

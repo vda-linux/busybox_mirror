@@ -94,7 +94,7 @@ sleep 0.2
 
 # Tests
 printf 'Hello\n' >http/hello.txt
-ok='HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
+ok='HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
 
 printf 'GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
 	| openssl s_client -connect 127.0.0.1:$PORT -quiet 2>/dev/null >RESPONSE.log \

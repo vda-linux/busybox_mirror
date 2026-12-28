@@ -45,7 +45,7 @@ test -S uhttpd.socket || die "No uhttpd.socket??"
 # Tests
 # (On failure, die: the EXIT trap kills uhttpd)
 printf 'Hello\n' >http/hello.txt
-ok='HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
+ok='HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
 printf "$ok" >EXPECTED.cmp
 check_response() { # FILE
 	sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' "$1" >RESPONSE.cmp

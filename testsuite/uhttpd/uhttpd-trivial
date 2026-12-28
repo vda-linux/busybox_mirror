@@ -48,7 +48,7 @@ printf 'GET /hello.txt HTTP/1.1\r\n\r\n' | nc local:uhttpd.socket >RESPONSE.log
 # Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\n\r\nHello\n' >EXPECTED.cmp
+printf 'HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\n\r\nHello\n' >EXPECTED.cmp
 if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
 	echo "--- expected:"; od -c EXPECTED.cmp
 	echo "--- got:";      od -c RESPONSE.cmp

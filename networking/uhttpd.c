@@ -279,17 +279,9 @@ static ALWAYS_INLINE int atomic_inc_up_to(volatile int *p, int limit)
 //
 #include "uhttpd_dirlist.c"
 
-// All this just to optimize matching "GET "/"HEAD"/etc:
-enum {
-	// Shift for Nth byte when converted to uint32_t
-	SHIFT1 =  0 * BB_LITTLE_ENDIAN + 24 * BB_BIG_ENDIAN,
-	SHIFT2 =  8 * BB_LITTLE_ENDIAN + 16 * BB_BIG_ENDIAN,
-	SHIFT3 = 16 * BB_LITTLE_ENDIAN +  8 * BB_BIG_ENDIAN,
-	SHIFT4 = 24 * BB_LITTLE_ENDIAN +  0 * BB_BIG_ENDIAN,
-};
-#define CONST32(a,b,c,d) ((a)<<SHIFT1|(b)<<SHIFT2|(c)<<SHIFT3|(d)<<SHIFT4)
-#define MATCH_ALIGNED_4BYTES(ptr,a,b,c,d) ((*(uint32_t*)(ptr)) == CONST32(a,b,c,d))
-#define STORE_ALIGNED_4BYTES(ptr,a,b,c,d) ((*(uint32_t*)(ptr)) = CONST32(a,b,c,d))
+#define MATCH_ALIGNED32_STR(ptr,str) ((*(uint32_t*)(ptr)) == PACK32_LITERAL_STR(str))
+#define STORE_ALIGNED32_STR(ptr,str) ((*(uint32_t*)(ptr)) = PACK32_LITERAL_STR(str))
+#define STORE_ALIGNED64_STR(ptr,str) ((*(uint64_t*)(ptr)) = PACK64_LITERAL_STR(str))
 
 enum {
 	// Max size of request line + headers
@@ -300,8 +292,7 @@ enum {
 	// we do later (env var creation: the "HTTP_" prefix and the
 	// envp[] pointer per line).
 	MAX_HDR_LINES = 100,
-	// "Sun, 06 Nov 1994 08:49:37 GMT" + NUL
-	HTTP_DATE_BUFSIZE = 30,
+	HTTP_DATE_BUFSIZE = sizeof("Sun, 06 Nov 1994 08:49:37 GMT") + 3 / 4 * 4,
 	// Performance tuning:
 	// TCP_NOTSENT_LOWAT size.
 	// Loopback testing (2 MB file, wrk -c128) did *not* detect a slowdown
@@ -388,50 +379,20 @@ enum {
 };
 
 enum {
-	ST_OK,
-	ST_PARTIAL_CONTENT,
-	ST_MOVED_PERMANENTLY,
-	ST_NOT_MODIFIED,
-	ST_BAD_REQUEST,
-	ST_FORBIDDEN,
-	ST_NOT_FOUND,
-	ST_RANGE_NOT_SATISFIABLE,
-	ST_HDRS_TOO_LARGE,
-	ST_NOT_IMPLEMENTED,
-	ST_VERSION_NOT_SUPPORTED,
-	ST_BAD_GATEWAY,
-	ST_SERVICE_UNAVAILABLE,
+	ST_OK                     = 0x20000-0x20000, // 200 OK
+	ST_PARTIAL_CONTENT        = 0x20006-0x20000, // 206 Partial Content
+	ST_MOVED_PERMANENTLY      = 0x30001-0x20000, // 301 Moved Permanently
+	ST_NOT_MODIFIED           = 0x30004-0x20000, // 304 Not Modified
+	ST_BAD_REQUEST            = 0x40000-0x20000, // 400 Bad Request
+	ST_FORBIDDEN              = 0x40003-0x20000, // 403 Forbidden
+	ST_NOT_FOUND              = 0x40004-0x20000, // 404 Not Found
+	ST_RANGE_NOT_SATISFIABLE  = 0x40106-0x20000, // 416 Range Not Satisfiable
+	ST_HDRS_TOO_LARGE         = 0x40301-0x20000, // 431 Request Header Fields Too Large
+	ST_NOT_IMPLEMENTED        = 0x50001-0x20000, // 501 Not Implemented
+//	ST_VERSION_NOT_SUPPORTED  = 0x50005-0x20000, // 505 HTTP Version Not Supported
+	ST_BAD_GATEWAY            = 0x50002-0x20000, // 502 Bad Gateway
+	ST_SERVICE_UNAVAILABLE    = 0x50003-0x20000, // 503 Service Unavailable
 };
-static const uint16_t status_code[] ALIGN2 = {
-	200,
-	206,
-	301,
-	304,
-	400,
-	403,
-	404,
-	416,
-	431,
-	501,
-	505,
-	502,
-	503,
-};
-static const char status_text[] ALIGN1 =
-	"OK" "\0"
-	"Partial Content" "\0"
-	"Moved Permanently" "\0"
-	"Not Modified" "\0"
-	"Bad Request" "\0"
-	"Forbidden" "\0"
-	"Not Found" "\0"
-	"Range Not Satisfiable" "\0"
-	"Request Header Fields Too Large" "\0"
-	"Not Implemented" "\0"
-	"HTTP Version Not Supported" "\0"
-	"Bad Gateway" "\0"
-	"Service Unavailable" "\0"
-;
 
 struct cgi_limit {
 	const char *prefix; // what script names must start with ("" matches all)
@@ -684,42 +645,60 @@ static const char *get_mime_type(const char *path)
 // The only date format HTTP lets us send (RFC 9110 "IMF-fixdate",
 // inherited from 1982 e-mail): "Sun, 06 Nov 1994 08:49:37 GMT".
 // (Day and month names are English: we set LC_TIME to "C")
-static void format_http_date(char *buf, time_t t)
+#define Date_DATEFMT "Date: %a, %d %b %Y %H:%M:%S GMT"
+#define DATEFMT (Date_DATEFMT + 6)
+static char *format_http_date(char *buf, const char *fmt, time_t t)
 {
-	strftime(buf, HTTP_DATE_BUFSIZE, "%a, %d %b %Y %H:%M:%S GMT", gmtime(&t));
+	int n = strftime(buf, 6 + HTTP_DATE_BUFSIZE, fmt, gmtime(&t));
+	return buf + n;
 }
 
 // Fill xbuf[0..) with response headers, switch to CS_SEND_HDRS:
 // stop reading requests, start sending.
 // If c->f21.read_fd >= 0, body is sent from it after headers.
 // extra_hdr: more header lines (each ending in "\r\n"), or "" (not NULL).
-static void set_up_response_in_xbuf(http_conn_t *c, int status, const char *mime,
+static void set_up_response_in_xbuf(http_conn_t *c, unsigned status, const char *mime,
 		off_t len, const char *extra_hdr)
 {
-	char date[HTTP_DATE_BUFSIZE];
+	uint32_t v32;
 	char *p;
 
-	format_http_date(date, time(NULL));
+	STORE_ALIGNED64_STR(c->xbuf, "HTTP/1.1");
+	// status 431 is encoded as 0x40301-0x20000
+	v32 = status + 0x20323030; // " 200"
+	*(uint32_t*)(c->xbuf + 8) = SWAP_BE32(v32);
+	// space after code is mandatory: the syntax is "HTTP/1.1 404 [Not Found]"
+	STORE_ALIGNED32_STR(c->xbuf + 8 + 4, " \r\n");
+	p = c->xbuf + 8 + 4 + 3;
 
-	//STORE_ALIGNED_4BYTES(c->xbuf + 0, 'H','T','T','P');
-	//STORE_ALIGNED_4BYTES(c->xbuf + 4, '/','1','.','1'); // we sprintf anyway...
-	p = c->xbuf + sprintf(c->xbuf,
-			"HTTP/1.1 %u %s\r\n"
-			// Date: response time (caches compute ages from it)
-			"Date: %s\r\n",
-			status_code[status], nth_string(status_text, status),
-			date
-	);
-	// Content-Type: how to interpret the body (omitted if unknown)
-	if (mime)
-		p += sprintf(p, "Content-Type: %s\r\n", mime);
-	p = stpcpy(p, extra_hdr);
+	// 401 needs WWW-Authenticate
+	// 405 needs Allow
+	// 407 needs Proxy-Authenticate
+	// 426 needs Upgrade
+	// For a byte-range 416, Content-Range is recommended.
+	if (status == ST_RANGE_NOT_SATISFIABLE)
+		goto add_extra; // 416: needs to show "Content-Range:" (it is in extra_hdr)
+	if (status < 0x40000-0x20000) { // skip "Date:", etc, generation for errors
+		// Date: response time (clients compute ages from it)
+		p = format_http_date(p, Date_DATEFMT, time(NULL)); // slow...
+		*p++ = '\r';
+		*p++ = '\n';
+		// Content-Type: how to interpret the body (omitted if unknown)
+		if (mime)
+			p += sprintf(p, "Content-Type: %s\r\n", mime);
+ add_extra:
+		p = stpcpy(p, extra_hdr);
+	}
 	// Content-Length: where the body ends (persistent conns need it).
-	// Not for 304: it would have to be the full file's length
-	if (status != ST_NOT_MODIFIED)
+	if (status != ST_NOT_MODIFIED	// not for "304 Not modified": it would have to be the full file's length
+	 && (c->persistent || len != 0) // if we close the conn with no body, formatting and sending "CL: 0" is a waste of cycles and bandwidth
+	) {
 		p += sprintf(p, "Content-Length: %"OFF_FMT"d\r\n", len);
-	// "Connection: close": we close after this response
+	}
+	// Send "Connection: close" if we close after this response
+// Can use (c->persistent || len == 0) condition instead: closed connection with len=0 does not strictly need "Connection: close" - it's obvious to client by seeing 0 bytes before EOF
 	p = stpcpy(p, c->persistent ? "\r\n" : "Connection: close\r\n" "\r\n");
+
 	c->xlen = p - c->xbuf;
 	if (G.verbose >= 3)
 		bb_error_msg("R:'%.*s'", (int)c->xlen, c->xbuf);
@@ -1133,8 +1112,7 @@ static void cgi_parse_headers(http_conn_t *c, unsigned hdrlen)
 
 	// Create response's 1st line in the reserved head area
 	// (status text is clamped below: the head fits XBUF_CGI_OFS)
-	STORE_ALIGNED_4BYTES(c->xbuf + 0, 'H','T','T','P');
-	STORE_ALIGNED_4BYTES(c->xbuf + 4, '/','1','.','1');
+	STORE_ALIGNED64_STR(c->xbuf + 0, "HTTP/1.1");
 	c->xbuf[8] = ' ';
 	q = c->xbuf + 9;
 	if (status_line) {
@@ -1751,11 +1729,11 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	BUILD_BUG_ON(offsetof(http_conn_t, rdbuf) & 3);
 	next_line = c->rdbuf;
 	url = get_line(&next_line, 0); // the request line: not a NAME: line
-	if (MATCH_ALIGNED_4BYTES(c->rdbuf, 'G','E','T',' ')) {
+	if (MATCH_ALIGNED32_STR(c->rdbuf, "GET ")) {
 		// GET: most common
 		c->method = METHOD_GET;
 		url = c->rdbuf + 4;
-	} else if (MATCH_ALIGNED_4BYTES(c->rdbuf, 'H','E','A','D') && c->rdbuf[4] == ' ') {
+	} else if (MATCH_ALIGNED32_STR(c->rdbuf, "HEAD") && c->rdbuf[4] == ' ') {
 		// HEAD: same response headers as GET would have, no body
 		c->method = METHOD_HEAD;
 		url = c->rdbuf + 5;
@@ -1777,13 +1755,18 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	ver -= sizeof(" HTTP/1.1")-1; // the version and the space before it
 	if (ver < c->rdbuf)
 		goto bad;
-//this can be optimized into unaligned fetch + 64-bit compare
-	if (strcmp(ver, " HTTP/1.1") == 0) {
+	{
+		uint64_t v64;
+		uint8_t v;
+		move_from_unaligned64(v64, ver);
+		if (v64 != PACK64_LITERAL_STR(" HTTP/1."))
+			goto bad;
+		v = ver[8] - '0';
+		if (v > 1)
+			goto bad;
 		if (G.idle_us != 0) // not -k 0?
-			c->persistent = 1;
-	} else if (strcmp(ver, " HTTP/1.0") != 0) {
-		status = ST_VERSION_NOT_SUPPORTED;
-		goto err;
+			c->persistent = v;
+		// else: c->persistent stays zero
 	}
 	*ver = '\0'; // the URL ends here
 
@@ -1860,8 +1843,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		if (have_transfer_encoding) {
 			// chunked request bodies are not supported
 			status = ST_NOT_IMPLEMENTED;
-			c->drain_net_input = 1;
-			goto err;
+//do we abort pipelining on this?
+			goto err_and_drain;
 		}
 		//Find the first path component which is not a directory:
 		// it's the script, the rest of the URL is PATH_INFO
@@ -1939,8 +1922,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		/* Other methods are only run as CGI, and the URL was not one.
 		 * May have a body we won't read: will close */
 		status = ST_NOT_IMPLEMENTED;
-		c->drain_net_input = 1;
-		goto err;
+		goto err_and_drain;
 	}
 	if (c->content_length_from_peer >= 0 || have_transfer_encoding) {
 		/* We don't read bodies of non-CGI requests: close after
@@ -2030,7 +2012,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	// Validators: let clients check whether their cached copy is current.
 	// ETag includes nanoseconds: a file changed twice within a second
 	// still gets a new ETag (nginx's "sec-size" ETag doesn't).
-	format_http_date(lastmod, st.st_mtime);
+	format_http_date(lastmod, DATEFMT, st.st_mtime);
 	sprintf(etag, "\"%llx-%lx-%llx\"",
 			(unsigned long long)st.st_mtime, (long)st.st_mtim.tv_nsec,
 			(unsigned long long)st.st_size);
@@ -2108,6 +2090,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	status = ST_BAD_REQUEST;
  err_and_close_after:
 	c->persistent = 0;
+//it looks possible all goto's to here should actually "goto err_and_close_after"?
+ err_and_drain:
 	c->drain_net_input = 1; // garbage may follow
  err:
 	set_up_error_in_xbuf(c, status);
