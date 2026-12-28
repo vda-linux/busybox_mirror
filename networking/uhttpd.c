@@ -389,15 +389,16 @@ enum {
 	ST_RANGE_NOT_SATISFIABLE  = 0x40106-0x20000, // 416 Range Not Satisfiable
 	ST_HDRS_TOO_LARGE         = 0x40301-0x20000, // 431 Request Header Fields Too Large
 	ST_NOT_IMPLEMENTED        = 0x50001-0x20000, // 501 Not Implemented
-//	ST_VERSION_NOT_SUPPORTED  = 0x50005-0x20000, // 505 HTTP Version Not Supported
 	ST_BAD_GATEWAY            = 0x50002-0x20000, // 502 Bad Gateway
 	ST_SERVICE_UNAVAILABLE    = 0x50003-0x20000, // 503 Service Unavailable
+//	ST_VERSION_NOT_SUPPORTED  = 0x50005-0x20000, // 505 HTTP Version Not Supported
 };
 
 struct cgi_limit {
-	const char *prefix; // what script names must start with ("" matches all)
-	unsigned limit;     // max concurrent CGIs matching prefix
-	unsigned t_sec;     // -t override for matching CGIs (0: use global -t)
+	const char *l_prefix;   // what script names must start with ("" matches all)
+	int l_pfx_len;          // strlen()
+	unsigned l_limit;       // max concurrent CGIs matching prefix
+	unsigned l_timeout_sec; // -t override for matching CGIs (0: use global -t)
 };
 
 struct globals {
@@ -1391,9 +1392,8 @@ static int find_cgi_limit(const char *script_name)
 	int best_len = 0;
 
 	for (i = 0; i < G.n_cgi_limits; i++) {
-		const char *pfx = G.cgi_limits[i].prefix;
-		int len = strlen(pfx);
-//can precalc and save len at init
+		const char *pfx = G.cgi_limits[i].l_prefix;
+		int len = G.cgi_limits[i].l_pfx_len;
 
 		if (len >= best_len
 		 && strncmp(script_name, pfx, len) == 0 // 1 "/c/pathxyz" matches "-n ...:/c/path"
@@ -1443,7 +1443,7 @@ static int cgi_start(http_conn_t *c,
 	if (ver && (idx_n = find_cgi_limit(script_name)) >= 0) {
 		struct cgi_limit *cgi_n = &G.cgi_limits[idx_n];
 		int *cnt = &G.cgi_counts[idx_n];
-		int limit = cgi_n->limit;
+		int limit = cgi_n->l_limit;
 		if (atomic_inc_up_to(cnt, limit)) { // did we try to go above limit?
 			// yes: too many of CGIs (of this type) are running
 			dbg("-n hit for '%s'", cgi_n->prefix);
@@ -1452,7 +1452,7 @@ static int cgi_start(http_conn_t *c,
 			set_up_error_in_xbuf(c, ST_SERVICE_UNAVAILABLE);
 			return 0;
 		}
-		t_alarm = cgi_n->t_sec;
+		t_alarm = cgi_n->l_timeout_sec;
 		c->cgi_n_idx = idx_n;
 	}
 	c->cgi_timeout_us = t_alarm * 1000000;
@@ -3054,16 +3054,15 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 				MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 		if (G.cgi_counts == MAP_FAILED)
 			bb_simple_perror_msg_and_die("mmap");
-		G.cgi_limits = xzalloc(n * sizeof(G.cgi_limits[0]));
-		spec = G.cgi_limits;
+		G.cgi_limits = spec = xzalloc(n * sizeof(G.cgi_limits[0]));
 		while ((s = llist_pop(&cgi_limits_list)) != NULL) {
 			char *p = strchr(s, ':');
 
 			if (p)
 				*p = '\0';
-			//spec->t_sec = 0; // xzalloc did this already
-			spec->prefix = "";
-			spec->limit = xatou_range(s, 0, 1024 * 1024); // keep things sane (not close to signed overflow)
+			//spec->l_timeout_sec = 0; // xzalloc did this already
+			spec->l_prefix = "";
+			spec->l_limit = xatou_range(s, 0, 1024 * 1024); // keep things sane (not close to signed overflow)
 			//^^^ if 0, matching CGIs are always refused
 			if (p) { // -n LIMIT:
 				*p++ = ':';
@@ -3072,20 +3071,21 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 				if (p)
 					*p = '\0';
 				if (*s) { // -n LIMIT:SEC
-					spec->t_sec = xatoi_positive(s);
-					if (spec->t_sec > IOLOOP_TIMER_MAX_SEC)
-						spec->t_sec = IOLOOP_TIMER_MAX_SEC;
+					spec->l_timeout_sec = xatoi_positive(s);
+					if (spec->l_timeout_sec > IOLOOP_TIMER_MAX_SEC)
+						spec->l_timeout_sec = IOLOOP_TIMER_MAX_SEC;
 				} // else: -n LIMIT::PREFIX, ->t_sec=0 ("use -t SEC")
 				if (p) { // parse PREFIX
 					*p++ = ':';
 					if (*p != '/') // script names must start with '/'
 						bb_error_msg_and_die("-n PREFIX must start with '/'");
-					spec->prefix = p;
+					spec->l_prefix = p;
+					spec->l_pfx_len = strlen(p);
 				} // else: -n LIMIT:[SEC] ->prefix is ""
 			} // else: -n LIMIT, ->t_sec=0, ->prefix=""
 
-			if (spec->t_sec == 0)
-				spec->t_sec = G.cgi_timeout_sec;
+			if (spec->l_timeout_sec == 0)
+				spec->l_timeout_sec = G.cgi_timeout_sec;
 			spec++;
 		}
 	}
