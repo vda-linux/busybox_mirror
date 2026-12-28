@@ -3656,8 +3656,8 @@ int FAST_FUNC tls_read(tls_state_t *tls, void *buf, unsigned len)
 }
 
 // Non-blocking encrypt-and-send
-// TLS_OK (0): completed successfully
-// TLS_WANT_WRITE: ran flush_twrite() and couldn't write (EAGAIN)
+// TLS_OK: everything written to the socket
+// TLS_WANT_WRITE: everything buffered, socket took only part of it, got EAGAIN
 // TLS_FATAL: network write error
 int FAST_FUNC tls_write(tls_state_t *tls, const void *buf, unsigned len)
 {

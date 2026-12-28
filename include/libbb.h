@@ -1207,19 +1207,16 @@ static inline tls_state_t *new_tls_state(void)
 	return tls;
 }
 void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni);
-void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
-	const char *pem_filename);
+void FAST_FUNC tls_handshake_as_server(tls_state_t *tls, const char *pem_filename);
 #define TLSLOOP_EXIT_ON_LOCAL_EOF (1 << 0)
 void tls_run_copy_loop(tls_state_t *tls, unsigned flags) FAST_FUNC;
 
 #if TLS_SERVER
-/* Load key(s)+cert(s) from PEM file(s). Either may be NULL: then the
- * other one must be a HAProxy-style combined key+cert PEM file.
- * Returns NULL on error (message already logged) - startup-time use only.
- * The returned ctx is read-only, shared by any number of connections
- * and never freed (caller keeps it for the process lifetime). */
-struct tls_server_ctx *tls_create_server_ctx(const char *key_pem,
-	const char *cert_pem) FAST_FUNC;
+// Load key(s)+cert(s) from PEM file(s). Either may be NULL: then the
+// other one must be a HAProxy-style combined key+cert PEM file.
+// Returns NULL on error (message already logged).
+// The returned ctx can be shared by any number of connections.
+struct tls_server_ctx *tls_create_server_ctx(const char *key_pem, const char *cert_pem) FAST_FUNC;
 // Drive the server handshake to completion. All state is kept in tls:
 // on re-entry, queued output is flushed first, then the handshake
 // resumes where it stopped.
@@ -1234,23 +1231,23 @@ int tls_handshake_server_step(tls_state_t *tls) FAST_FUNC;
 // Non-blocking read of decrypted application data.
 // Return values:
 // >0: that many plaintext bytes were copied to buf
-// 0: EOF (close_notify, or TCP EOF at a record boundary), close the connection
-// TLS_WANT_READ: no complete record is buffered yet, poll ifd, then call again
-// TLS_FATAL: protocol error, message already logged, close the connection
+// 0: EOF (TLS EOF close_notify, or network read EOF at a record boundary)
+// TLS_WANT_READ: no complete record is buffered yet: poll ifd, then call again
+// TLS_FATAL: protocol error or read error, message already logged, close the connection
 int tls_read(tls_state_t *tls, void *buf, unsigned len) FAST_FUNC;
 
-// Encrypt and send. All of buf is always consumed (queued as records).
+// Encrypt and send. All of buf is always consumed (written or queued as records).
+// Will try writing prior buffered data even if len == 0 - a-la tls_write_flush().
 // Return values:
 // TLS_OK: everything written to the socket
-// TLS_WANT_WRITE: everything queued, socket took only part of it,
-// poll ofd, then call tls_write_flush()
+// TLS_WANT_WRITE: everything buffered, socket took only part of it, got EAGAIN
 // TLS_FATAL: error, message already logged, close the connection
 int tls_write(tls_state_t *tls, const void *buf, unsigned len) FAST_FUNC;
 
-// Continue sending after tls_write() returned TLS_WANT_WRITE.
+// Try writing after tls_write() returned TLS_WANT_WRITE.
 // Return values:
-// TLS_OK: queue drained
-// TLS_WANT_WRITE: still pending, poll ofd, then call again
+// TLS_OK: buffered data fully written
+// TLS_WANT_WRITE: still EAGAIN, poll ofd, then call again
 // TLS_FATAL: error, message already logged, close the connection
 int tls_write_flush(tls_state_t *tls) FAST_FUNC;
 

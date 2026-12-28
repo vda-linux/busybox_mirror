@@ -967,47 +967,39 @@ static void tell_kernel_we_dont_need_this(void *addr, int len)
 #define tell_kernel_we_dont_need_this(addr, len) ((void)0)
 #endif
 
-/* Send the CGI response from xbuf[] (our head + the CGI's output,
- * one contiguous region - see XBUF_SIZE). If the drain completed a
- * chunk, counters restart for the next one.
- * Returns 1: all sent, 0: wait until the socket is writable, < 0: c is freed.
- */
+// Send the CGI response from xbuf[] (our head + the CGI's output,
+// one contiguous region - see XBUF_SIZE). If the drain completed a
+// chunk, counters restart for the next one.
+// Returns:
+// 1: all sent
+// 0: wait until the socket is writable
+// <0: c is freed
 static int cgi_send_to_net(http_conn_t *c)
 {
 	int n;
 
-	/* Send the contiguous response region, xbuf[xsent..xlen).
-	 * (For HEAD requests the read side simply never lets body
-	 * bytes into the region - it discards them as they arrive.
-	 * Nothing in this function needs to know about HEAD) */
+	// Send the contiguous response region, xbuf[xsent..xlen).
+	// (For HEAD requests the read side simply never lets body
+	// bytes into the region - it discards them as they arrive.
+	// Nothing in this function needs to know about HEAD)
+	n = c->xlen - c->xsent;
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	if (c->tls) {
 		int r;
-		r = tls_write_flush(c->tls);
+		// tls_write() performs tls_write_flush() even if called with zero size - need this effect here
+		// tls_write() consumes whole region at once (even if returns TLS_WANT_WRITE)
+		r = tls_write(c->tls, c->xbuf + c->xsent, n); // n == 0 is ok
 		if (r == TLS_FATAL)
 			goto abort;
-		if (r == TLS_OK) {
-			n = c->xlen - c->xsent;
-			if (n > 0) {
-				// tls_write() consumes the whole region at once
-				r = tls_write(c->tls, c->xbuf + c->xsent, n);
-				if (r == TLS_FATAL)
-					goto abort;
-				refresh_conn_close_deadline(c);
-				c->response_sent += c->xlen - c->xsent;
-				c->xsent = c->xlen;
-			}
-		}
+		refresh_conn_close_deadline(c);
+		c->response_sent += n;
+		// One chunk fully sent (head + block/body): restart counters
+		c->xsent = c->xlen = 0;
 		if (r == TLS_WANT_WRITE)
 			goto wait;
-		// One chunk fully flushed: restart counters (as below)
-		c->xsent = c->xlen = 0;
-		if (c->f21.read_fd < 0)
-			return 1; // CGI's stdout is closed (EOF was seen): response is complete
-		goto wait;
+		goto check_cgi_stdout;
 	}
 #endif
-	n = c->xlen - c->xsent;
 	if (n > 0) {
 		n = safe_write(c->f21.write_fd, c->xbuf + c->xsent, n);
 		if (n < 0) {
@@ -1018,22 +1010,21 @@ static int cgi_send_to_net(http_conn_t *c)
 		refresh_conn_close_deadline(c);
 		c->response_sent += n;
 		c->xsent += n;
-		if (c->xsent < c->xlen)
-			goto wait;
 	}
 	if (c->xsent == c->xlen) {
 		// One chunk fully sent (head + block/body): restart
-		// counters at the buffer's start for the next chunk.
+		// counters at the buffer's start for the next chunk
 		c->xsent = c->xlen = 0;
-		// The pages of [rdbuf's unread tail; all of xbuf] are dead,
-		// only [0..rdlen) may hold a pipelined request
 
+ IF_FEATURE_UHTTPD_HTTPS(check_cgi_stdout:)
+		// The pages of [rdbuf's unread tail; all of xbuf] are dead,
+		// only [0..rdlen) may hold a pipelined request.
 		// Sanity: check that [rdbuf][xbuf] is a contiguous region
 		BUILD_BUG_ON(offsetof(http_conn_t, xbuf) - offsetof(http_conn_t, rdbuf) != REQ_BUFSIZE);
 		tell_kernel_we_dont_need_this(c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen + XBUF_SIZE);
 
-		if (c->f21.read_fd < 0)
-			return 1; // CGI's stdout is closed (EOF was seen): response is complete
+		if (c->f21.read_fd < 0) // CGI's stdout is closed (EOF was seen)?
+			return 1; // yes - then response is complete
 	}
  wait:
 	// More CGI output may still come
@@ -3080,6 +3071,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 					if (*p != '/') // script names must start with '/'
 						bb_error_msg_and_die("-n PREFIX must start with '/'");
 					spec->l_prefix = p;
+//not safe against 2Gb+ long option. Probably not possible on Linux
 					spec->l_pfx_len = strlen(p);
 				} // else: -n LIMIT:[SEC] ->prefix is ""
 			} // else: -n LIMIT, ->t_sec=0, ->prefix=""
