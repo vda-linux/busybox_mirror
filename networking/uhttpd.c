@@ -1691,12 +1691,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	char *if_range = NULL;
 	char lastmod[HTTP_DATE_BUFSIZE];
 //TODO: maybe move these largish buffers to G, to reduce stack usage and generate smaller code
-	// "mtime_sec-mtime_nsec-size", each in hex, quoted
-	char etag[sizeof("\"--\"") + 2 * (sizeof(long long) * 2) + sizeof(long) * 2];
+	// "mtime_sec-size", each in hex, quoted
+	char etag[sizeof("\"-\"") + sizeof(long)*2 + sizeof(off_t)*2];
 	// Last-Modified + ETag + (Accept-Ranges or Content-Range) headers.
-	// Content-Range: 3 numbers, each has less than 3 digits per byte
+	// Content-Range: 3 off_t's, each has less than 3 digits per byte
 	char xhdr[sizeof("Last-Modified: \r\n" "ETag: \r\n") + sizeof(lastmod) + sizeof(etag)
-		+ sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
+		+ sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t)*3)];
 	// (Fits into xbuf[]'s head area together with other 301 headers)
 	char location[sizeof("Location: ") + 224];
 
@@ -1923,7 +1923,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	fd = open(url[1] ? url + 1 : ".", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 	if (fd < 0)
 		goto open_err;
-	fstat(fd, &st); // assume this can't fail
+	if (fstat(fd, &st) != 0)
+		goto close_fd_and_send_err;
 	mime = NULL;
 	if (S_ISDIR(st.st_mode)) {
 		llist_t *l;
@@ -1965,16 +1966,13 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 					status = ST_FORBIDDEN;
 				continue;
 			}
-			fstat(fd2, &st);
-			if (S_ISREG(st.st_mode))
+			if (fstat(fd2, &st) == 0 && S_ISREG(st.st_mode))
 				goto found_index_file;
 			close(fd2);
 		}
 		// No index file
-		if (option_mask32 & OPT_NO_DIRLIST) { // -D?
-			close(fd);
-			goto err;
-		}
+		if (option_mask32 & OPT_NO_DIRLIST) // -D?
+			goto close_fd_and_send_err;
 		// Generate a listing by a "private CGI"
 		cgi_started = dirlist_start(c, url, fd);
 		goto check_cgi_start;
@@ -1983,14 +1981,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		fd = fd2;
 		mime = get_mime_type(l->data);
 	}
-	if (!S_ISREG(st.st_mode)) {
-		close(fd);
-		status = ST_FORBIDDEN;
-		goto err;
-	}
+	if (!S_ISREG(st.st_mode))
+		goto close_fd_and_send_err;
 	if (!mime)
 		mime = get_mime_type(url);
 	c->f21.read_fd = fd; // 21 flow's source
+	// NB: from now on, ioloop_flow21_drop_read_fd(c) instead of close(fd)!
 	//c->file_ofs = 0; // already set to 0
 	c->file_end = st.st_size;
 //TODO: FEATURE_UHTTPD_FAST? More aggressive readahead: later sendfile() calls
@@ -2001,9 +1997,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	// ETag includes nanoseconds: a file changed twice within a second
 	// still gets a new ETag (nginx's "sec-size" ETag doesn't).
 	format_http_date(lastmod, DATEFMT, st.st_mtime);
-	sprintf(etag, "\"%llx-%lx-%llx\"",
-			(unsigned long long)st.st_mtime, (long)st.st_mtim.tv_nsec,
-			(unsigned long long)st.st_size);
+	sprintf(etag, "\"%lx-%"OFF_FMT"x\"", (unsigned long)st.st_mtime, st.st_size);
+//^^^ if you change this, check etag[] size calc!
 	xptr = xhdr + sprintf(xhdr,
 			// Last-Modified: mtime (also enables heuristic caching)
 			"Last-Modified: %s\r\n"
@@ -2041,13 +2036,16 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				last = st.st_size - 1;
 		}
 //can we optimize range parsing to store directly into c->file_ofs/end?
+		if (lseek(fd, first, SEEK_SET) < 0)
+			goto cant_range;
 		c->file_ofs = first;
 		c->file_end = last + 1;
 		// Content-Range: which part of the file this body is
-		sprintf(xptr, "Content-Range: bytes %"OFF_FMT"d-%"OFF_FMT"d/%"OFF_FMT"d\r\n",
+		sprintf(xptr, "Content-Range: bytes %"OFF_FMT"u-%"OFF_FMT"u/%"OFF_FMT"u\r\n",
 				first, last, st.st_size);
 		status = ST_PARTIAL_CONTENT;
 	} else {
+ cant_range:
 		// Accept-Ranges: "Range requests are supported"
 		strcpy(xptr, "Accept-Ranges: bytes\r\n");
 		status = ST_OK;
@@ -2060,10 +2058,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
  unsatisfiable:
 	ioloop_flow21_drop_read_fd(c); // closes fd
 	// Content-Range: for 416, the actual file size
-	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
+	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"u\r\n", st.st_size);
 	set_up_response_in_xbuf(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
 	return;
 
+ close_fd_and_send_err: // some operation on fd failed, need to close
+	close(fd);
  open_err:
 	status = (errno == EACCES) ? ST_FORBIDDEN : ST_NOT_FOUND;
 	goto err;
