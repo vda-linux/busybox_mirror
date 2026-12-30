@@ -68,7 +68,7 @@ printf 'GET /cgi-bin/slow.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
 # Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE-B.log >RESPONSE-B.cmp
-printf 'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED-503.cmp
+printf 'HTTP/1.1 503 \r\nConnection: close\r\n\r\n' >EXPECTED-503.cmp
 if ! cmp -s EXPECTED-503.cmp RESPONSE-B.cmp; then
 	echo "--- expected B (in-flight CGI, second conn):"; od -c EXPECTED-503.cmp
 	echo "--- got B:";                                od -c RESPONSE-B.cmp

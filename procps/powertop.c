@@ -501,7 +501,7 @@ static NOINLINE int process_timer_stats(void)
 #ifdef __i386__
 static void cpuid_eax_ecx_edx(unsigned *eax, unsigned *ebx, unsigned *ecx, unsigned *edx)
 {
-	asm ("cpuid"
+	asm("cpuid"
 		: "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
 		: "0" (*eax),             "2" (*ecx), "3" (*edx)
 	);

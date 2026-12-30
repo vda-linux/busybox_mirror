@@ -842,6 +842,12 @@ static NOINLINE void send_NAK(struct dhcp_packet *oldpacket)
 	struct dhcp_packet packet;
 
 	init_packet(&packet, oldpacket, DHCPNAK);
+// If 'giaddr' is set in the DHCPREQUEST message, the client is on a
+// different subnet.  The server MUST set the broadcast bit in the
+// DHCPNAK, so that the relay agent will broadcast the DHCPNAK to the
+// client.
+	if (oldpacket->gateway_nip)
+		packet.flags |= htons(BROADCAST_FLAG);
 
 	log1("sending %s", "NAK");
 	send_packet(&packet, /*force_bcast:*/ 1);

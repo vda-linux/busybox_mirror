@@ -74,9 +74,9 @@ grep -q "^ETag: $ETAG" RESPONSE.log || die "FAIL: no ETag in responses"
 # Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
-ok200='HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 11\r\n\r\n0123456789\n'
-not304='HTTP/1.1 304 Not Modified\r\n\r\n'
-part206='HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\nContent-Range: bytes 2-4/11\r\nContent-Length: 3\r\n'
+ok200='HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 11\r\n\r\n0123456789\n'
+not304='HTTP/1.1 304 \r\n\r\n'
+part206='HTTP/1.1 206 \r\nContent-Type: text/plain\r\nContent-Range: bytes 2-4/11\r\nContent-Length: 3\r\n'
 {
 printf "$not304"
 printf "$ok200"
