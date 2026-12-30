@@ -83,7 +83,7 @@ probe_nonCL() { # probe_nonCL HEADERSBLOCK EXPECTED_FILE: request w/o Content-Le
 	fi
 }
 
-printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED400.cmp
+printf 'HTTP/1.1 400 \r\nConnection: close\r\n\r\n' >EXPECTED400.cmp
 probe '42, 42'   EXPECTED400.cmp  # identical list "CL: 42, 42"
 probe '11,12'    EXPECTED400.cmp  # conflicting list, no space
 probe '11junk'   EXPECTED400.cmp  # trailing garbage

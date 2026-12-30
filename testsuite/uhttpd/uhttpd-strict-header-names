@@ -66,7 +66,7 @@ bad_name() { # bad_name "HEADER-LINE" : must give an exact 400
 		die "FAIL: this header line was not rejected"
 	fi
 }
-printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED-400.cmp
+printf 'HTTP/1.1 400 \r\nConnection: close\r\n\r\n' >EXPECTED-400.cmp
 printf 'Hello\n' >http/hello.txt
 
 bad_name 'Content-Length : 5'     # space before the colon

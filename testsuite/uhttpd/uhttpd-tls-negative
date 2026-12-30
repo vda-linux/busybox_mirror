@@ -1,0 +1,140 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UHTTPD_HTTPS CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_WGET CONFIG_FEATURE_WGET_HTTPS
+
+# Negative TLS tests: plain HTTP to a -s port (clean failure, no hang),
+# a TLS client to a plain -p port (no hang, short -T), missing/unreadable
+# cert (clean startup error), -s without -C/-K (usage error).
+set -e
+
+CERT="\
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC938kfZsnl/eFj
+a1exHDxAnckq7587fI+KRdnrbvrRn1Z7yfVz2xE2AndgnHDdGur8qX+Gda39Gq2Q
+DbGVsTKGQVsaLKKTf4D8mRfoM3nHRFl9izgMA+9gWStLLnLrDVD6tFZHGonpFuGl
+oWJk11ZmqxTMoaCRcrUObJ3fjaxwVIptp5PMtd4kAR9wbm6qpJGwYyfhluKuuWy4
+WIi+CyeYMiDE+TB7ggtjnKrsSAYD8zbv1mo74ACwBlwz8MDNCBRniVPf6FOXCMAq
+meyFr8HnoBRa1if81ABF82OSPFsukEHI+43t55z5KZ8tqDs/xOW+M4BUTLVYJxvf
+FkYBUuDfAgMBAAECggEADpsz/BPqrSQiHgVIain7YpcgvgpP7AIRgrgL4wYXCmAh
+BYXMOXzdLpPy/f4a2o9zCzu4wS21VDakqmO7SQIoGlbVvMY5PXJ+CDB4u9aV5CPY
+ZIV8qsP0uqsxXue0VGuiUp7j0jVy7Xjio9yt1ocQMPaxM2qtkPLLhdAKNwPNg5iD
+ByU5BONiq4auI/WSGaKBX3v86Tl1Zr6T3ieEJPg6GeGO9XRRDRMjzXU+vSyX77jN
+U/fYDWRvfAOQw3hjfalvGG9f+LPz9J0fRpa+/VBuDTDiXzfRv3tFJAPSpKJb9vV0
+CIDRIfdZai5GBmJmai4sLckA3wtG0LylIONUZl8iJQKBgQD+VmSPIEHXduCl6M/C
+FrQK9q3Odclbzy3lmiyXhl4h3sXeetOkZSlLswxbaEvQzPm2S3gkY10eHstcVAsL
+KZs0yp8kchAVu2OSflONjKtepCbQaa37nbxYDK0SP/2QwBh/Qx+2ICMUXVUqFJts
+6Uha46mx/8DNBsasaT3pR+Ng3QKBgQC/HYUsoXbq4Sg1wjugqO5eJ2WoXvZlrdv7
+DxIoL5vOCkeUX1utRs4argw5wtUG0AJPX4d6hDgyMMyrRpbTuNuOwTkTELh/O2Jc
+BeXcxgOiBQt0ICsLRiJDfXJcKifO9cV6EGpllqYFkrsiRSEtq6M+J6Lh9ClNflFV
+6sPOw0Ju6wKBgQCyol8yn4dfHCGgpan2Ohfuc1+T2Oq6TwN/dg/HxRosU9lJ757i
+oiKlBnaxZMmLN8xTmyIg/KEUXLCcgnLXPjvCkmXAJVTizqCa7Zslmh1q9YRFcVQ/
+m4QDm7ObU9J2blVGXRDSzDOXRA5i5eJcVmT5YVl4qZby6cV0pt5TEKjFCQKBgF0q
++fpI+J0GiMC0YLcww4u47xEGwl3NRPl+Xl6i3vSyBDUry5iMdPuCr8kU1x8MFqQ1
+MOmkPXUSXyR8NBkg/D/6qGVH+HlmLMwpv+ZBzhGVHgFNkU5csWVvaWnOzztQiyW3
+jPbbWzJKVtodE1CdZOZvEjPPALebhfE5kp1giSljAoGBAMElKxN8CSUOSYkV6/Lj
+umAx6dy/nHD5MdIgUy9E/wBdT0QZ6onKphhBCcsU9iGCoYKrfUaLBH2FBzBsmIbI
+WDE7BaLwm/B9LaZaK7me3XBVIZOYak/fEQ98UuOFExhtI7G+4X3Cd9LomrL9jWqX
+jJeUPOoHEJkDEDOx6ASqwbLu
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIDIjCCAgqgAwIBAgIUL0vwKeFriBfGl7/g9CUYqbaLhr8wDQYJKoZIhvcNAQEL
+BQAwMDEaMBgGA1UECgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2Fs
+aG9zdDAgFw0yNjEyMTkyMzU5MTRaGA8yMDU0MDUwNTIzNTkxNFowMDEaMBgGA1UE
+CgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL3fyR9myeX94WNrV7EcPECdySrvnzt8
+j4pF2etu+tGfVnvJ9XPbETYCd2CccN0a6vypf4Z1rf0arZANsZWxMoZBWxosopN/
+gPyZF+gzecdEWX2LOAwD72BZK0sucusNUPq0VkcaiekW4aWhYmTXVmarFMyhoJFy
+tQ5snd+NrHBUim2nk8y13iQBH3BubqqkkbBjJ+GW4q65bLhYiL4LJ5gyIMT5MHuC
+C2OcquxIBgPzNu/WajvgALAGXDPwwM0IFGeJU9/oU5cIwCqZ7IWvweegFFrWJ/zU
+AEXzY5I8Wy6QQcj7je3nnPkpny2oOz/E5b4zgFRMtVgnG98WRgFS4N8CAwEAAaMy
+MDAwHQYDVR0OBBYEFJLC+M4F+8b/1bKRdvArpE4lQJGDMA8GA1UdEwEB/wQFMAMB
+Af8wDQYJKoZIhvcNAQELBQADggEBADo8eV9SiIdNER4WL50IX3CeUbyTb8ViO9bM
+FyPkOm/f3yqSYI1OYxn7shke2KELqPaIyybPKJwWLy+i/d0GWbNJG9FlFC/t+0wP
+O/k/sLjAFzhCZqSjOw4XXzbt2hl4z1rLG2PRrWWWogqufo7vY3dFzzzu8x6VsFfP
+4a/i3BdgGOtdhWco8n1JI0cJNdQvFgcpx3RckdqTyUzjKawkKHPfOK0kU98Sewnw
+kVIaikH06euTrXkeWruGB1CltuYrOqQbOkWvfEek7Gqji9EZy1njuhGVc+tu5MMS
+b9/Vak8OpzvATnS6Umyi+APmDXNJBxcKK8hCb21nlnO+Mz/ePjs=
+-----END CERTIFICATE-----"
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+"$bb" wget --help >/dev/null || die "No wget applet"
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+ln -s -- "$bb" bin/nc
+ln -s -- "$bb" bin/wget
+export PATH="$PWD/bin:$PATH"
+
+mkdir http
+
+# 1) Missing -C: must die with a clean startup error
+#rm -f local:uhttpd_https.socket
+if uhttpd -f -h http -s local:uhttpd_https.socket >/dev/null 2>&1; then
+	die "FAIL: -s without -C/-K did not fail"
+fi
+
+# 2) Unreadable cert file: clean startup error
+rm -f local:uhttpd_https.socket
+if uhttpd -f -h http -s local:uhttpd_https.socket -C /nonexistent.pem >/dev/null 2>&1; then
+	die "FAIL: unreadable cert did not fail"
+fi
+uhttpd -f -h http -s local:uhttpd_https.socket -C /nonexistent.pem 2>&1 | grep -q . \
+	|| die "FAIL: no error message for unreadable cert"
+
+# 3) Not-a-PEM cert file: clean startup error
+echo "this is not a PEM file" >bad.pem
+rm -f local:uhttpd_https.socket
+if uhttpd -f -h http -s local:uhttpd_https.socket -C bad.pem >/dev/null 2>&1; then
+	die "FAIL: bad PEM did not fail"
+fi
+
+# 4) Plain HTTP to the -s port: no valid response, no hang
+echo "$CERT" >test.pem
+rm -f local:uhttpd_https.socket
+uhttpd -f -v -h http -T 5 -p local:uhttpd.socket \
+	-s local:uhttpd_https.socket -C test.pem >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.2
+printf 'Hello\n' >http/hello.txt
+OUT=`printf 'GET /hello.txt HTTP/1.0\r\n\r\n' | nc -w 10 local:uhttpd_https.socket` \
+	|| true # nc fails when the server closes the conn: expected
+# The server may send nothing (clean close) or a TLS alert, but it must
+# never answer with the plain HTTP response:
+if printf '%s' "$OUT" | grep -q 'Hello'; then
+	die "FAIL: plain HTTP request was served on the TLS port"
+fi
+# server must survive it: a proper TLS request still works
+wget -q -T5 https://local:uhttpd_https.socket/hello.txt \
+	|| die "server did not survive plain-HTTP-on-TLS-port"
+cmp hello.txt http/hello.txt || die "FAIL: no proper response after garbage"
+rm -f hello.txt
+
+# 5) TLS client to the plain -p port: no hang, server survives
+wget -q -T5 https://local:uhttpd.socket/hello.txt \
+	|| true # handshake fails, conn gets cleaned up by -T 5
+# server must survive it: a proper plain request still works
+wget -q -T5 http://local:uhttpd.socket/hello.txt \
+	|| die "server did not survive plain-HTTP-on-TLS-port"
+cmp hello.txt http/hello.txt || die "FAIL: no proper response after garbage"
+rm -f hello.txt
+
+echo "PASS: ${0##*/}"
+
+kill "$UHPID"
+wait
+trap - EXIT
+u=`pidof uhttpd` || true
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true

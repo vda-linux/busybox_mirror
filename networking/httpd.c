@@ -1898,7 +1898,7 @@ static NOINLINE void send_file_and_exit(const char *url, int what)
 	}
 #if ENABLE_FEATURE_HTTPD_ETAG
 	/* ETag is "hex(last_mod)-hex(file_size)" e.g. "5e132e20-417" */
-	sprintf(etag, "\"%llx-%llx\"", (unsigned long long)last_mod, (unsigned long long)file_size);
+	sprintf(etag, "\"%lx-%"OFF_FMT"x\"", (unsigned long)last_mod, file_size);
 
 	if (G.if_none_match) {
 		dbg("If-None-Match:'%s' file's ETag:'%s'\n", G.if_none_match, etag);

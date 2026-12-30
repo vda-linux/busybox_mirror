@@ -67,6 +67,7 @@ struct globals {
 	int flags;
 	uint32_t projid;
 	smallint recursive;
+	smallint exitcode;
 };
 
 static unsigned long get_flag(char c)
@@ -160,6 +161,7 @@ static void change_attributes(const char *name, struct globals *gp)
 
 	mode = lstat_mode(name);
 	if (mode == -1) {
+		gp->exitcode = 1;
 		bb_perror_msg("can't stat '%s'", name);
 		return;
 	}
@@ -182,8 +184,10 @@ static void change_attributes(const char *name, struct globals *gp)
 
 		if (gp->flags & OPT_SET_VER) {
 			r = ioctl(fd, EXT2_IOC_SETVERSION, &gp->version);
-			if (r != 0)
+			if (r != 0) {
+				gp->exitcode = 1;
 				bb_perror_msg("setting %s on %s", "version", name);
+			}
 		}
 
 		if (gp->flags & OPT_SET_PROJ) {
@@ -191,12 +195,15 @@ static void change_attributes(const char *name, struct globals *gp)
 			r = ioctl(fd, EXT2_IOC_FSGETXATTR, &fsxattr);
 			/* note: ^^^ may fail in 32-bit userspace on 64-bit kernel (seen on 4.12.0) */
 			if (r != 0) {
+				gp->exitcode = 1;
 				bb_perror_msg("getting %s on %s", "project ID", name);
 			} else {
 				fsxattr.fsx_projid = gp->projid;
 				r = ioctl(fd, EXT2_IOC_FSSETXATTR, &fsxattr);
-				if (r != 0)
+				if (r != 0) {
+					gp->exitcode = 1;
 					bb_perror_msg("setting %s on %s", "project ID", name);
+				}
 			}
 		}
 
@@ -205,6 +212,7 @@ static void change_attributes(const char *name, struct globals *gp)
 		} else {
 			r = ioctl(fd, EXT2_IOC_GETFLAGS, &fsflags);
 			if (r != 0) {
+				gp->exitcode = 1;
 				bb_perror_msg("getting %s on %s", "flags", name);
 				goto skip_setflags;
 			}
@@ -217,11 +225,14 @@ static void change_attributes(const char *name, struct globals *gp)
 				fsflags &= ~EXT2_DIRSYNC_FL;
 		}
 		r = ioctl(fd, EXT2_IOC_SETFLAGS, &fsflags);
-		if (r != 0)
+		if (r != 0) {
+			gp->exitcode = 1;
 			bb_perror_msg("setting %s on %s", "flags", name);
+		}
  skip_setflags:
 		close(fd);
-	}
+	} else
+		gp->exitcode = 1;
 
 	if (gp->recursive && S_ISDIR(mode))
 		iterate_on_dir(name, chattr_dir_proc, gp);
@@ -257,5 +268,5 @@ int chattr_main(int argc UNUSED_PARAM, char **argv)
 	/* now run chattr on all the files passed to us */
 	do change_attributes(*argv, &g); while (*++argv);
 
-	return EXIT_SUCCESS;
+	return g.exitcode;
 }

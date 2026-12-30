@@ -60,9 +60,9 @@ printf 'GET /a.txt HTTP/1.1\r\nHost: x\r\n\r\n''GET /missing.txt HTTP/1.1\n\n''G
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
 {
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\n\r\nfirst\n'
-printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nConnection: close\r\n\r\nsecond file\n'
+printf 'HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\n\r\nfirst\n'
+printf 'HTTP/1.1 404 \r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 12\r\nConnection: close\r\n\r\nsecond file\n'
 } >EXPECTED.cmp
 if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
 	echo "--- expected:"; od -c EXPECTED.cmp

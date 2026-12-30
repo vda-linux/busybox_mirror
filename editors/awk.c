@@ -894,7 +894,7 @@ static char *nextword(char **s)
  * *s will be advanced past NUL!
  * Make sure you always check NUL return before continuing.
  */
-static char nextchar(char **s)
+static int nextchar(char **s)
 {
 	char c;
  again:
@@ -907,16 +907,23 @@ static char nextchar(char **s)
 		 * s = "abc\"def"
 		 * we must treat \" as "
 		 */
-		if (c == '\\' && *s == pps) { /* unrecognized \z? */
-			c = *(*s); /* yes, fetch z */
-			if (c) { /* advance unless z = NUL */
-				(*s)++;
-				if (c == '\n') /* \<newline>? eat it */
-					goto again;
+		if (c == '\\') {
+			if (*s == pps) { /* unrecognized \z? */
+				c = *(*s); /* yes, fetch z */
+				if (c) { /* advance unless z = NUL */
+					(*s)++;
+					if (c == '\n') /* \<newline>? eat it */
+						goto again;
+				}
 			}
+		} else if (c == '\0') {
+			// \0, \000 or similar, decoded to NUL,
+			// make it possible to distinguish from end-of-string NUL
+			// awk 'BEGIN { s = "\0" }'
+			return 0x100;
 		}
 	}
-	return c;
+	return (unsigned char)c;
 }
 
 /* TODO: merge with strcpy_and_process_escape_sequences()?
@@ -1266,22 +1273,28 @@ static uint32_t next_token(uint32_t expected)
 			/* it's a string */
 			char *s = t_string = ++p;
 			while (*p != '"') {
-				char c, *pp;
+				char *pp;
+				int c;
 
-				/* Since we need to handle \<newline><NUL>
-				 * below, we can handle ordinary NUL there as well,
-				 * instead of here. Thus commented out.
-				 */
+				// Since we need to handle \<newline><NUL>
+				// below, we can handle ordinary NUL there as well,
+				// instead of here. Thus commented out.
 				if (/* *p == '\0' || */ *p == '\n')
 					syntax_error(EMSG_UNEXP_EOS);
 				pp = p;
-				c = *s++ = nextchar(&pp);
-				/* awk 'BEGIN { print "unterminated\
-				 * '
-				 * results in NUL here after nextchar() eats \<newline>
-				 */
-				if (c == '\0')
+				*s++ = c = nextchar(&pp);
+				// |awk 'BEGIN { print "unterminated\  |
+				// |'                                  |
+				// results in NUL here after nextchar() eats \<newline>
+				if (c == '\0') {
 					syntax_error(EMSG_UNEXP_EOS);
+				}
+				// awk 'BEGIN { s = "\0"; print length(s) }'
+				// On \0, nextchar() returns 0x100, not NUL. Thus we do _not_
+				// trigger the above, we store NUL into string.
+				// This is still not correct (the example should print 1,
+				// we print 0) since our strings are ASCIIZ.
+				// But we do not abort entire script.
 				p = pp;
 			}
 			p++;

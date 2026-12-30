@@ -48,17 +48,17 @@ test -S uhttpd.socket || die "No uhttpd.socket??"
 # collected (xbuf's CGI area, no memmove-ing), and the conn closes
 # (no Content-Length of ours to keep it persistent).
 # Assert byte-exact passthrough: what the CGI printed is what we got.
-cat >http/cgi-bin/nph.cgi <<'EOF'
+EXACT_TEXT=`printf 'HTTP/1.0 200 OK\r\nServer: nph-test\r\nContent-Length: 3\r\n\r\nabc'`
+cat >http/cgi-bin/nph.cgi <<EOF
 #!/bin/sh
-printf 'HTTP/1.0 200 OK\r\nServer: nph-test\r\nContent-Length: 3\r\n\r\n'
-printf 'abc'
+printf '%s' "$EXACT_TEXT"
 EOF
 chmod +x http/cgi-bin/nph.cgi
 
 printf 'GET /cgi-bin/nph.cgi HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n' \
 	| nc local:uhttpd.socket >RESPONSE.log || true
 
-printf 'HTTP/1.0 200 OK\r\nServer: nph-test\r\nContent-Length: 3\r\n\r\nabc' >EXPECTED.cmp
+printf '%s' "$EXACT_TEXT" >EXPECTED.cmp
 if ! cmp -s EXPECTED.cmp RESPONSE.log; then
 	echo "--- expected:"; od -c EXPECTED.cmp
 	echo "--- got:";      od -c RESPONSE.log
