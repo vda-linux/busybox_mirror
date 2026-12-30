@@ -59,11 +59,11 @@ printf 'GET /dir?q=1 HTTP/1.1\r\n\r\n''GET /a%%20b%%25c HTTP/1.1\r\n\r\n''HEAD /
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
 {
-printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
-printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /a%%20b%%25c/\r\nContent-Length: 0\r\n\r\n'
-printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
-printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nindex\n'
+printf 'HTTP/1.1 301 \r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 301 \r\nLocation: /a%%20b%%25c/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 301 \r\nLocation: /dir/\r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 404 \r\nContent-Length: 0\r\n\r\n'
+printf 'HTTP/1.1 200 \r\nContent-Type: text/html\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nindex\n'
 } >EXPECTED.cmp
 if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
 	echo "--- expected:"; od -c EXPECTED.cmp

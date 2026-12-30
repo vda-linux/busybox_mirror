@@ -1,0 +1,109 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UHTTPD_HTTPS
+
+# HTTPS serving end-to-end: handshake + GET + response + clean close,
+# with interop against system curl.
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+CERT="\
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC938kfZsnl/eFj
+a1exHDxAnckq7587fI+KRdnrbvrRn1Z7yfVz2xE2AndgnHDdGur8qX+Gda39Gq2Q
+DbGVsTKGQVsaLKKTf4D8mRfoM3nHRFl9izgMA+9gWStLLnLrDVD6tFZHGonpFuGl
+oWJk11ZmqxTMoaCRcrUObJ3fjaxwVIptp5PMtd4kAR9wbm6qpJGwYyfhluKuuWy4
+WIi+CyeYMiDE+TB7ggtjnKrsSAYD8zbv1mo74ACwBlwz8MDNCBRniVPf6FOXCMAq
+meyFr8HnoBRa1if81ABF82OSPFsukEHI+43t55z5KZ8tqDs/xOW+M4BUTLVYJxvf
+FkYBUuDfAgMBAAECggEADpsz/BPqrSQiHgVIain7YpcgvgpP7AIRgrgL4wYXCmAh
+BYXMOXzdLpPy/f4a2o9zCzu4wS21VDakqmO7SQIoGlbVvMY5PXJ+CDB4u9aV5CPY
+ZIV8qsP0uqsxXue0VGuiUp7j0jVy7Xjio9yt1ocQMPaxM2qtkPLLhdAKNwPNg5iD
+ByU5BONiq4auI/WSGaKBX3v86Tl1Zr6T3ieEJPg6GeGO9XRRDRMjzXU+vSyX77jN
+U/fYDWRvfAOQw3hjfalvGG9f+LPz9J0fRpa+/VBuDTDiXzfRv3tFJAPSpKJb9vV0
+CIDRIfdZai5GBmJmai4sLckA3wtG0LylIONUZl8iJQKBgQD+VmSPIEHXduCl6M/C
+FrQK9q3Odclbzy3lmiyXhl4h3sXeetOkZSlLswxbaEvQzPm2S3gkY10eHstcVAsL
+KZs0yp8kchAVu2OSflONjKtepCbQaa37nbxYDK0SP/2QwBh/Qx+2ICMUXVUqFJts
+6Uha46mx/8DNBsasaT3pR+Ng3QKBgQC/HYUsoXbq4Sg1wjugqO5eJ2WoXvZlrdv7
+DxIoL5vOCkeUX1utRs4argw5wtUG0AJPX4d6hDgyMMyrRpbTuNuOwTkTELh/O2Jc
+BeXcxgOiBQt0ICsLRiJDfXJcKifO9cV6EGpllqYFkrsiRSEtq6M+J6Lh9ClNflFV
+6sPOw0Ju6wKBgQCyol8yn4dfHCGgpan2Ohfuc1+T2Oq6TwN/dg/HxRosU9lJ757i
+oiKlBnaxZMmLN8xTmyIg/KEUXLCcgnLXPjvCkmXAJVTizqCa7Zslmh1q9YRFcVQ/
+m4QDm7ObU9J2blVGXRDSzDOXRA5i5eJcVmT5YVl4qZby6cV0pt5TEKjFCQKBgF0q
++fpI+J0GiMC0YLcww4u47xEGwl3NRPl+Xl6i3vSyBDUry5iMdPuCr8kU1x8MFqQ1
+MOmkPXUSXyR8NBkg/D/6qGVH+HlmLMwpv+ZBzhGVHgFNkU5csWVvaWnOzztQiyW3
+jPbbWzJKVtodE1CdZOZvEjPPALebhfE5kp1giSljAoGBAMElKxN8CSUOSYkV6/Lj
+umAx6dy/nHD5MdIgUy9E/wBdT0QZ6onKphhBCcsU9iGCoYKrfUaLBH2FBzBsmIbI
+WDE7BaLwm/B9LaZaK7me3XBVIZOYak/fEQ98UuOFExhtI7G+4X3Cd9LomrL9jWqX
+jJeUPOoHEJkDEDOx6ASqwbLu
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIDIjCCAgqgAwIBAgIUL0vwKeFriBfGl7/g9CUYqbaLhr8wDQYJKoZIhvcNAQEL
+BQAwMDEaMBgGA1UECgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2Fs
+aG9zdDAgFw0yNjEyMTkyMzU5MTRaGA8yMDU0MDUwNTIzNTkxNFowMDEaMBgGA1UE
+CgwRQnVzeUJveCBUZXN0c3VpdGUxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBAL3fyR9myeX94WNrV7EcPECdySrvnzt8
+j4pF2etu+tGfVnvJ9XPbETYCd2CccN0a6vypf4Z1rf0arZANsZWxMoZBWxosopN/
+gPyZF+gzecdEWX2LOAwD72BZK0sucusNUPq0VkcaiekW4aWhYmTXVmarFMyhoJFy
+tQ5snd+NrHBUim2nk8y13iQBH3BubqqkkbBjJ+GW4q65bLhYiL4LJ5gyIMT5MHuC
+C2OcquxIBgPzNu/WajvgALAGXDPwwM0IFGeJU9/oU5cIwCqZ7IWvweegFFrWJ/zU
+AEXzY5I8Wy6QQcj7je3nnPkpny2oOz/E5b4zgFRMtVgnG98WRgFS4N8CAwEAAaMy
+MDAwHQYDVR0OBBYEFJLC+M4F+8b/1bKRdvArpE4lQJGDMA8GA1UdEwEB/wQFMAMB
+Af8wDQYJKoZIhvcNAQELBQADggEBADo8eV9SiIdNER4WL50IX3CeUbyTb8ViO9bM
+FyPkOm/f3yqSYI1OYxn7shke2KELqPaIyybPKJwWLy+i/d0GWbNJG9FlFC/t+0wP
+O/k/sLjAFzhCZqSjOw4XXzbt2hl4z1rLG2PRrWWWogqufo7vY3dFzzzu8x6VsFfP
+4a/i3BdgGOtdhWco8n1JI0cJNdQvFgcpx3RckdqTyUzjKawkKHPfOK0kU98Sewnw
+kVIaikH06euTrXkeWruGB1CltuYrOqQbOkWvfEek7Gqji9EZy1njuhGVc+tu5MMS
+b9/Vak8OpzvATnS6Umyi+APmDXNJBxcKK8hCb21nlnO+Mz/ePjs=
+-----END CERTIFICATE-----"
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+command -v curl >/dev/null || die "curl binary needed for TLS interop tests"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+export PATH="$PWD/bin:$PATH"
+
+# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
+PORT=$((15000 + $$ % 5000))
+
+# Startup
+mkdir http
+echo "$CERT" >test.pem
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h http -T 10 -p 127.0.0.1:$((PORT+1)) \
+	-s 127.0.0.1:$PORT -C test.pem >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null' EXIT
+sleep 0.2
+
+# Tests
+printf 'Hello\n' >http/hello.txt
+curl -sk https://127.0.0.1:$PORT/hello.txt >RESPONSE.log \
+	|| die "curl GET failed"
+cmp -s http/hello.txt RESPONSE.log || die "FAIL: curl response differs"
+
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true

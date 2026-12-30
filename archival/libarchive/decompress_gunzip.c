@@ -51,7 +51,7 @@ static void ALWAYS_INLINE byte_copy_with_overlap(unsigned char *buf, unsigned to
 	unsigned char *esi = buf + from;
 	unsigned char *edi = buf + to;
 	unsigned ecx = count;
-	asm volatile (
+	asm volatile(
 "\n""		cmp     $4, %%ecx"
 "\n""		jb	2f"
 "\n""		cmp     %%esi, %%edi"
@@ -81,7 +81,7 @@ static void ALWAYS_INLINE byte_copy_with_overlap(unsigned char *buf, unsigned to
 	unsigned char *rsi = buf + from;
 	unsigned char *rdi = buf + to;
 	unsigned ecx = count;
-	asm volatile (
+	asm volatile(
 "\n""		cmp     $8, %%ecx"
 "\n""		jb	2f"
 "\n""		cmp     %%rsi, %%rdi"

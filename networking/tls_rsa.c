@@ -233,7 +233,7 @@ int32 FAST_FUNC psRsaEncryptPub(psPool_t *pool, psRsaKey_t *key,
 	return size;
 }
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 
 #define psRsaEncryptPriv(pool, key, in, inlen, out, outlen, data) \
         psRsaEncryptPriv(      key, in, inlen, out, outlen)

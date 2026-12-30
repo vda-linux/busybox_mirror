@@ -15,7 +15,7 @@
 static ALWAYS_INLINE void* not_const_pp(const void *p)
 {
 	void *pp;
-	asm volatile (
+	asm volatile(
 		"# forget that p points to const"
 		: /*outputs*/ "=r" (pp)
 		: /*inputs*/ "0" (p)

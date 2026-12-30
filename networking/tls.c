@@ -318,7 +318,7 @@ enum {
 	ENCRYPTION_AESGCM      = 1 << 5, // else AES-SHA (or NULL-SHA if ALLOW_RSA_NULL_SHA256=1)
 };
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 /* Note: return value matches KEY_RSA (0) / KEY_ECDSA (1) enum values */
 static int is_cipher_ECDSA(const uint8_t *cipherid)
 {
@@ -407,15 +407,9 @@ struct tls_handshake_data {
 	//unsigned saved_client_hello_size;
 	//uint8_t saved_client_hello[1];
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 	smallint reneg_info_requested;
-	/* Server certificate and key data */
-	char *keys[2];
-	char *certs[2];
-	unsigned keysize[2];
-	unsigned certsize[2];
 	int key_type_chosen;
-	psRsaKey_t rsa_priv_key;
 
 	/* For ECDHE: server's ephemeral EC private key */
 	uint8_t ecc_priv_key32[32];
@@ -431,7 +425,7 @@ static unsigned get24be(const uint8_t *p)
 	return 0x100*(0x100*p[0] + p[1]) + p[2];
 }
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 static int is_minor_version_valid(tls_state_t *tls, uint8_t minor_ver)
 {
 	if (tls->expecting_first_packet == 1) {
@@ -611,7 +605,56 @@ static void prf_hmac_sha256(/*tls_state_t *tls,*/
 #undef SEED
 }
 
-static void bad_record_die(tls_state_t *tls, const char *expected, int len)
+#if TLS_ASYNC
+// Error containment: every TLS "can't continue" site prints a message
+// and longjmps to tls->err_jmp
+static void tls_longjmp(bb_jmp *err) NORETURN;
+static void tls_longjmp(bb_jmp *err)
+{
+	longjmp(err->jmp, 1);
+}
+#define ERRJMP_PARAM bb_jmp *err,
+#define TLS_ERRJMP   &tls->err,
+#define ERRJMP       err,
+#define der_die()    tls_longjmp(err)
+#define der_simple_error_msg_and_die(...) do { \
+	bb_simple_error_msg(__VA_ARGS__); \
+	tls_longjmp(err); \
+} while (0)
+#define der_error_msg_and_die(...) do { \
+	bb_error_msg(__VA_ARGS__); \
+	tls_longjmp(err); \
+} while (0)
+#define tls_die() tls_longjmp(&tls->err)
+#define tls_error_msg_and_die(...) do { \
+	bb_error_msg(__VA_ARGS__); \
+	tls_longjmp(&tls->err); \
+} while (0)
+#define tls_simple_error_msg_and_die(...) do { \
+	bb_simple_error_msg(__VA_ARGS__); \
+	tls_longjmp(&tls->err); \
+} while (0)
+#define tls_simple_perror_msg_and_die(...) do { \
+	bb_simple_perror_msg(__VA_ARGS__); \
+	tls_longjmp(&tls->err); \
+} while (0)
+
+#else
+
+#define ERRJMP_PARAM /* nothing */
+#define TLS_ERRJMP   /* nothing */
+#define ERRJMP       /* nothing */
+#define der_die() xfunc_die()
+#define der_simple_error_msg_and_die(...)  bb_simple_error_msg_and_die(__VA_ARGS__)
+#define der_error_msg_and_die(...)         bb_error_msg_and_die(__VA_ARGS__)
+#define tls_die() xfunc_die()
+#define tls_error_msg_and_die(...)         bb_error_msg_and_die(__VA_ARGS__)
+#define tls_simple_error_msg_and_die(...)  bb_simple_error_msg_and_die(__VA_ARGS__)
+#define tls_simple_perror_msg_and_die(...) bb_simple_perror_msg_and_die(__VA_ARGS__)
+
+#endif
+
+static NORETURN void bad_record_die(tls_state_t *tls, const char *expected, int len)
 {
 	bb_error_msg("got bad TLS record (len:%d) while expecting %s", len, expected);
 	if (len > 0) {
@@ -624,20 +667,13 @@ static void bad_record_die(tls_state_t *tls, const char *expected, int len)
 		} while (len != 0);
 		fputc('\n', stderr);
 	}
-	xfunc_die();
+	tls_die();
 }
-
-static void tls_error_die(tls_state_t *tls, int line)
-{
-	dump_tls_record(tls->inbuf, tls->ofs_to_buffered + tls->buffered_size);
-	bb_error_msg_and_die("tls error at line %d cipher:%04x", line, tls->cipher_id);
-}
-#define tls_error_die(tls) tls_error_die(tls, __LINE__)
 
 #if 0 //UNUSED
 static void tls_free_inbuf(tls_state_t *tls)
 {
-	if (tls->buffered_size == 0) {
+	if (tls->inbuf_buffered == 0) {
 		free(tls->inbuf);
 		tls->inbuf_size = 0;
 		tls->inbuf = NULL;
@@ -671,6 +707,98 @@ static void *tls_get_zeroed_outbuf(tls_state_t *tls, int len)
 	return record;
 }
 
+#if TLS_SERVER
+// ==== Pending output queue ====
+// Post-encryption, writers no longer write() to the socket themselves:
+// they append finished records to out_queue.
+// For blocking users (async == 0), we xwrite.
+// Event-driven users flush at their own pace:
+// tls_handshake_server_step() flushes once per invocation,
+// tls_write() flushes after queuing what it was given.
+// Queue growth is bounded by what callers feed it per event
+// (a handshake flight is a few KB; tls_write() feeds chunks of
+// TLS_MAX_OUTBUF and flushes).
+
+// Flush the output queue. Returns:
+// TLS_OK: all written
+// TLS_WANT_WRITE: ofd would block, call again when writable.
+// Write errors print "write error" and longjmp
+// (the socket is dead, caller expected to clean up and be done with it).
+static int flush_twrite(tls_state_t *tls)
+{
+	int ofs = 0;
+	int n;
+	while ((n = tls->out_queue_buffered - ofs) > 0) {
+		int count = safe_write(tls->ofd, tls->out_queue + ofs, n);
+		if (count < 0) {
+			if (errno == EAGAIN) {
+				memmove(tls->out_queue, tls->out_queue + ofs, n);
+				tls->out_queue_buffered = n;
+				return TLS_WANT_WRITE;
+			}
+			// Dies / in async mode, longjmps (TLS_FATAL)
+			tls_simple_perror_msg_and_die("write error");
+		}
+		ofs += count;
+	}
+	tls->out_queue_buffered = n; // 0
+	return n; // 0 = TLS_OK
+}
+
+static void twrite(tls_state_t *tls, const void *data, unsigned len)
+{
+	unsigned needed;
+	int can_write;
+
+	if (!tls->async) {
+		xwrite(tls->ofd, data, len);
+		return;
+	}
+
+	can_write = 1;
+ again:
+	needed = tls->out_queue_buffered + len;
+	if (needed > (unsigned)tls->out_queue_size) {
+		// New data doesn't fit at the end of the queue
+		if (can_write) {
+			int count;
+			if (tls->out_queue_buffered != 0) {
+				// There is buffered data: try writing that first, then retry
+				can_write = (flush_twrite(tls) == TLS_OK);
+				goto again;
+			}
+			// No previously buffered data; try writing _this_ data
+			count = safe_write(tls->ofd, data, len);
+			if (count < 0) {
+				if (errno != EAGAIN)
+					tls_simple_perror_msg_and_die("write error");
+				can_write = 0;
+				count = 0;
+			}
+			len -= count;
+			if (len == 0)
+				return;
+			data = (const char*)data + count;
+			goto again;
+		}
+		// Writing it out did not work, buffer it:
+		tls->out_queue_size = needed + 1024;
+		//^^^ "+ slack" is an optimization:
+		// avoids twrite(1), twrite(2), twrite(3)... reallocing lots of times
+		// (not tested to actually be useful)
+		tls->out_queue = xrealloc(tls->out_queue, tls->out_queue_size);
+	} // else: buffer has space, save in buffer
+	memcpy(tls->out_queue + tls->out_queue_buffered, data, len);
+	tls->out_queue_buffered += len;
+}
+#else
+static ALWAYS_INLINE void twrite(tls_state_t *tls, const void *data, unsigned len)
+{
+	xwrite(tls->ofd, data, len);
+}
+#endif
+
+
 /* Calculate the HMAC over the list of blocks */
 #if !ENABLE_FEATURE_TLS_SHA1
 #define hmac_blocks(tls,out,key,key_size,...) \
@@ -694,7 +822,7 @@ static unsigned hmac_blocks(tls_state_t *tls, uint8_t *out, uint8_t *key, unsign
 	return hmac_end(&ctx, out);
 }
 
-static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, unsigned type)
 {
 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
 	struct record_hdr *xhdr;
@@ -766,7 +894,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
 		xhdr->len16_hi = size >> 8;
 		xhdr->len16_lo = size; // & 0xff implicit
 		dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-		xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+		twrite(tls, xhdr, RECHDR_LEN + size);
 		dbg("wrote %u bytes (NULL crypt, SHA256 hash)", size);
 		return;
 	}
@@ -847,7 +975,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
 	xhdr->len16_hi = size >> 8;
 	xhdr->len16_lo = size; // & 0xff implicit
 	dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-	xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+	twrite(tls, xhdr, RECHDR_LEN + size);
 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
 }
 
@@ -861,7 +989,7 @@ static void xwrite_encrypted_and_hmac_signed(tls_state_t *tls, unsigned size, un
  * sent: 17 03 03 00 34|00 00 00 00 00 00 00 01|f7 8a b2 8f 78 0e f6 d5 76 17 2e b5 6d 46 59 56 8b 46 9f 0b d9 2c 35 28 13 66 19 be|c2 86 ce 4a 50 4a d0 aa 50 b3 76 5c 49 2a 3f 33
  * .............................................^^ buf points here
  */
-static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned type)
 {
 #define COUNTER(v) (*(uint32_t*)(v + 12))
 
@@ -876,7 +1004,7 @@ static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	uint64_t t64;
 
 	buf = tls->outbuf + OUTBUF_PFX; /* see above for the byte it points to */
-	dump_hex("xwrite_encrypted_aesgcm plaintext:%s", buf, size);
+	dump_hex("twrite_encrypted_aesgcm plaintext:%s", buf, size);
 
 	xhdr = (void*)(buf - 8 - RECHDR_LEN);
 	xhdr->type = type; /* do it here so that "type" param no longer used */
@@ -932,21 +1060,21 @@ static void xwrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	xhdr->len16_lo = size; // & 0xff implicit
 	size += RECHDR_LEN;
 	dump_raw_out(">> %s", xhdr, size);
-	xwrite(tls->ofd, xhdr, size);
+	twrite(tls, xhdr, size);
 	dbg("wrote %u bytes", size);
 #undef COUNTER
 }
 
-static void xwrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
+static void twrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
 {
 	if (!(tls->flags & ENCRYPTION_AESGCM)) {
-		xwrite_encrypted_and_hmac_signed(tls, size, type);
+		twrite_encrypted_and_hmac_signed(tls, size, type);
 		return;
 	}
-	xwrite_encrypted_aesgcm(tls, size, type);
+	twrite_encrypted_aesgcm(tls, size, type);
 }
 
-static void xwrite_handshake_record(tls_state_t *tls, unsigned size)
+static void twrite_handshake_record(tls_state_t *tls, unsigned size)
 {
 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
 	struct record_hdr *xhdr = (void*)(buf - RECHDR_LEN);
@@ -957,14 +1085,14 @@ static void xwrite_handshake_record(tls_state_t *tls, unsigned size)
 	xhdr->len16_hi = size >> 8;
 	xhdr->len16_lo = size; // & 0xff implicit
 	dump_raw_out(">> %s", xhdr, RECHDR_LEN + size);
-	xwrite(tls->ofd, xhdr, RECHDR_LEN + size);
+	twrite(tls, xhdr, RECHDR_LEN + size);
 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
 }
 
-static void xwrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
+static void twrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
 {
 	uint8_t *buf;
-	xwrite_handshake_record(tls, size);
+	twrite_handshake_record(tls, size);
 	/* Handshake hash does not include record headers */
 	buf = tls->outbuf + OUTBUF_PFX;
 	hash_handshake(tls, ">> hash:%s", buf, size);
@@ -972,13 +1100,13 @@ static void xwrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
 
 static int tls_has_buffered_record(tls_state_t *tls)
 {
-	int buffered = tls->buffered_size;
+	int buffered = tls->inbuf_buffered;
 	struct record_hdr *xhdr;
 	int rec_size;
 
 	if (buffered < RECHDR_LEN)
 		return 0;
-	xhdr = (void*)(tls->inbuf + tls->ofs_to_buffered);
+	xhdr = (void*)(tls->inbuf + tls->inbuf_ofs_to_buffered);
 	rec_size = RECHDR_LEN + (0x100 * xhdr->len16_hi + xhdr->len16_lo);
 	if (buffered < rec_size)
 		return 0;
@@ -1077,82 +1205,65 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 #undef COUNTER
 }
 
-static int tls_xread_record(tls_state_t *tls, const char *expected)
+// Process what is buffered in inbuf[]: validate/decrypt ONE record.
+// Never reads the socket.
+// The record being consumed lives at inbuf[0..inbuf_ofs_to_buffered),
+// leftover records beyond it.
+// Returns:
+// >=0: payload size, payload at inbuf+RECHDR_LEN (alerts were skipped)
+// TLS_EOF: clean TLS EOF (close_notify, or a record of undefined alert level)
+// TLS_WANT_READ: no full record is buffered yet (partial bytes are at
+// inbuf[0..inbuf_buffered), inbuf_ofs_to_buffered is 0)
+// Dies (longjmps) on malformed/undecryptable records.
+static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 {
 	struct record_hdr *xhdr;
 	int sz;
 	int total;
 	int target;
-
  again:
-	dbg("ofs_to_buffered:%u buffered_size:%u", tls->ofs_to_buffered, tls->buffered_size);
-	total = tls->buffered_size;
-	if (total != 0) {
-		memmove(tls->inbuf, tls->inbuf + tls->ofs_to_buffered, total);
-		//dbg("<< remaining at %d [%d] ", tls->ofs_to_buffered, total);
-		//dump_raw_in("<< %s", tls->inbuf, total);
+	dbg("inbuf_ofs_to_buffered:%u inbuf_buffered:%u", tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
+	if (tls->inbuf_ofs_to_buffered != 0) {
+		/* Compaction: the previous record was consumed,
+		 * move leftover (the next record, maybe partial) to the front */
+		if (tls->inbuf_buffered != 0)
+			memmove(tls->inbuf, tls->inbuf + tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
+		tls->inbuf_ofs_to_buffered = 0;
+		tls->clear_ofs = tls->clear_end = 0; /* it pointed into the old record */
 	}
-	errno = 0;
+	total = tls->inbuf_buffered;
 	target = MAX_INBUF;
-	for (;;) {
-		int rem;
+	if (total >= RECHDR_LEN) {
+		xhdr = (void*)tls->inbuf;
+		target = RECHDR_LEN + (0x100 * xhdr->len16_hi + xhdr->len16_lo);
 
-		if (total >= RECHDR_LEN && target == MAX_INBUF) {
-			xhdr = (void*)tls->inbuf;
-			target = RECHDR_LEN + (0x100 * xhdr->len16_hi + xhdr->len16_lo);
-
-			if (target > MAX_INBUF /* malformed input (too long) */
-			 || xhdr->proto_maj != TLS_MAJ
-			 || !is_minor_version_valid(tls, xhdr->proto_min)
-			) {
-				sz = total < target ? total : target;
-				bad_record_die(tls, expected, sz);
-			}
-			dbg("xhdr type:%d ver:%d.%d len:%d",
-				xhdr->type, xhdr->proto_maj, xhdr->proto_min,
-				0x100 * xhdr->len16_hi + xhdr->len16_lo
-			);
+		if (target > MAX_INBUF /* malformed input (too long) */
+		 || xhdr->proto_maj != TLS_MAJ
+		 || !is_minor_version_valid(tls, xhdr->proto_min)
+		) {
+			sz = total < target ? total : target;
+			bad_record_die(tls, expected, sz);
 		}
-		/* if total >= target, we have a full packet (and possibly more)... */
-		if (total - target >= 0)
-			break;
-		/* input buffer is grown only as needed */
-		rem = tls->inbuf_size - total;
-		if (rem == 0) {
-			tls->inbuf_size += MAX_INBUF / 8;
-			if (tls->inbuf_size > MAX_INBUF)
-				tls->inbuf_size = MAX_INBUF;
-			dbg("inbuf_size:%d", tls->inbuf_size);
-			rem = tls->inbuf_size - total;
-			tls->inbuf = xrealloc(tls->inbuf, tls->inbuf_size);
-		}
-		sz = safe_read(tls->ifd, tls->inbuf + total, rem);
-		if (sz <= 0) {
-			if (sz == 0 && total == 0) {
-				/* "Abrupt" EOF, no TLS shutdown (seen from kernel.org) */
-				dbg("EOF (without TLS shutdown) from peer");
-				tls->buffered_size = 0;
-				goto end;
-			}
-			/* Used to say "wget: short read, have only 186" here. More informative: */
-			if (total < RECHDR_LEN)
-				bb_perror_msg_and_die("%s header: got %d bytes", "truncated TLS record", total);
-			bb_perror_msg_and_die("%s: expected %d, got %d bytes", "truncated TLS record", target, total);
-		}
-		dump_raw_in("<< %s", tls->inbuf + total, sz);
-		total += sz;
+		dbg("xhdr type:%d ver:%d.%d len:%d",
+			xhdr->type, xhdr->proto_maj, xhdr->proto_min,
+			0x100 * xhdr->len16_hi + xhdr->len16_lo
+		);
 	}
-	tls->buffered_size = total - target;
-	tls->ofs_to_buffered = target;
-	//dbg("<< stashing at %d [%d] ", tls->ofs_to_buffered, tls->buffered_size);
-	//dump_hex("<< %s", tls->inbuf + tls->ofs_to_buffered, tls->buffered_size);
+	/* if total >= target, we have a full record (and possibly more)... */
+	if (total - target < 0)
+		return TLS_WANT_READ;
+
+	tls->inbuf_buffered = total - target;
+	tls->inbuf_ofs_to_buffered = target;
+	//dbg("<< stashing at %d [%d] ", tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
+	//dump_hex("<< %s", tls->inbuf + tls->inbuf_ofs_to_buffered, tls->inbuf_buffered);
 
 	sz = target - RECHDR_LEN;
 
 	/* Needs to be decrypted? */
 	if (tls->min_encrypted_len_on_read != 0) {
 		if (sz < (int)tls->min_encrypted_len_on_read)
-			bb_error_msg_and_die("bad encrypted len:%u", sz);
+			tls_error_msg_and_die("bad encrypted len:%u", sz);
 
 		if (tls->flags & ENCRYPTION_AESGCM) {
 			/* AESGCM */
@@ -1168,7 +1279,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 			int padding_len;
 
 			if (sz & (AES_BLOCK_SIZE-1))
-				bb_error_msg_and_die("bad encrypted len:%u", sz);
+				tls_error_msg_and_die("bad encrypted len:%u", sz);
 
 			/* Decrypt content+MAC+padding, moving it over IV in the process */
 			sz -= AES_BLOCK_SIZE; /* we will overwrite IV now */
@@ -1189,16 +1300,17 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 		}
 	}
 	if (sz < 0)
-		bb_simple_error_msg_and_die("encrypted data too short");
+		tls_simple_error_msg_and_die("encrypted data too short");
 
 	//dump_hex("<< %s", tls->inbuf, RECHDR_LEN + sz);
 
 	xhdr = (void*)tls->inbuf;
 	if (xhdr->type == RECORD_TYPE_ALERT && sz >= 2) {
+//TODO: die if sz < 2?
 		uint8_t *p = tls->inbuf + RECHDR_LEN;
 		dbg("ALERT size:%d level:%d description:%d", sz, p[0], p[1]);
 		if (p[0] == 2) { /* fatal */
-			bb_error_msg_and_die("TLS %s from peer (alert code %d): %s",
+			tls_error_msg_and_die("TLS %s from peer (alert code %d): %s",
 				"error",
 				p[1], alert_text(p[1])
 			);
@@ -1206,8 +1318,7 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 		if (p[0] == 1) { /* warning */
 			if (p[1] == 0) { /* "close_notify" warning: it's EOF */
 				dbg("EOF (TLS encoded) from peer");
-				sz = 0;
-				goto end;
+				return TLS_EOF;
 			}
 //This possibly needs to be cached and shown only if
 //a fatal alert follows
@@ -1219,8 +1330,9 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 			goto again;
 		}
 		/* p[0] not 1 or 2: not defined in protocol */
-		sz = 0;
-		goto end;
+		dbg("got unknown alert class %u", szp[0]);
+//TODO: die instead?
+		return TLS_EOF;
 	}
 
 	/* RFC 5246 is not saying it explicitly, but sha256 hash
@@ -1232,9 +1344,178 @@ static int tls_xread_record(tls_state_t *tls, const char *expected)
 	) {
 		hash_handshake(tls, "<< hash:%s", tls->inbuf + RECHDR_LEN, sz);
 	}
- end:
 	dbg("got block len:%u", sz);
 	return sz;
+}
+
+// A partial record is buffered and the peer went away: die
+static void tls_truncated_record_die(tls_state_t *tls)
+{
+	int total = tls->inbuf_buffered;
+	int target = MAX_INBUF;
+
+	if (total >= RECHDR_LEN) {
+		struct record_hdr *xhdr = (void*)tls->inbuf;
+		target = RECHDR_LEN + (0x100 * xhdr->len16_hi + xhdr->len16_lo);
+	}
+	// Used to say "wget: short read, have only 186" here. More informative:
+	if (total < RECHDR_LEN)
+		tls_error_msg_and_die("%s header: got %d bytes", "truncated TLS record", total);
+	else
+		tls_error_msg_and_die("%s: expected %d, got %d bytes", "truncated TLS record", target, total);
+}
+
+// Read more ciphertext into inbuf (growing it as needed).
+// Only called when tls_process_buffered_record() said TLS_WANT_READ:
+// the partial record is at inbuf[0..inbuf_buffered), inbuf_ofs_to_buffered is 0.
+// Returns:
+// >0: got some bytes
+// TLS_EOF: clean EOF at a record boundary
+// TLS_WANT_READ: nothing yet (EAGAIN, nonblocking fd)
+// Dies (longjmps) on hard read errors and on EOF with a partial
+// record buffered (see tls_truncated_record_die()),
+// this always emits error messages.
+static int tls_fill_inbuf(tls_state_t *tls)
+{
+	int rem, sz;
+
+	// input buffer is grown only as needed
+	rem = tls->inbuf_size - tls->inbuf_buffered;
+	if (rem <= 0) {
+		tls->inbuf_size += MAX_INBUF / 8;
+		if (tls->inbuf_size > MAX_INBUF)
+			tls->inbuf_size = MAX_INBUF;
+		dbg("inbuf_size:%d", tls->inbuf_size);
+		rem = tls->inbuf_size - tls->inbuf_buffered;
+		tls->inbuf = xrealloc(tls->inbuf, tls->inbuf_size);
+	}
+	sz = safe_read(tls->ifd, tls->inbuf + tls->inbuf_buffered, rem);
+	if (sz > 0) {
+		dump_raw_in("<< %s", tls->inbuf + tls->inbuf_buffered, sz);
+		tls->inbuf_buffered += sz;
+		return sz;
+	}
+	if (sz == 0) {
+		dbg("EOF (without TLS shutdown) from peer");
+		if (tls->inbuf_buffered != 0)
+			tls_truncated_record_die(tls); // partial record + EOF
+		return TLS_EOF; // clean EOF at a record boundary
+	}
+	if (errno == EAGAIN)
+		return TLS_WANT_READ;
+	tls_simple_perror_msg_and_die("read error");
+}
+
+// Returns:
+// >=0: payload size, payload at inbuf+RECHDR_LEN
+// TLS_EOF: peer went away cleanly (TLS EOF or read EOF, no message)
+// TLS_WANT_READ: poll ifd for readability, then retry
+// Dies (longjmps) on bad records, and on a truncated record
+// (partial record + EOF, handled in tls_fill_inbuf()).
+static int tls_xread_record(tls_state_t *tls, const char *expected)
+{
+	for (;;) {
+		int r = tls_process_buffered_record(tls, expected);
+		// >=0: return r; // got data
+		// TLS_EOF: return TLS_EOF; // TLS EOF (close_notify alert)
+		if (r != TLS_WANT_READ)
+			return r;
+		// TLS_WANT_READ:
+		r = tls_fill_inbuf(tls);
+		if (r > 0)
+			continue; // got bytes, process them
+		// TLS_WANT_READ: return TLS_WANT_READ
+		// TLS_EOF: return TLS_EOF
+		return r;
+	}
+}
+
+//// Blocking wrapper over tls_xread_record():
+//// Clean EOF (TLS EOF or read EOF at a record boundary) returns 0
+//static int tls_xread_record_sync(tls_state_t *tls, const char *expected)
+//{
+//	int r;
+//	while ((r = tls_xread_record(tls, expected)) == TLS_WANT_READ) {
+//		// can't happen on a blocking fd, be safe anyway
+//		struct pollfd pfd[1];
+//		pfd[0].fd = tls->ifd;
+//		pfd[0].events = POLLIN;
+//		safe_poll(pfd, 1, -1);
+//	}
+//	return r;
+//}
+//// Read one record, honoring the blocking/async mode
+//static int tls_xread_record_mode(tls_state_t *tls, const char *expected)
+//{
+//#if TLS_ASYNC
+//	if (tls->async)
+//		return tls_xread_record(tls, expected);
+//#endif
+//	return tls_xread_record_sync(tls, expected);
+//}
+
+// DER parsing routines
+
+static unsigned get_der_len(ERRJMP_PARAM uint8_t **bodyp, uint8_t *der, uint8_t *end)
+{
+	unsigned len, len1;
+
+	if (end - der < 2)
+		der_die();
+//	if ((der[0] & 0x1f) == 0x1f) /* not single-byte item code? */
+//		der_die();
+
+	len = der[1]; /* maybe it's short len */
+	if (len >= 0x80) {
+		/* no, it's long */
+
+		if (len == 0x80 || end - der < (int)(len - 0x7e)) {
+			/* 0x80 is "0 bytes of len", invalid DER: must use short len if can */
+			/* need 3 or 4 bytes for 81, 82 */
+			der_die();
+		}
+
+		len1 = der[2]; /* if (len == 0x81) it's "ii 81 xx", fetch xx */
+		if (len > 0x82) {
+			/* >0x82 is "3+ bytes of len", should not happen realistically */
+			der_die();
+		}
+		if (len == 0x82) { /* it's "ii 82 xx yy" */
+			len1 = 0x100*len1 + der[3];
+			der += 1; /* skip [yy] */
+		}
+		der += 1; /* skip [xx] */
+		len = len1;
+//		if (len < 0x80)
+//			der_die(); /* invalid DER: must use short len if can */
+	}
+	der += 2; /* skip [code]+[1byte] */
+
+	if (end - der < (int)len)
+		der_die();
+	*bodyp = der;
+
+	return len;
+}
+
+static uint8_t *enter_der_item(ERRJMP_PARAM uint8_t *der, uint8_t **endp)
+{
+	uint8_t *new_der;
+	unsigned len = get_der_len(ERRJMP &new_der, der, *endp);
+	dbg_der("entered der @%p:0x%02x len:%u inner_byte @%p:0x%02x", der, der[0], len, new_der, new_der[0]);
+	/* Move "end" position to cover only this item */
+	*endp = new_der + len;
+	return new_der;
+}
+
+static uint8_t *skip_der_item(ERRJMP_PARAM uint8_t *der, uint8_t *end)
+{
+	uint8_t *new_der;
+	unsigned len = get_der_len(ERRJMP &new_der, der, end);
+	/* Skip body */
+	new_der += len;
+	dbg_der("skipped der 0x%02x, next byte 0x%02x", der[0], new_der[0]);
+	return new_der;
 }
 
 static void binary_to_pstm(pstm_int *pstm_n, uint8_t *bin_ptr, unsigned len)
@@ -1244,75 +1525,10 @@ static void binary_to_pstm(pstm_int *pstm_n, uint8_t *bin_ptr, unsigned len)
 	//return bin_ptr + len;
 }
 
-/*
- * DER parsing routines
- */
-static unsigned get_der_len(uint8_t **bodyp, uint8_t *der, uint8_t *end)
-{
-	unsigned len, len1;
-
-	if (end - der < 2)
-		xfunc_die();
-//	if ((der[0] & 0x1f) == 0x1f) /* not single-byte item code? */
-//		xfunc_die();
-
-	len = der[1]; /* maybe it's short len */
-	if (len >= 0x80) {
-		/* no, it's long */
-
-		if (len == 0x80 || end - der < (int)(len - 0x7e)) {
-			/* 0x80 is "0 bytes of len", invalid DER: must use short len if can */
-			/* need 3 or 4 bytes for 81, 82 */
-			xfunc_die();
-		}
-
-		len1 = der[2]; /* if (len == 0x81) it's "ii 81 xx", fetch xx */
-		if (len > 0x82) {
-			/* >0x82 is "3+ bytes of len", should not happen realistically */
-			xfunc_die();
-		}
-		if (len == 0x82) { /* it's "ii 82 xx yy" */
-			len1 = 0x100*len1 + der[3];
-			der += 1; /* skip [yy] */
-		}
-		der += 1; /* skip [xx] */
-		len = len1;
-//		if (len < 0x80)
-//			xfunc_die(); /* invalid DER: must use short len if can */
-	}
-	der += 2; /* skip [code]+[1byte] */
-
-	if (end - der < (int)len)
-		xfunc_die();
-	*bodyp = der;
-
-	return len;
-}
-
-static uint8_t *enter_der_item(uint8_t *der, uint8_t **endp)
-{
-	uint8_t *new_der;
-	unsigned len = get_der_len(&new_der, der, *endp);
-	dbg_der("entered der @%p:0x%02x len:%u inner_byte @%p:0x%02x", der, der[0], len, new_der, new_der[0]);
-	/* Move "end" position to cover only this item */
-	*endp = new_der + len;
-	return new_der;
-}
-
-static uint8_t *skip_der_item(uint8_t *der, uint8_t *end)
-{
-	uint8_t *new_der;
-	unsigned len = get_der_len(&new_der, der, end);
-	/* Skip body */
-	new_der += len;
-	dbg_der("skipped der 0x%02x, next byte 0x%02x", der[0], new_der[0]);
-	return new_der;
-}
-
-static void der_binary_to_pstm(pstm_int *pstm_n, uint8_t *der, uint8_t *end)
+static void der_binary_to_pstm(ERRJMP_PARAM pstm_int *pstm_n, uint8_t *der, uint8_t *end)
 {
 	uint8_t *bin_ptr;
-	unsigned len = get_der_len(&bin_ptr, der, end);
+	unsigned len = get_der_len(ERRJMP &bin_ptr, der, end);
 
 	dbg_der("binary bytes:%u, first:0x%02x", len, bin_ptr[0]);
 	binary_to_pstm(pstm_n, bin_ptr, len);
@@ -1414,10 +1630,10 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 	uint8_t *end = der + len;
 
 	/* enter "Certificate" item: [der, end) will be only Cert */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 
 	/* enter "tbsCertificate" item: [der, end) will be only tbsCert */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 
 	/*
 	 * Skip version field only if it is present. For a v1 certificate, the
@@ -1432,17 +1648,17 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 	/* bit 5: 1 */
 	/* bits 4-0: 00000 */
 	if (der[0] == 0xa0)
-		der = skip_der_item(der, end); /* version */
+		der = skip_der_item(TLS_ERRJMP der, end); /* version */
 
 	/* skip up to subjectPublicKeyInfo */
-	der = skip_der_item(der, end); /* serialNumber */
-	der = skip_der_item(der, end); /* signatureAlgo */
-	der = skip_der_item(der, end); /* issuer */
-	der = skip_der_item(der, end); /* validity */
-	der = skip_der_item(der, end); /* subject */
+	der = skip_der_item(TLS_ERRJMP der, end); /* serialNumber */
+	der = skip_der_item(TLS_ERRJMP der, end); /* signatureAlgo */
+	der = skip_der_item(TLS_ERRJMP der, end); /* issuer */
+	der = skip_der_item(TLS_ERRJMP der, end); /* validity */
+	der = skip_der_item(TLS_ERRJMP der, end); /* subject */
 
 	/* enter subjectPublicKeyInfo */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(TLS_ERRJMP der, &end);
 	{ /* check subjectPublicKeyInfo.algorithm */
 		static const uint8_t OID_RSA_KEY_ALG[] ALIGN1 = {
 			0x30,0x0d, // SEQ 13 bytes
@@ -1467,22 +1683,23 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 		if (memcmp(der, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
 			dbg("ECDSA key");
 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
-		} else
-			bb_simple_error_msg_and_die("not RSA or ECDSA cert");
+		} else {
+			tls_simple_error_msg_and_die("not RSA or ECDSA cert");
+		}
 	}
 
 	if (tls->flags & GOT_CERT_RSA_KEY_ALG) {
 		/* parse RSA key: */
 	//based on getAsnRsaPubKey(), pkcs1ParsePrivBin() is also of note
 		/* skip subjectPublicKeyInfo.algorithm */
-		der = skip_der_item(der, end);
+		der = skip_der_item(TLS_ERRJMP der, end);
 		/* enter subjectPublicKeyInfo.publicKey */
 		//die_if_not_this_der_type(der, end, 0x03); /* must be BITSTRING */
-		der = enter_der_item(der, &end);
+		der = enter_der_item(TLS_ERRJMP der, &end);
 
 		dbg("key bytes:%u, first:0x%02x", (int)(end - der), der[0]);
 		if (end - der < 14)
-			xfunc_die();
+			tls_die();
 		/* example format:
 		 * ignore bits: 00
 		 * SEQ 0x018a/394 bytes: 3082018a
@@ -1490,13 +1707,13 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 		 *   INTEGER 3 bytes (exponent): 0203 010001
 		 */
 		if (*der != 0) /* "ignore bits", should be 0 */
-			xfunc_die();
+			tls_die();
 		der++;
-		der = enter_der_item(der, &end); /* enter SEQ */
+		der = enter_der_item(TLS_ERRJMP der, &end); /* enter SEQ */
 		/* memset(tls->hsd->server_rsa_pub_key, 0, sizeof(tls->hsd->server_rsa_pub_key)); - already is */
-		der_binary_to_pstm(&tls->hsd->server_rsa_pub_key.N, der, end); /* modulus */
-		der = skip_der_item(der, end);
-		der_binary_to_pstm(&tls->hsd->server_rsa_pub_key.e, der, end); /* exponent */
+		der_binary_to_pstm(TLS_ERRJMP &tls->hsd->server_rsa_pub_key.N, der, end); /* modulus */
+		der = skip_der_item(TLS_ERRJMP der, end);
+		der_binary_to_pstm(TLS_ERRJMP &tls->hsd->server_rsa_pub_key.e, der, end); /* exponent */
 		tls->hsd->server_rsa_pub_key.size = pstm_unsigned_bin_size(&tls->hsd->server_rsa_pub_key.N);
 		dbg("server_rsa_pub_key.size:%d", tls->hsd->server_rsa_pub_key.size);
 	}
@@ -1507,14 +1724,20 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 	 */
 }
 
-/*
- * TLS Handshake routines
- */
+// TLS Handshake routines
+
+// Like tls_xread_record(), plus the HANDSHAKE type check.
+// In async mode can return TLS_WANT_READ/TLS_EOF.
+// Synchronous mode never returns < 0 - it dies.
+// The sync behavior is to die on short/non-handshake block,
+// including clean EOF (len 0)
 static int tls_xread_handshake_block(tls_state_t *tls, int min_len)
 {
 	struct record_hdr *xhdr;
 	int len = tls_xread_record(tls, "handshake record");
 
+	if (len < 0)
+		return len;
 	xhdr = (void*)tls->inbuf;
 	if (len < min_len
 	 || xhdr->type != RECORD_TYPE_HANDSHAKE
@@ -1666,9 +1889,9 @@ static void send_client_hello_and_alloc_hsd(tls_state_t *tls, const char *sni)
 	 * So far we do know: it's sha256:
 	 */
 	sha256_begin(&tls->hsd->handshake_hash_ctx);
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 	/* if this would become infeasible: save tls->hsd->saved_client_hello,
-	 * use "xwrite_handshake_record(tls, len)" here,
+	 * use "twrite_handshake_record(tls, len)" here,
 	 * and hash saved_client_hello later.
 	 */
 }
@@ -1765,13 +1988,18 @@ static void get_server_cert(tls_state_t *tls)
 	// 0b  00|11|24 00|11|21 00|05|b0 30|82|05|ac|30|82|04|94|a0|03|02|01|02|02|11|00|9f|85|bf|66|4b|0c|dd|af|ca|50|86|79|50|1b|2b|e4|30|0d...
 	//Cert len=4388 ChainLen CertLen^ DER encoded X509 starts here. openssl x509 -in FILE -inform DER -noout -text
 	len1 = get24be(certbuf + 1);
-	if (len1 > len - 4) tls_error_die(tls);
+	if (len1 > len - 4) {
+ malformed:
+		tls_simple_error_msg_and_die("malformed server certificate");
+	}
 	len = len1;
 	len1 = get24be(certbuf + 4);
-	if (len1 > len - 3) tls_error_die(tls);
+	if (len1 > len - 3)
+		goto malformed;
 	len = len1;
 	len1 = get24be(certbuf + 7);
-	if (len1 > len - 3) tls_error_die(tls);
+	if (len1 > len - 3)
+		goto malformed;
 	len = len1;
 
 	if (len)
@@ -1825,9 +2053,13 @@ static void process_server_key(tls_state_t *tls, int len)
 
 	/* Get and verify length */
 	len1 = get24be(keybuf + 1);
-	if (len1 > len - 4) tls_error_die(tls);
+	if (len1 > len - 4) {
+ malformed:
+		tls_simple_error_msg_and_die("malformed server key");
+	}
 	len = len1;
-	if (len < (1+2+1+32)) tls_error_die(tls);
+	if (len < (1+2+1+32))
+		goto malformed;
 	keybuf += 4;
 
 #if BB_BIG_ENDIAN
@@ -1851,11 +2083,11 @@ static void process_server_key(tls_state_t *tls, int len)
 		 * (first byte is 3 or 2) or uncompressed (4).
 		 */
 		if (*keybuf++ != 4)
-			bb_simple_error_msg_and_die("compressed EC points not supported");
+			tls_simple_error_msg_and_die("compressed EC points not supported");
 		memcpy(tls->hsd->ecc_pub_key32, keybuf, 2 * 32);
 		break;
 	default:
-		bb_error_msg_and_die("elliptic curve is not x25519 or P256: 0x%08x", t32);
+		tls_error_msg_and_die("elliptic curve is not x25519 or P256: 0x%08x", t32);
 	}
 
 	tls->flags |= GOT_EC_KEY;
@@ -1872,7 +2104,7 @@ static void send_empty_client_cert(tls_state_t *tls)
 
 	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_CERTIFICATE, sizeof(*record));
 	dbg(">> CERTIFICATE");
-	xwrite_and_update_handshake_hash(tls, sizeof(*record));
+	twrite_and_update_handshake_hash(tls, sizeof(*record));
 }
 
 static void derive_master_secret_and_keys(tls_state_t *tls, uint8_t *premaster, int premaster_size)
@@ -2032,7 +2264,7 @@ static void send_client_key_exchange(tls_state_t *tls)
 	len += 4;
 
 	dbg(">> CLIENT_KEY_EXCHANGE");
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 
 	derive_master_secret_and_keys(tls, premaster, premaster_size);
 	// The key_block is partitioned as follows:
@@ -2060,7 +2292,7 @@ static const uint8_t rec_CHANGE_CIPHER_SPEC[] ALIGN1 = {
 static void send_change_cipher_spec(tls_state_t *tls)
 {
 	dbg(">> CHANGE_CIPHER_SPEC");
-	xwrite(tls->ofd, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
+	twrite(tls, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
 }
 
 // 7.4.9.  Finished
@@ -2127,16 +2359,18 @@ static void send_finished(tls_state_t *tls, const char *msg_to_encrypt)
 	dump_hex("=> digest: %s", record->prf_result, sizeof(record->prf_result));
 
 	dbg(">> FINISHED");
-	xwrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
+	twrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
 }
 
 /* Receive and process ChangeCipherSpec */
-static void get_change_cipher_spec(tls_state_t *tls)
+static int get_change_cipher_spec(tls_state_t *tls)
 {
 	int len;
 
 	/* Get CHANGE_CIPHER_SPEC */
 	len = tls_xread_record(tls, "switch to encrypted traffic");
+	if (len < 0)
+		return len; /* async mode only: WANT_READ or clean EOF */
 	if (len != 1 || memcmp(tls->inbuf, rec_CHANGE_CIPHER_SPEC, 6) != 0)
 		bad_record_die(tls, "switch to encrypted traffic", len);
 	dbg("<< CHANGE_CIPHER_SPEC");
@@ -2157,14 +2391,17 @@ static void get_change_cipher_spec(tls_state_t *tls)
 		tls->min_encrypted_len_on_read = 8 + AES_BLOCK_SIZE;
 	}
 	dbg("min_encrypted_len_on_read: %u", tls->min_encrypted_len_on_read);
+	return 0;
 }
 
 /* Receive encrypted Finished message */
-static void get_finished(tls_state_t *tls, const char *expected)
+static int get_finished(tls_state_t *tls, const char *expected)
 {
 	int len;
 
 	len = tls_xread_record(tls, expected);
+	if (len < 0)
+		return len; /* async mode only: WANT_READ or clean EOF */
 	if (len < 4 || tls->inbuf[RECHDR_LEN] != HANDSHAKE_FINISHED)
 		bad_record_die(tls, expected, len);
 	dbg("<< FINISHED");
@@ -2173,6 +2410,7 @@ static void get_finished(tls_state_t *tls, const char *expected)
 	/* The Finished message contains verify_data which is:
 	 * PRF(master_secret, "client finished"/"server finished", SHA256(handshake_messages))
 	 */
+	return 0;
 }
 
 void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
@@ -2196,7 +2434,11 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	// Application Data     <------>     Application Data
 	int len;
 	int got_cert_req;
-
+#if TLS_ASYNC
+	// Errors longjmp here
+	if (setjmp(tls->err.jmp))
+		xfunc_die();
+#endif
 	send_client_hello_and_alloc_hsd(tls, sni);
 	get_server_hello(tls);
 
@@ -2282,12 +2524,6 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	tls->hsd = NULL;
 }
 
-static void tls_xwrite(tls_state_t *tls, int len)
-{
-	dbg(">> DATA");
-	xwrite_encrypted(tls, len, RECORD_TYPE_APPLICATION_DATA);
-}
-
 // To run a test server using openssl:
 // openssl req -x509 -newkey rsa:$((4096/4*3)) -keyout key.pem -out server.pem -nodes -days 99999 -subj '/CN=localhost'
 // openssl s_server -key key.pem -cert server.pem -debug -tls1_2
@@ -2302,6 +2538,11 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 	int inbuf_size;
 	const int INBUF_STEP = 4 * 1024;
 	struct pollfd pfds[2];
+#if TLS_ASYNC
+	// Errors longjmp here
+	if (setjmp(tls->err.jmp))
+		xfunc_die();
+#endif
 
 #if 0
 // Debug aid for comparing P256 implementations.
@@ -2390,7 +2631,8 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 //it can be killed by SIGPIPE because server has already exited.
 //(If we disable SIGPIPE, it would die on write error).
 //Which means it won't get and won't print to stdout the server's response!
-				tls_xwrite(tls, nread);
+				dbg(">> DATA");
+				twrite_encrypted(tls, nread, RECORD_TYPE_APPLICATION_DATA);
 			}
 		}
 		if (pfds[1].revents) {
@@ -2419,11 +2661,28 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 	}
 }
 
-#if ENABLE_SSL_SERVER // || ENABLE_FEATURE_HTTPD_SSL
+#if TLS_SERVER
 
-/* =============== SERVER-SIDE CODE =============== */
+// Server-side code
 
-static void get_client_hello(tls_state_t *tls)
+struct tls_server_ctx {
+	char *keys[2];
+	char *certs[2];
+	unsigned keysize[2];
+	unsigned certsize[2];
+	psRsaKey_t rsa_priv_key; /* parsed from keys[KEY_RSA] */
+};
+
+// In sync mode this function always succeeds or dies.
+// Async:
+// The necessary handshake block is read at the beginning,
+// if it is incomplete, functions returns TLS_WANT_READ
+// without changing any state.
+// Returns 0: ok
+// TLS_WANT_READ: call again when data arrived
+// TLS_FATAL: network read error or protocol error (message already logged)
+// TLS_EOF: premature EOF on network read
+static int get_client_hello(tls_state_t *tls)
 {
 	struct client_hello {
 		uint8_t type;
@@ -2441,6 +2700,8 @@ static void get_client_hello(tls_state_t *tls)
 	int len;
 
 	len = tls_xread_handshake_block(tls, sizeof(*hp));
+	if (len < 0)
+		return len;
 	/* NB: the recv'd block is already hashed by tls_xread_handshake_block() */
 	hp = (void*)(tls->inbuf + RECHDR_LEN);
 	if (hp->type != HANDSHAKE_CLIENT_HELLO
@@ -2450,7 +2711,7 @@ static void get_client_hello(tls_state_t *tls)
 	) {
 		bad_record_die(tls, "'client hello'", len);
 	}
-	dbg("<< CLIENT_HELLO len:%d len24:%d", len, get24be(&len24_hi));
+	dbg("<< CLIENT_HELLO len:%d len24:%d", len, get24be(&hp->len24_hi));
 
 	/* Save client random */
 	memcpy(tls->hsd->client_and_server_rand32, hp->rand32, 32);
@@ -2461,7 +2722,7 @@ static void get_client_hello(tls_state_t *tls)
 
 	/* Parse cipher suites to select one we support */
 	if (len < 2) {
-		bb_simple_error_msg_and_die("malformed ClientHello");
+		tls_simple_error_msg_and_die("malformed ClientHello");
 	}
 	cipher_list_len = (p[0] << 8) | p[1];
 	p += 2;
@@ -2470,7 +2731,7 @@ static void get_client_hello(tls_state_t *tls)
 	if (len <= cipher_list_len) {
 		/* The "<=" is subtle: it aborts even if we do have cipher list,
 		 * but have no compression size byte after it */
-		bb_simple_error_msg_and_die("malformed ClientHello");
+		tls_simple_error_msg_and_die("malformed ClientHello");
 	}
 
 	/* Check whether we have TLS_EMPTY_RENEGOTIATION_INFO_SCSV */
@@ -2492,13 +2753,13 @@ static void get_client_hello(tls_state_t *tls)
 		/* Determine required key type for this cipher */
 		key_type = is_cipher_ECDSA(our_cipher);
 		if (key_type == KEY_ECDSA) {
-			if (!tls->hsd->keys[KEY_ECDSA])
+			if (!tls->server_ctx->keys[KEY_ECDSA])
 				/* No ECDSA cert configured, can't choose this */
 				continue;
 			//TODO: ECDSA not supported yet at all
 			continue;
 		} else {
-			if (!tls->hsd->keys[KEY_RSA])
+			if (!tls->server_ctx->keys[KEY_RSA])
 				/* No RSA cert configured, can't choose this */
 				continue;
 			/* We _can_ choose this! */
@@ -2516,7 +2777,7 @@ static void get_client_hello(tls_state_t *tls)
 		}
 		/* try our next cipherid */
 	}
-	bb_simple_error_msg_and_die("no common cipher suites");
+	tls_simple_error_msg_and_die("no common cipher suites");
 
  cipher_selected:
 	/* Skip past cipher list */
@@ -2530,7 +2791,7 @@ static void get_client_hello(tls_state_t *tls)
 	/* Parse extensions if present */
 	if (len < 2) {
 		dbg("No extensions");
-		return; /* no extensions */
+		return 0; /* no extensions */
 	}
 	extensions_len = (p[0] << 8) | p[1];
 	p += 2;
@@ -2539,7 +2800,7 @@ static void get_client_hello(tls_state_t *tls)
 
 	if (len < extensions_len) {
 		dbg("Malformed extensions length (len %d < extensions_len %u)", len, extensions_len);
-		return; /* malformed extensions, ignore */
+		return 0; /* malformed extensions, ignore */
 	}
 
 	/* Process extensions */
@@ -2552,7 +2813,7 @@ static void get_client_hello(tls_state_t *tls)
 		extensions_len -= 4 + ext_len;
 		if (extensions_len < 0) {
 			dbg("Extension length overflow");
-			return; /* malformed */
+			return 0; /* malformed */
 		}
 
 		if (ext_type == 0x000a) { /* supported_groups */
@@ -2562,7 +2823,7 @@ static void get_client_hello(tls_state_t *tls)
 			p += 2;
 			ext_len -= 2;
 			if (ext_len != curve_list_len || (ext_len & 1))
-				return; /* malformed */
+				return 0; /* malformed */
 			while (1) {
 				unsigned curve;
 				ext_len -= 2; /* skip (presumably existing) curve id */
@@ -2586,6 +2847,7 @@ static void get_client_hello(tls_state_t *tls)
 		}
 		p += ext_len;
 	}
+	return 0;
 }
 
 static void send_server_hello(tls_state_t *tls)
@@ -2641,19 +2903,19 @@ static void send_server_hello(tls_state_t *tls)
 	}
 
 	dbg(">> SERVER_HELLO");
-	xwrite_and_update_handshake_hash(tls, len);
+	twrite_and_update_handshake_hash(tls, len);
 }
 
 static void send_server_certificate(tls_state_t *tls)
 {
 	void *record;
 	int n = tls->hsd->key_type_chosen;
-	int sz = tls->hsd->certsize[n];
+	int sz = tls->server_ctx->certsize[n];
 
 	record = tls_get_outbuf(tls, sz);
-	memcpy(record, tls->hsd->certs[n], sz);
+	memcpy(record, tls->server_ctx->certs[n], sz);
 	dbg(">> CERTIFICATE");
-	xwrite_and_update_handshake_hash(tls, sz);
+	twrite_and_update_handshake_hash(tls, sz);
 }
 
 static void send_server_key_exchange(tls_state_t *tls)
@@ -2728,10 +2990,10 @@ static void send_server_key_exchange(tls_state_t *tls)
 	*p++ = 1; /* RSA */
 
 	/* Sign the hash */
-	sig_len = privRsaEncryptSignedElement(NULL, &tls->hsd->rsa_priv_key,
+	sig_len = privRsaEncryptSignedElement(NULL, &tls->server_ctx->rsa_priv_key,
 		hash, 32, p + 2, 512, NULL);
 	if (sig_len < 0) {
-		bb_simple_error_msg_and_die("RSA signature failed");
+		tls_simple_error_msg_and_die("RSA signature failed");
 	}
 
 	/* Signature length (2 bytes, big-endian) */
@@ -2749,7 +3011,7 @@ static void send_server_key_exchange(tls_state_t *tls)
 	total_len += 4; /* type + len24 */
 
 	dbg(">> SERVER_KEY_EXCHANGE");
-	xwrite_and_update_handshake_hash(tls, total_len);
+	twrite_and_update_handshake_hash(tls, total_len);
 }
 
 static void send_server_hello_done(tls_state_t *tls)
@@ -2763,11 +3025,20 @@ static void send_server_hello_done(tls_state_t *tls)
 	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_SERVER_HELLO_DONE, sizeof(*record));
 
 	dbg(">> SERVER_HELLO_DONE");
-	xwrite_and_update_handshake_hash(tls, sizeof(*record));
+	twrite_and_update_handshake_hash(tls, sizeof(*record));
 }
 
-/* Receive and process ClientKeyExchange */
-static void get_client_key_exchange(tls_state_t *tls)
+// Receive and process ClientKeyExchange.
+// In sync mode this function always succeeds or dies.
+// Async:
+// The necessary handshake block is read at the beginning,
+// if it is incomplete, functions returns TLS_WANT_READ
+// without changing any state.
+// Returns 0: ok
+// TLS_WANT_READ: call again when data arrived
+// TLS_FATAL: network read error or protocol error (message already logged)
+// TLS_EOF: premature EOF on network read
+static int get_client_key_exchange(tls_state_t *tls)
 {
 	struct client_key_exchange {
 		uint8_t type;
@@ -2780,6 +3051,8 @@ static void get_client_key_exchange(tls_state_t *tls)
 	uint8_t *key_data;
 
 	len = tls_xread_handshake_block(tls, sizeof(*record));
+	if (len < 0)
+		return len;
 	record = (void*)(tls->inbuf + RECHDR_LEN);
 
 	if (record->type != HANDSHAKE_CLIENT_KEY_EXCHANGE) {
@@ -2799,7 +3072,7 @@ static void get_client_key_exchange(tls_state_t *tls)
 		dbg("enckey_len:%d len:%d", enckey_len, len);
 
 		if (enckey_len < 128 || enckey_len > 512) {
-			bb_simple_error_msg_and_die("bad encrypted premaster length");
+			tls_simple_error_msg_and_die("bad encrypted premaster length");
 		}
 
 		/* Decrypt the premaster secret using server's private RSA key.
@@ -2810,11 +3083,11 @@ static void get_client_key_exchange(tls_state_t *tls)
 		 * that is the oracle of Bleichenbacher's attack.
 		 */
 		tls_get_random(premaster, RSA_PREMASTER_SIZE);
-		if (psRsaDecryptPriv(NULL, &tls->hsd->rsa_priv_key,
+		if (psRsaDecryptPriv(NULL, &tls->server_ctx->rsa_priv_key,
 				key_data, enckey_len,
 				premaster, RSA_PREMASTER_SIZE, NULL) < 0
 		) {
-			bb_simple_error_msg_and_die("RSA decrypt failed");
+			tls_simple_error_msg_and_die("RSA decrypt failed");
 		}
 		/* The version is not checked (that would be an oracle too):
 		 * "pre_master_secret = ClientHello.client_version || M[2..47]" */
@@ -2836,7 +3109,7 @@ static void get_client_key_exchange(tls_state_t *tls)
 		if (tls->flags & USE_EC_CURVE_X25519) {
 			/* x25519 */
 			if (pubkey_len != CURVE25519_KEYSIZE) {
-				bb_simple_error_msg_and_die("bad x25519 public key length");
+				tls_simple_error_msg_and_die("bad x25519 public key length");
 			}
 			curve_x25519_compute_premaster(
 				tls->hsd->ecc_priv_key32, client_pubkey,
@@ -2846,10 +3119,10 @@ static void get_client_key_exchange(tls_state_t *tls)
 		} else {
 			/* P256 */
 			if (pubkey_len != 1 + 2 * P256_KEYSIZE) {
-				bb_simple_error_msg_and_die("bad P256 public key length");
+				tls_simple_error_msg_and_die("bad P256 public key length");
 			}
 			if (*client_pubkey++ != 0x04) {
-				bb_simple_error_msg_and_die("compressed EC points not supported");
+				tls_simple_error_msg_and_die("compressed EC points not supported");
 			}
 			curve_P256_compute_premaster(
 				tls->hsd->ecc_priv_key32, client_pubkey,
@@ -2877,6 +3150,7 @@ static void get_client_key_exchange(tls_state_t *tls)
 	dump_hex("client write_IV:%s", tls->peer_write_IV, tls->IV_size);
 
 	initialize_aes_keys(tls);
+	return 0;
 }
 
 /* Load RSA private key from DER file (supports PKCS#8 or PKCS#1)
@@ -2898,7 +3172,7 @@ static void get_client_key_exchange(tls_state_t *tls)
  * }
  */
 static NOINLINE /* don't inline - large stack use */
-void load_rsa_priv_key(psRsaKey_t *key, uint8_t *buf, ssize_t sz)
+void load_rsa_priv_key(ERRJMP_PARAM psRsaKey_t *key, uint8_t *buf, ssize_t sz)
 {
 	uint8_t *der, *end;
 
@@ -2906,64 +3180,68 @@ void load_rsa_priv_key(psRsaKey_t *key, uint8_t *buf, ssize_t sz)
 	end = der + sz;
 
 	/* Enter the outer SEQUENCE */
-	der = enter_der_item(der, &end);
+	der = enter_der_item(ERRJMP der, &end);
 
 	/* Check if this is PKCS#8 or PKCS#1 format
 	 * PKCS#8 starts with version 0 (02 01 00) followed by AlgorithmIdentifier (30 0d...)
 	 * PKCS#1 starts with version 0 (02 01 00) followed by modulus (02 82...)
 	 * We can distinguish by checking if the second element is a SEQUENCE (0x30) or INTEGER (0x02)
 	 */
-	der = skip_der_item(der, end); /* Skip version */
+	der = skip_der_item(ERRJMP der, end); /* Skip version */
 
 	if (*der == 0x30) {
 		/* PKCS#8 format - skip AlgorithmIdentifier and enter OCTET STRING */
-		der = skip_der_item(der, end); /* Skip AlgorithmIdentifier */
-		der = enter_der_item(der, &end); /* Enter OCTET STRING containing PKCS#1 key */
-		der = enter_der_item(der, &end); /* Enter the PKCS#1 SEQUENCE */
-		der = skip_der_item(der, end); /* Skip version again */
+		der = skip_der_item(ERRJMP der, end); /* Skip AlgorithmIdentifier */
+		der = enter_der_item(ERRJMP der, &end); /* Enter OCTET STRING containing PKCS#1 key */
+		der = enter_der_item(ERRJMP der, &end); /* Enter the PKCS#1 SEQUENCE */
+		der = skip_der_item(ERRJMP der, end); /* Skip version again */
 	}
 	/* else: PKCS#1 format - we already skipped the version */
 
 	/* Read the key components */
-	der_binary_to_pstm(&key->N, der, end);    /* modulus */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->N, der, end);    /* modulus */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->e, der, end);    /* publicExponent */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->e, der, end);    /* publicExponent */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->d, der, end);    /* privateExponent */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->d, der, end);    /* privateExponent */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->p, der, end);    /* prime1 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->p, der, end);    /* prime1 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->q, der, end);    /* prime2 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->q, der, end);    /* prime2 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->dP, der, end);   /* exponent1 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->dP, der, end);   /* exponent1 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->dQ, der, end);   /* exponent2 */
-	der = skip_der_item(der, end);
+	der_binary_to_pstm(ERRJMP &key->dQ, der, end);   /* exponent2 */
+	der = skip_der_item(ERRJMP der, end);
 
-	der_binary_to_pstm(&key->qP, der, end);   /* coefficient */
+	der_binary_to_pstm(ERRJMP &key->qP, der, end);   /* coefficient */
 
 	key->size = pstm_unsigned_bin_size(&key->N);
 	key->optimized = 1; /* We have CRT parameters */
 }
 
-static char *decode_base64_or_die(char *dst, const char *src)
+static char *decode_base64_or_die(ERRJMP_PARAM char *dst, const char *src)
 {
 	char *dst_end = decode_base64(dst, &src);
 	if (*src != '\0')
-		bb_simple_error_msg_and_die("base64 decode error");
+		der_simple_error_msg_and_die("base64 decode error");
 	return dst_end;
 }
 
-/* Parse PEM file and extract key + cert chain pairs
- * Returns number of pairs loaded
- */
-static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
+// Server key/cert material, loaded ONCE per server (not per connection).
+// All connections of all workers share one instance (read-only).
+
+// Parse PEM text and extract key + cert chain pairs into ctx.
+// PEM text is a NUL-terminated in-memory buffer (one or more files
+// concatenated, key(s) before their certs). label is used in messages.
+static void load_pem_into_ctx(ERRJMP_PARAM struct tls_server_ctx *ctx,
+		char *pem_data, const char *label)
 {
 	static const char BLOCK_NAMES[] ALIGN1 =
 		"EC PARAMETERS"  "\0"
@@ -2978,15 +3256,9 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 		str_EC_KEY = 2,
 	};
 	char *p;
-	char *pem_data;
-	size_t pem_size;
 	char *der_data;
 	unsigned der_size;
 	int keyidx;
-
-	/* Read PEM file */
-	pem_size = 64 * 1024; /* sanity limit */
-	pem_data = xmalloc_xopen_read_close(pem_filename, &pem_size);
 
 	der_data = NULL;
 	der_size = 0;
@@ -2994,6 +3266,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 
 	p = pem_data;
 	while (1) {
+		char *pp;
 		unsigned n;
 		char *block_end;
 		char *block_type_end;
@@ -3002,9 +3275,13 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 		p = skip_whitespace(p);
 		if (*p == '\0')
 			break; /* end of file */
-		p = is_prefixed_with(p, "-----BEGIN ");
-		if (!p)
+		// NB: don't clobber p: the err path reports through it
+		// (this was a NULL-deref crash on any PEM file with
+		// trailing garbage)
+		pp = is_prefixed_with(p, "-----BEGIN ");
+		if (!pp)
 			goto err;
+		p = pp;
 		block_type_end = strstr(p, "-----\n");
 		if (!block_type_end)
 			goto err;
@@ -3034,7 +3311,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 //                         ^block_end
 		n = index_in_strings(BLOCK_NAMES, p);
 		if ((int)n < 0)
-			bb_error_msg_and_die("'%s': unknown PEM block '%s'", pem_filename, p);
+			der_error_msg_and_die("'%s': unknown PEM block '%s'", label, p);
 
 		/* Note: may point to "\n" or even NUL */
 		p = block_end;
@@ -3059,7 +3336,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 			unsigned start;
 
 			if (keyidx < 0)
-				bb_error_msg_and_die("'%s': certificate must be after key", pem_filename);
+				der_error_msg_and_die("'%s': certificate must be after key", label);
 
 			/* We create or update a full HANDSHAKE_CERTIFICATE message */
 			if (der_size == 0) {
@@ -3076,7 +3353,7 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 			start = der_size;
 			der_size += block_end - block_type_end; /* worst case size */
 			der_data = xrealloc(der_data, der_size);
-			der_size = decode_base64_or_die(der_data + start, block_type_end) - der_data;
+			der_size = decode_base64_or_die(ERRJMP der_data + start, block_type_end) - der_data;
 			der_data = xrealloc(der_data, der_size);
 
 			/* Fill last cert's len24 */
@@ -3095,8 +3372,8 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 			cert_msg->cert_chain_len24_mid = n >> 8;
 			cert_msg->cert_chain_len24_lo  = n;
 
-			tls->hsd->certs[keyidx] = der_data;
-			tls->hsd->certsize[keyidx] = der_size;
+			ctx->certs[keyidx] = der_data;
+			ctx->certsize[keyidx] = der_size;
 			continue;
 		}
 
@@ -3105,92 +3382,327 @@ static void load_pem_key_cert_pairs(tls_state_t *tls, const char *pem_filename)
 		/* Decode BASE64 */
 		der_size = block_end - block_type_end; /* worst case size */
 		der_data = xmalloc(der_size);
-		der_size = decode_base64_or_die(der_data, block_type_end) - der_data;
+		der_size = decode_base64_or_die(ERRJMP der_data, block_type_end) - der_data;
 		der_data = xrealloc(der_data, der_size);
 
 		keyidx = (n == str_EC_KEY) ? KEY_ECDSA : KEY_RSA;
-		if (tls->hsd->keys[keyidx])
-			bb_error_msg_and_die("'%s': more than one key", pem_filename);
-		tls->hsd->keys[keyidx] = der_data;
-		tls->hsd->keysize[keyidx] = der_size;
+		if (ctx->keys[keyidx])
+			der_error_msg_and_die("'%s': more than one key", label);
+		ctx->keys[keyidx] = der_data;
+		ctx->keysize[keyidx] = der_size;
 
 		der_data = NULL;
 		der_size = 0;
 	} /* while (parsing PEM) */
-	free(pem_data);
 
-	if (!tls->hsd->keys[KEY_RSA] && !tls->hsd->keys[KEY_ECDSA])
-		bb_error_msg_and_die("'%s': no private keys", pem_filename);
+	if (!ctx->keys[KEY_RSA] && !ctx->keys[KEY_ECDSA])
+		der_error_msg_and_die("'%s': no private keys", label);
 
-	if (tls->hsd->keys[KEY_RSA]) {
-		if (!tls->hsd->certs[KEY_RSA])
-			bb_error_msg_and_die("'%s': key with no cert", pem_filename);
+	if (ctx->keys[KEY_RSA]) {
+		if (!ctx->certs[KEY_RSA])
+			der_error_msg_and_die("'%s': key with no cert", label);
 		/* Parse RSA key from DER */
-		load_rsa_priv_key(&tls->hsd->rsa_priv_key, (uint8_t*)tls->hsd->keys[KEY_RSA], tls->hsd->keysize[KEY_RSA]);
+		load_rsa_priv_key(ERRJMP &ctx->rsa_priv_key, (uint8_t*)ctx->keys[KEY_RSA], ctx->keysize[KEY_RSA]);
 	}
-	if (tls->hsd->keys[KEY_ECDSA]) {
-		if (!tls->hsd->certs[KEY_ECDSA])
-			bb_error_msg_and_die("'%s': key with no cert", pem_filename);
-		bb_error_msg("'%s': ECDSA keys not supported", pem_filename);
+	if (ctx->keys[KEY_ECDSA]) {
+		if (!ctx->certs[KEY_ECDSA])
+			der_error_msg_and_die("'%s': key with no cert", label);
+		der_error_msg_and_die("'%s': ECDSA keys not supported", label);
 	}
 
 	return;
  err:
-	bb_error_msg_and_die("malformed PEM file at '%.*s'", (int)(skip_whitespace(p) - p), p);
+	der_error_msg_and_die("malformed PEM file at '%.*s'", (int)(skip_whitespace(p) - p), p);
+}
+
+// Load key(s)+cert(s) from PEM file(s).
+// Either filename may be NULL: then the other one must be
+// a HAProxy-style combined key+cert PEM file.
+// Returns NULL on error (message already logged).
+// The result is meant to be shared by any number of connections/workers,
+// and usually lasts for the process lifetime.
+struct tls_server_ctx* FAST_FUNC tls_create_server_ctx(const char *key_pem,
+	const char *cert_pem)
+{
+	struct tls_server_ctx *ctx;
+	const char *label;
+	char *pem_data;
+#if TLS_ASYNC
+	bb_jmp err[1];
+	// Loader die sites longjmp here
+	if (setjmp(err->jmp))
+		return NULL; // message already logged
+#endif
+	if (!key_pem) {
+		key_pem = cert_pem;
+		cert_pem = NULL;
+	}
+	if (!key_pem)
+		bb_simple_error_msg_and_die("no certificate file given");
+
+	/* Messages name the key file (key(s) are parsed first) */
+	label = key_pem;
+
+	if (!cert_pem) {
+		/* Single (combined) file, as ssl_server -f takes it */
+		size_t pem_size = 64 * 1024; /* sanity limit */
+		pem_data = xmalloc_xopen_read_close(key_pem, &pem_size);
+	} else {
+		/* -K file then -C file: the parser wants key(s) before cert(s).
+		 * (A key inside cert_pem would hit "more than one key" - fine.) */
+		size_t ksz = 64 * 1024; /* sanity limit */
+		size_t csz = 64 * 1024;
+		char *kd = xmalloc_xopen_read_close(key_pem, &ksz);
+		char *cd = xmalloc_xopen_read_close(cert_pem, &csz);
+		/* both buffers are NUL-terminated by the reader */
+		pem_data = xmalloc(ksz + csz + 1);
+		memcpy(mempcpy(pem_data, kd, ksz), cd, csz + 1);
+		free(kd);
+		free(cd);
+	}
+
+	ctx = xzalloc(sizeof(*ctx));
+	load_pem_into_ctx(ERRJMP ctx, pem_data, label);
+	free(pem_data);
+
+	return ctx;
+}
+
+void FAST_FUNC tls_free_state(tls_state_t *tls)
+{
+	if (!tls)
+		return;
+	// Not freed: tls->server_ctx (we don't own it)
+	free(tls->inbuf);
+	free(tls->outbuf);
+	free(tls->out_queue);
+	free(tls->hsd);
+	free(tls);
+}
+
+# if TLS_ASYNC
+
+// Drive the server handshake as far as possible without blocking.
+// Call again when the returned code is TLS_WANT_READ/WRITE.
+// The straight-line sequence (see the comment block below) is still
+// recognizable: each phase function runs to completion of its step,
+// interrupted only at network waits (its entry read).
+// Read attempts are safe to re-run from the top on WANT_READ:
+// no state is touched before them.
+// Returns:
+// TLS_OK (0): completed successfully
+// TLS_WANT_READ: no input available
+// TLS_WANT_WRITE: ran flush_twrite() and couldn't write (EAGAIN)
+// TLS_FATAL: network read error or protocol error (message already logged)
+// TLS_EOF: premature EOF on network read
+int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
+{
+	int r;
+
+	if (setjmp(tls->err.jmp))
+		return TLS_FATAL;
+
+	// If we have unsent handshake data, try to send it
+	if (flush_twrite(tls) == TLS_WANT_WRITE)
+		return TLS_WANT_WRITE;
+
+	if (!tls->hsd) {
+		tls->hsd = xzalloc(sizeof(*tls->hsd));
+		sha256_begin(&tls->hsd->handshake_hash_ctx);
+	}
+
+	// Server handshake sequence:
+	// 1. Receive ClientHello
+	// 2. Send ServerHello
+	// 3. Send Certificate
+	// 4. [Send ServerKeyExchange] - only for DHE/ECDHE
+	// 5. [Send CertificateRequest] - optional, skip for now
+	// 6. Send ServerHelloDone
+	// 7. Receive ClientKeyExchange
+	// 8. Receive ChangeCipherSpec
+	// 9. Receive Finished (encrypted)
+	// 10. Send ChangeCipherSpec
+	// 11. Send Finished (encrypted)
+	switch (tls->handshake_step) {
+	default: // 0: receive ClientHello
+		tls->expecting_first_packet = 1;
+		r = get_client_hello(tls);
+		if (r < 0)
+			return r; // TLS_WANT_READ or TLS_EOF
+		tls->expecting_first_packet = 0;
+		tls->handshake_step = 1;
+		/* FALLTHRU */
+	case 1: // send ServerHello, Certificate, [ServerKeyExchange], ServerHelloDone
+		send_server_hello(tls);
+		send_server_certificate(tls);
+		if (tls->flags & NEED_EC_KEY)
+			send_server_key_exchange(tls);
+		send_server_hello_done(tls);
+		tls->handshake_step = 2;
+		// Flush writes waiting for the client's
+		// ClientKeyExchange: it only comes after our writes!
+		if (flush_twrite(tls) == TLS_WANT_WRITE)
+			// resume at case 2 after flushing
+			return TLS_WANT_WRITE;
+		/* FALLTHRU */
+	case 2: // receive ClientKeyExchange
+		r = get_client_key_exchange(tls);
+		if (r < 0)
+			return r; // TLS_WANT_READ or TLS_EOF
+		tls->handshake_step = 3;
+		/* FALLTHRU */
+	case 3: // receive ChangeCipherSpec
+		r = get_change_cipher_spec(tls);
+		if (r < 0)
+			return r; // TLS_WANT_READ or TLS_EOF
+		tls->handshake_step = 4;
+		/* FALLTHRU */
+	case 4: // receive Finished, send ChangeCipherSpec + Finished
+		// Get (encrypted) FINISHED from the client
+		r = get_finished(tls, "'client finished'");
+		if (r < 0)
+			return r; // TLS_WANT_READ or TLS_EOF
+		send_change_cipher_spec(tls);
+		send_finished(tls, "server finished");
+		free(tls->hsd);
+		tls->hsd = NULL;
+		tls->handshake_step = 5;
+		/* FALLTHRU */
+	case 5: // application data can be sent/received
+		break;
+	}
+
+	return flush_twrite(tls);   // TLS_OK or TLS_WANT_WRITE
 }
 
 void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
 	const char *pem_filename)
 {
-	/* Allocate handshake data */
-	tls->hsd = xzalloc(sizeof(*tls->hsd));
+	//if (setjmp(tls->err.jmp))
+	//	xfunc_die();
+	//^^^ unnecessary, tls_handshake_server_step() does this
 
-	/* Load server key(s) and certificate(s) from PEM file */
-	load_pem_key_cert_pairs(tls, pem_filename);
+	if (!tls->server_ctx) {
+		// Load server key(s) and certificate(s) from PEM file
+		tls->server_ctx = tls_create_server_ctx(pem_filename, NULL);
+		if (!tls->server_ctx)
+			xfunc_die();
+	}
 
-	sha256_begin(&tls->hsd->handshake_hash_ctx);
-
-	/* Server handshake sequence:
-	 * 1. Receive ClientHello
-	 * 2. Send ServerHello
-	 * 3. Send Certificate
-	 * 4. [Send ServerKeyExchange] - only for DHE/ECDHE
-	 * 5. [Send CertificateRequest] - optional, skip for now
-	 * 6. Send ServerHelloDone
-	 * 7. Receive ClientKeyExchange
-	 * 8. Receive ChangeCipherSpec
-	 * 9. Receive Finished (encrypted)
-	 * 10. Send ChangeCipherSpec
-	 * 11. Send Finished (encrypted)
-	 */
-	tls->expecting_first_packet = 1;
-	get_client_hello(tls);
-	tls->expecting_first_packet = 0;
-	send_server_hello(tls);
-	send_server_certificate(tls);
-	if (tls->flags & NEED_EC_KEY)
-		send_server_key_exchange(tls);
-	send_server_hello_done(tls);
-
-	get_client_key_exchange(tls);
-	get_change_cipher_spec(tls);
-	/* Get (encrypted) FINISHED from the client */
-	get_finished(tls, "'cliend finished'");
-
-	send_change_cipher_spec(tls);
-	send_finished(tls, "server finished");
-
-	/* application data can be sent/received */
-
-	/* free handshake data */
-	psRsaKey_clear(&tls->hsd->rsa_priv_key);
-	free(tls->hsd->keys[0]);
-	free(tls->hsd->keys[1]);
-	free(tls->hsd->certs[0]);
-	free(tls->hsd->certs[1]);
-//	if (PARANOIA)
-//		memset(tls->hsd, 0, sizeof(*tls->hsd));
-	free(tls->hsd);
-	tls->hsd = NULL;
+	for (;;) {
+		struct pollfd pfd[1];
+		int r = tls_handshake_server_step(tls);
+		if (r == TLS_OK)
+			return;
+		// Blocking fds: WANT_READ/WRITE can't happen:
+		// reads block in tls_fill_inbuf(),
+		// writes block in twrite(),
+		// the below code makes function work on nonblocking fds.
+		if (r == TLS_WANT_READ) {
+			pfd[0].fd = tls->ifd;
+			pfd[0].events = POLLIN;
+			safe_poll(pfd, 1, -1);
+			continue;
+		}
+		if (r == TLS_WANT_WRITE) {
+			// flush_twrite(tls) got EAGAIN in tls_handshake_server_step():
+			// we need to poll until we can write
+			pfd[0].fd = tls->ofd;
+			pfd[0].events = POLLOUT;
+			safe_poll(pfd, 1, -1);
+			continue;
+		}
+		xfunc_die(); // TLS_FATAL or TLS_EOF: message already printed
+	}
 }
-#endif
+
+// Non-blocking read of decrypted application data
+int FAST_FUNC tls_read(tls_state_t *tls, void *buf, unsigned len)
+{
+	if (setjmp(tls->err.jmp))
+		return TLS_FATAL;
+
+	for (;;) {
+		unsigned avail;
+		int r;
+
+		avail = tls->clear_end - tls->clear_ofs;
+		// Undelivered plaintext of the previous record?
+		if (avail > 0) {
+			if (avail > len)
+				avail = len;
+			memcpy(buf, tls->inbuf + tls->clear_ofs, avail);
+			tls->clear_ofs += avail;
+			return avail;
+		}
+
+		r = tls_xread_record(tls, "encrypted data");
+		if (r == TLS_WANT_READ)
+			return TLS_WANT_READ;
+		if (r == TLS_EOF)
+			return 0; // clean EOF, close the conn
+		// renegotiation and other record types: refused (RFC 5746
+		// allows closing over agreeing to renegotiate)
+		if (tls->inbuf[0] != RECORD_TYPE_APPLICATION_DATA)
+			bad_record_die(tls, "encrypted data", r);
+
+		tls->clear_ofs = RECHDR_LEN;
+		tls->clear_end = RECHDR_LEN + r;
+	}
+}
+
+// Non-blocking encrypt-and-send
+// TLS_OK: everything written to the socket
+// TLS_WANT_WRITE: everything buffered, socket took only part of it, got EAGAIN
+// TLS_FATAL: network write error
+int FAST_FUNC tls_write(tls_state_t *tls, const void *buf, unsigned len)
+{
+	if (setjmp(tls->err.jmp))
+		return TLS_FATAL;
+
+	while (len != 0) {
+		unsigned chunk = len;
+		void *out;
+
+		if (chunk > TLS_MAX_OUTBUF)
+			chunk = TLS_MAX_OUTBUF;
+		out = tls_get_outbuf(tls, chunk);
+		memcpy(out, buf, chunk);
+		twrite_encrypted(tls, chunk, RECORD_TYPE_APPLICATION_DATA);
+		buf = (const uint8_t *)buf + chunk;
+		len -= chunk;
+	}
+	return flush_twrite(tls);
+}
+
+// TLS_OK (0): completed successfully
+// TLS_WANT_WRITE: ran flush_twrite() and couldn't write (EAGAIN)
+// TLS_FATAL: network write error
+int FAST_FUNC tls_write_flush(tls_state_t *tls)
+{
+	if (setjmp(tls->err.jmp))
+		return TLS_FATAL;
+	return flush_twrite(tls);
+}
+
+// TLS_OK (0): completed successfully
+// TLS_WANT_WRITE: ran flush_twrite() and couldn't write (EAGAIN)
+// TLS_FATAL: network write error
+int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
+{
+	uint8_t *p;
+
+	if (tls->handshake_step != 5)
+		return TLS_OK; // TLS handshake not finished: NOP
+
+	if (setjmp(tls->err.jmp))
+		return TLS_FATAL;
+
+	p = tls_get_outbuf(tls, 2);
+	p[0] = 1; // "warning" (IOW: not error)
+	p[1] = 0; // "close_notify"
+	twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
+	return flush_twrite(tls);
+}
+# endif // TLS_ASYNC
+#endif // TLS_SERVER

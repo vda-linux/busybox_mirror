@@ -500,7 +500,7 @@ static void conv_c(PR *pr, unsigned char *p)
 		/* Abuse partial register operations */
 		uint32_t buf;
 		unsigned n = *p;
-		asm (              //00000000 00000000 00000000 aabbbccc
+		asm(               //00000000 00000000 00000000 aabbbccc
 "\n		shll    $10,%%eax" //00000000 000000aa bbbccc00 00000000
 "\n		shrw    $5,%%ax"   //00000000 000000aa 00000bbb ccc00000
 "\n		shrb    $5,%%al"   //00000000 000000aa 00000bbb 00000ccc

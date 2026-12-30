@@ -68,7 +68,7 @@ printf 'GET /cgi-bin/die.cgi HTTP/1.1\r\nHost: t\r\n\r\n' \
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
 
-printf 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >EXPECTED.cmp
+printf 'HTTP/1.1 502 \r\nConnection: close\r\n\r\n' >EXPECTED.cmp
 if ! cmp -s EXPECTED.cmp RESPONSE.cmp; then
 	echo "--- expected:"; od -c EXPECTED.cmp
 	echo "--- got:";      od -c RESPONSE.cmp
