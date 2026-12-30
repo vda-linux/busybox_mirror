@@ -707,7 +707,7 @@ static void *tls_get_zeroed_outbuf(tls_state_t *tls, int len)
 	return record;
 }
 
-#if TLS_SERVER
+#if TLS_ASYNC
 // ==== Pending output queue ====
 // Post-encryption, writers no longer write() to the socket themselves:
 // they append finished records to out_queue.
@@ -796,6 +796,12 @@ static ALWAYS_INLINE void twrite(tls_state_t *tls, const void *data, unsigned le
 {
 	xwrite(tls->ofd, data, len);
 }
+# if TLS_SERVER
+static ALWAYS_INLINE int flush_twrite(tls_state_t *tls UNUSED_PARAM)
+{
+	return TLS_OK; /* twrite() wrote everything */
+}
+# endif
 #endif
 
 
@@ -3484,8 +3490,6 @@ void FAST_FUNC tls_free_state(tls_state_t *tls)
 	free(tls);
 }
 
-# if TLS_ASYNC
-
 // Drive the server handshake as far as possible without blocking.
 // Call again when the returned code is TLS_WANT_READ/WRITE.
 // The straight-line sequence (see the comment block below) is still
@@ -3502,9 +3506,10 @@ void FAST_FUNC tls_free_state(tls_state_t *tls)
 int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 {
 	int r;
-
+#if TLS_ASYNC
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+#endif
 
 	// If we have unsent handshake data, try to send it
 	if (flush_twrite(tls) == TLS_WANT_WRITE)
@@ -3619,6 +3624,8 @@ void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
 		xfunc_die(); // TLS_FATAL or TLS_EOF: message already printed
 	}
 }
+
+# if TLS_ASYNC
 
 // Non-blocking read of decrypted application data
 int FAST_FUNC tls_read(tls_state_t *tls, void *buf, unsigned len)
