@@ -316,6 +316,7 @@ enum {
 	 * Server: we chose x25519 based on client's supported_groups (else P256) */
 	USE_EC_CURVE_X25519    = 1 << 4,
 	ENCRYPTION_AESGCM      = 1 << 5, // else AES-SHA (or NULL-SHA if ALLOW_RSA_NULL_SHA256=1)
+	EXPECTING_1ST_PACKET   = (1 << 6) * TLS_SERVER,
 };
 
 #if TLS_SERVER
@@ -428,7 +429,7 @@ static unsigned get24be(const uint8_t *p)
 #if TLS_SERVER
 static int is_minor_version_valid(tls_state_t *tls, uint8_t minor_ver)
 {
-	if (tls->expecting_first_packet == 1) {
+	if (tls->flags & EXPECTING_1ST_PACKET) {
 		/* First packet: accept TLS 1.0 (3.1) through TLS 1.3 (3.4)
 		 * for compatibility with clients using other record versions */
 		return (minor_ver > 0 && minor_ver <= 4);
@@ -3506,6 +3507,12 @@ void FAST_FUNC tls_free_state(tls_state_t *tls)
 int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 {
 	int r;
+
+	if (!tls->hsd) {
+		tls->hsd = xzalloc(sizeof(*tls->hsd));
+		sha256_begin(&tls->hsd->handshake_hash_ctx);
+	}
+
 #if TLS_ASYNC
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
@@ -3514,12 +3521,6 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 	// If we have unsent handshake data, try to send it
 	if (flush_twrite(tls) == TLS_WANT_WRITE)
 		return TLS_WANT_WRITE;
-
-	if (!tls->hsd) {
-		tls->hsd = xzalloc(sizeof(*tls->hsd));
-		sha256_begin(&tls->hsd->handshake_hash_ctx);
-	}
-
 	// Server handshake sequence:
 	// 1. Receive ClientHello
 	// 2. Send ServerHello
@@ -3533,12 +3534,12 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 	// 10. Send ChangeCipherSpec
 	// 11. Send Finished (encrypted)
 	switch (tls->handshake_step) {
-	default: // 0: receive ClientHello
-		tls->expecting_first_packet = 1;
+	case 0: // receive ClientHello
+		tls->flags |= EXPECTING_1ST_PACKET;
 		r = get_client_hello(tls);
 		if (r < 0)
 			return r; // TLS_WANT_READ or TLS_EOF
-		tls->expecting_first_packet = 0;
+		tls->flags &= ~EXPECTING_1ST_PACKET;
 		tls->handshake_step = 1;
 		/* FALLTHRU */
 	case 1: // send ServerHello, Certificate, [ServerKeyExchange], ServerHelloDone
@@ -3575,10 +3576,8 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 		send_finished(tls, "server finished");
 		free(tls->hsd);
 		tls->hsd = NULL;
-		tls->handshake_step = 5;
-		/* FALLTHRU */
-	case 5: // application data can be sent/received
-		break;
+		tls->handshake_step = 5; // TLS_HANDSHAKE_STEP_DONE
+	default: ;  // application data can be sent/received
 	}
 
 	return flush_twrite(tls);   // TLS_OK or TLS_WANT_WRITE
@@ -3703,7 +3702,7 @@ int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
 {
 	uint8_t *p;
 
-	if (tls->handshake_step != 5)
+	if (tls->handshake_step != TLS_HANDSHAKE_STEP_DONE)
 		return TLS_OK; // TLS handshake not finished: NOP
 
 	if (setjmp(tls->err.jmp))

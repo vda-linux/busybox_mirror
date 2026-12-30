@@ -1114,11 +1114,9 @@ typedef struct tls_state {
 	int ifd;
 
 #if TLS_SERVER
-	smallint expecting_first_packet;
 	// Server handshake resume state, see tls_handshake_server_step()
 	smallint handshake_step;
-	// Loaded-once server key/cert material, shared by all connections
-	struct tls_server_ctx *server_ctx;
+#define TLS_HANDSHAKE_STEP_DONE 5
 #endif
 #if TLS_ASYNC
 	// 1: record writers only queue output, the event loop flushes it.
@@ -1152,6 +1150,8 @@ typedef struct tls_state {
 	int     out_queue_size;
 	int     out_queue_buffered;
 	uint8_t *out_queue;
+	// Loaded-once server key/cert material, shared by all connections
+	struct tls_server_ctx *server_ctx;
 #endif
 	struct tls_handshake_data *hsd;
 
