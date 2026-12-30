@@ -520,8 +520,7 @@ typedef struct http_conn {
 	unsigned hdr_linecnt;   // complete lines seen so far, empty terminator line excluded
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-	tls_state_t *tls;       // non-NULL for -s ports: TLS byte transform.
-	                        // Handshake progress: tls->handshake_step == 5 == done.
+	tls_state_t *tls;       // non-NULL for HTTPS connections
 #endif
 	char ipstr[DOTTED_IP_STR_SIZE];
 	char rdbuf[REQ_BUFSIZE] ALIGN8;
@@ -583,7 +582,7 @@ static int close_conn_return_minus_1(http_conn_t *c, int rst)
 	release_cgi_slot(c); // -n: our CGI (if any) is over with this conn
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	if (c->tls) {
-		if (!rst && c->tls->handshake_step == 5)
+		if (!rst && c->tls->handshake_step == TLS_HANDSHAKE_STEP_DONE)
 			tls_send_close_notify(c->tls); // best effort, one flush try
 		tls_free_state(c->tls);
 		c->tls = NULL;
@@ -2278,7 +2277,7 @@ static int http_send_to_net(void *this)
 		int r;
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-		if (c->tls && c->tls->handshake_step != 5) {
+		if (c->tls && c->tls->handshake_step != TLS_HANDSHAKE_STEP_DONE) {
 			// Writable socket during the handshake: flush the
 			// pending handshake records and resume the step.
 			// http_recv_from_net() is the handshake driver.
@@ -2349,7 +2348,7 @@ static int http_recv_from_net(void *this)
 	int n;
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-	if (c->tls && c->tls->handshake_step != 5) {
+	if (c->tls && c->tls->handshake_step != TLS_HANDSHAKE_STEP_DONE) {
 		// Drive the handshake first (state stays CS_READ_REQ:
 		// the conn looks "idle" to eviction,
 		// which is correct - the client can always reconnect).
@@ -2677,8 +2676,6 @@ static int accept_new_client(void *this)
 	c->f21.write_fd = fd; // 21: write responses to socket
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	if (a->is_tls) {
-		// TLS byte transform on both flows. The handshake is
-		// driven from http_recv_from_net() (tls->handshake_step != 5).
 		c->tls = new_tls_state();
 		c->tls->async = 1;
 		c->tls->ifd = c->tls->ofd = fd;
