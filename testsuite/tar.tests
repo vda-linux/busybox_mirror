@@ -289,51 +289,45 @@ SKIP=
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
 mkdir tar.tempdir && cd tar.tempdir || exit 1
-# attack.tar.bz2 has symlink pointing to a system file
+# The archive has a symlink pointing to a system file (here: a file
+# in a new temporary directory, so that runs by other users
+# do not get in the way)
 # followed by a regular file with the same name
 # containing "root::0:0::/root:/bin/sh":
-#  lrwxrwxrwx root/root passwd -> /tmp/passwd
-#  -rw-r--r-- root/root passwd
+#  lrwxrwxrwx passwd -> $T/passwd
+#  -rw-r--r-- passwd
 # naive tar implementation may end up creating the symlink
 # and then writing into it.
 # The correct implementation unlinks target before
 # creating the second file.
-# We test that /tmp/passwd remains empty:
-optional UUDECODE FEATURE_TAR_AUTODETECT FEATURE_SEAMLESS_BZ2
+# We test that $T/passwd remains empty:
+mk_attack_tar() {
+	T=$(mktemp -d) || return
+	>"$T/passwd" && ln -s "$T/passwd" passwd && tar cf a.tar passwd && rm passwd &&
+	echo "root::0:0::/root:/bin/sh" >passwd && tar cf b.tar passwd && rm passwd &&
+	{ dd if=a.tar bs=512 count=1 2>/dev/null; cat b.tar; } >input
+}
+optional FEATURE_TAR_CREATE
 testing "tar does not extract into symlinks" "\
->>/tmp/passwd && uudecode -o input && tar xf input 2>&1 && rm passwd; cat /tmp/passwd; echo \$?
+mk_attack_tar && tar xf input 2>&1 | sed \"s|\$T|T|\"; cat \$T/passwd; echo \$?; rm -r \$T
 " "\
-tar: can't create symlink 'passwd' to '/tmp/passwd': File exists
+tar: can't create symlink 'passwd' to 'T/passwd': File exists
 0
 " \
-"" "\
-begin-base64 644 attack.tar.bz2
-QlpoOTFBWSZTWRVn/bIAAKt7hMqwAEBAAP2QAhB0Y96AAACACCAAlISgpqe0
-po0DIaDynqAkpDRP1ANAhiYNSPR8VchKhAz0AK59+DA6FcMKBggOARIJdVHL
-DGllrjs20ATUgR1HmccBX3EhoMnpMJaNyggmxgLDMz54lBnBTJO/1L1lbMS4
-l4/V8LDoe90yiWJhOJvIypgEfxdyRThQkBVn/bI=
-====
-"
+"" ""
 SKIP=
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
 mkdir tar.tempdir && cd tar.tempdir || exit 1
 # And same with -k
-optional UUDECODE FEATURE_TAR_AUTODETECT FEATURE_SEAMLESS_BZ2
+optional FEATURE_TAR_CREATE
 testing "tar -k does not extract into symlinks" "\
->>/tmp/passwd && uudecode -o input && tar xf input -k 2>&1 && rm passwd; cat /tmp/passwd; echo \$?
+mk_attack_tar && tar xf input -k 2>&1 | sed \"s|\$T|T|\"; cat \$T/passwd; echo \$?; rm -r \$T
 " "\
-tar: can't create symlink 'passwd' to '/tmp/passwd': File exists
+tar: can't create symlink 'passwd' to 'T/passwd': File exists
 0
 " \
-"" "\
-begin-base64 644 attack.tar.bz2
-QlpoOTFBWSZTWRVn/bIAAKt7hMqwAEBAAP2QAhB0Y96AAACACCAAlISgpqe0
-po0DIaDynqAkpDRP1ANAhiYNSPR8VchKhAz0AK59+DA6FcMKBggOARIJdVHL
-DGllrjs20ATUgR1HmccBX3EhoMnpMJaNyggmxgLDMz54lBnBTJO/1L1lbMS4
-l4/V8LDoe90yiWJhOJvIypgEfxdyRThQkBVn/bI=
-====
-"
+"" ""
 SKIP=
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
