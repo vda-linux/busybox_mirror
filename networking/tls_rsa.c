@@ -171,7 +171,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 			unsigned char *out, uint32 *outlen, psRsaKey_t *key, int32 type,
 			void *data)
 {
-	pstm_int		tmp, tmpa, tmpb, rinv;
+	pstm_int		tmp, tmpa, tmpb, rinv, blinded;
 	int32			res;
 	uint32			x;
 
@@ -181,7 +181,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 //		return PS_ARG_FAIL;
 //	}
 
-	tmp.dp = tmpa.dp = tmpb.dp = rinv.dp = NULL;
+	tmp.dp = tmpa.dp = tmpb.dp = rinv.dp = blinded.dp = NULL;
 
 	/* Init and copy into tmp */
 	if (pstm_init_for_read_unsigned_bin(pool, &tmp, inlen + sizeof(pstm_digit))
@@ -222,6 +222,8 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 			if (pstm_exptmod(pool, &rinv, &key->e, &key->N, &tmpb) != PS_SUCCESS
 			 || pstm_mulmod(pool, &tmp, &tmpb, &key->N, &tmp) != PS_SUCCESS
 			 || pstm_invmod_odd(&rinv, &key->N, &rinv) != PS_SUCCESS
+			 || pstm_init_size(pool, &blinded, key->N.used) != PS_SUCCESS
+			 || pstm_copy(&tmp, &blinded) != PS_SUCCESS
 			) {
 				psTraceCrypto("decrypt error: blinding\n");
 				goto error;
@@ -253,19 +255,20 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 				psTraceCrypto("decrypt error: pstm_add tmp \n");
 				goto error;
 			}
-			if (pstm_mulmod(pool, &tmp, &rinv, &key->N, &tmp) != PS_SUCCESS) {
-				psTraceCrypto("decrypt error: unblinding\n");
-				goto error;
-			}
 			/* bbox: check that tmp^e mod N gives the input back.
 			 * If one of the two halves above went wrong (e.g. due to
 			 * a hardware fault), the result can reveal the private key.
+			 * Checked while still blinded, so that its time does not
+			 * depend on the result either.
 			 */
 			if (pstm_exptmod(pool, &tmp, &key->e, &key->N, &tmpa) != PS_SUCCESS
-			 || pstm_read_unsigned_bin(&tmpb, (unsigned char *)in, inlen) != PS_SUCCESS
-			 || pstm_cmp(&tmpa, &tmpb) != PSTM_EQ
+			 || pstm_cmp(&tmpa, &blinded) != PSTM_EQ
 			) {
 				psTraceCrypto("decrypt error: CRT result check failed\n");
+				goto error;
+			}
+			if (pstm_mulmod(pool, &tmp, &rinv, &key->N, &tmp) != PS_SUCCESS) {
+				psTraceCrypto("decrypt error: unblinding\n");
 				goto error;
 			}
 		} else {
@@ -318,6 +321,7 @@ done:
 		pstm_clear(&tmpa);
 		pstm_clear(&tmpb);
 		pstm_clear(&rinv);
+		pstm_clear(&blinded);
 	}
 	pstm_clear(&tmp);
 	return res;
