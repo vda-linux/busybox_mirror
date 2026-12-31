@@ -60,7 +60,8 @@ sleep 8 >/dev/null &
 #SLEEP_PID=$!
 #trap 'echo GOT_SIGALRM >sigalrm_got.txt; kill $SLEEP_PID 2>/dev/null; exit' ALRM
 #^^^ we can just let sleep exit on its own when complete
-trap 'echo GOT_SIGALRM >sigalrm_got.txt; exit' ALRM
+# (the client must get its 502 even if the CGI does not exit at once)
+trap 'sleep 0.3; echo GOT_SIGALRM >sigalrm_got.txt; exit' ALRM
 wait # should be interrupted by the signal
 EOF
 chmod +x http/cgi-bin/die.cgi
