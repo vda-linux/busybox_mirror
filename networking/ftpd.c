@@ -851,6 +851,8 @@ handle_size_or_mdtm(int need_size)
 	if (!G.ftp_arg
 	 || stat(G.ftp_arg, &statbuf) != 0
 	 || !S_ISREG(statbuf.st_mode)
+	 /* fails if the year does not fit into an int: */
+	 || (!need_size && !gmtime_r(&statbuf.st_mtime, &broken_out))
 	) {
 		WRITE_ERR(FTP_FILEFAIL);
 		return;
@@ -858,7 +860,6 @@ handle_size_or_mdtm(int need_size)
 	if (need_size) {
 		sprintf(buf, STR(FTP_STATFILE_OK)" %"OFF_FMT"u\r\n", statbuf.st_size);
 	} else {
-		gmtime_r(&statbuf.st_mtime, &broken_out);
 		sprintf(buf, STR(FTP_STATFILE_OK)" %04u%02u%02u%02u%02u%02u\r\n",
 			broken_out.tm_year + 1900,
 			broken_out.tm_mon + 1,

@@ -1,0 +1,36 @@
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD CONFIG_NC CONFIG_TIMEOUT
+
+# If the year of the mtime does not fit into an int, MDTM must fail,
+# not send what happens to be on the stack.
+
+mtime=67768036191676800
+trap 'rm -rf /dev/shm/ftpd.$$' EXIT
+# ext4 can't store this mtime, tmpfs and btrfs can. touch can't always
+# set it (glibc's mktime() fails), tar can.
+for dir in ftp /dev/shm/ftpd.$$; do
+	mkdir -p $dir
+	busybox uudecode -o - <<EOF | busybox tar xz -C $dir || true
+begin-base64 644 file.tar.gz
+H4sIAAAAAAACA0vLzElloDEwAAIzExMwDQToNJjdAFL44dDqmpCVDQaGQGjMoGDAQAdQWlySWAR0
+CsMoGAWjYBSMLAAAxw63tAAGAAA=
+====
+EOF
+	test "`stat -c %Y $dir/file`" != $mtime || break
+done
+if test "`stat -c %Y $dir/file`" != $mtime; then
+	echo "UNTESTED: no filesystem which can store the mtime"
+	exit 0
+fi
+touch -d @1000000000 $dir/ordinary
+
+busybox tcpsvd local:socket 0 busybox ftpd -A $dir &
+trap "kill $!; rm -rf /dev/shm/ftpd.$$" EXIT
+sleep 0.3
+printf 'MDTM ordinary\r\nMDTM file\r\nQUIT\r\n' \
+	| busybox timeout 10 busybox nc local:socket | tr -d '\r' >replies
+diff - replies <<'EOF'
+220 Operation successful
+213 20010909014640
+550 Error
+221 Operation successful
+EOF
