@@ -183,10 +183,14 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 		for (n = 0; n < x; n++) {
 			pstm_digit d;
 			i = n / sizeof(pstm_digit);
-			d = tmp.dp[i] & (0 - (pstm_digit)(i < (uint32)tmp.used));
+			d = (i - (uint32)tmp.used) >> 31; /* i < tmp.used */
+			hide_value(d);
+			d = tmp.dp[i] & (0 - d);
 			out[x - 1 - n] = d >> (8 * (n % sizeof(pstm_digit)));
 		}
 	}
+	/* pstm_clear() clears only the used digits: make it all of them */
+	tmp.used = tmp.alloc;
 	/* Clean up and return */
 	res = PS_SUCCESS;
 	goto done;
@@ -355,7 +359,10 @@ int32 FAST_FUNC psRsaDecryptPriv(psPool_t *pool, psRsaKey_t *key,
 	for (i = 2; i < zero; i++)
 		bad |= ((unsigned)in[i] - 1) >> 8; /* nonzero if in[i] == 0 */
 	/* good = ~0 if bad == 0, else 0 */
-	good = ((bad | (0 - bad)) >> (sizeof(bad) * 8 - 1)) - 1;
+	bad |= 0 - bad;
+	hide_value(bad);
+	good = (bad >> (sizeof(bad) * 8 - 1)) - 1;
+	hide_value(good);
 	for (i = 0; i < outlen; i++)
 		out[i] ^= (out[i] ^ in[zero + 1 + i]) & good;
 
