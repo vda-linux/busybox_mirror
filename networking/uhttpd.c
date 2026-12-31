@@ -1874,8 +1874,9 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 					// No body to forward: the CGI sees EOF on stdin at once
 					ioloop_flow12_drop_write_fd(c);
 				} else
-				if (c->rdlen != 0) {
-					// Body bytes are already buffered: forward them now
+				if (c->rdlen != 0 IF_FEATURE_UHTTPD_HTTPS(|| c->tls)) {
+					// Body bytes are already buffered (in rdbuf[],
+					// or in the TLS layer): forward them now
 					cgi_write_stdin(c);
 				}
 				cgi_set_polling_return_0(c);
@@ -2287,10 +2288,12 @@ static int http_send_to_net(void *this)
 		if (c->state == CS_READ_REQ && !try_to_handle_request(c)) {
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 			// TLS: pipelined request bytes may sit in the TLS
-			// layer's clear window while the socket is idle:
+			// layer's clear window, or in records it has read
+			// but not decrypted yet, while the socket is idle:
 			// pull them before deciding to poll the socket
 			if (c->tls
-			 && c->tls->clear_end > c->tls->clear_ofs
+			 && (c->tls->clear_end > c->tls->clear_ofs
+			    || c->tls->inbuf_buffered != 0)
 			) {
 				int n = REQ_BUFSIZE - c->rdlen;
 				if (n > 0) {
@@ -2384,8 +2387,13 @@ static int http_recv_from_net(void *this)
 		if (c->tls) {
 			n = tls_read(c->tls, c->rdbuf + c->rdlen, REQ_BUFSIZE - c->rdlen);
 			if (n <= 0) {
-				if (n == TLS_WANT_READ)
+				if (n == TLS_WANT_READ) {
+					// Needed if the handshake did not have to
+					// wait for data (from accept_new_client(),
+					// or the client was faster than us), else a NOP
+					ioloop_want_read12(c, 1);
 					return 0;
+				}
 				// Premature EOF or error from network
 				return close_conn_return_minus_1(c, /*RST:*/ 0); // -1
 			}
