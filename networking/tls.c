@@ -2534,6 +2534,14 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 // openssl s_server -key key.pem -cert server.pem -debug -tls1_2 -cipher NULL
 // openssl s_client -connect 127.0.0.1:4433 -debug -tls1_2 -cipher NULL-SHA256
 
+static void send_close_notify(tls_state_t *tls)
+{
+	uint8_t *p = tls_get_outbuf(tls, 2);
+	p[0] = 1; // "warning" (IOW: not error)
+	p[1] = 0; // "close_notify"
+	twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
+}
+
 void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 {
 	int inbuf_size;
@@ -2615,8 +2623,10 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 				 */
 				pfds[0].fd = -1;
 				tls_free_outbuf(tls); /* mem usage optimization */
-				if (flags & TLSLOOP_EXIT_ON_LOCAL_EOF)
+				if (flags & TLSLOOP_EXIT_ON_LOCAL_EOF) {
+					send_close_notify(tls);
 					break;
+				}
 					//TODO: if (pfds[1].revents) network has data, do a last read from it before exiting.
 			} else {
 				if (nread == inbuf_size) {
@@ -3692,18 +3702,13 @@ int FAST_FUNC tls_write_flush(tls_state_t *tls)
 // TLS_FATAL: network write error
 int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
 {
-	uint8_t *p;
-
 	if (tls->handshake_step != TLS_HANDSHAKE_STEP_DONE)
 		return TLS_OK; // TLS handshake not finished: NOP
 
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
 
-	p = tls_get_outbuf(tls, 2);
-	p[0] = 1; // "warning" (IOW: not error)
-	p[1] = 0; // "close_notify"
-	twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
+	send_close_notify(tls);
 	return flush_twrite(tls);
 }
 # endif // TLS_ASYNC
