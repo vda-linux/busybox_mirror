@@ -86,7 +86,7 @@ PORT=$((15000 + $$ % 5000))
 mkdir http
 echo "$CERT" >test.pem
 #strace -tt -s99 -ff -o ustrace.log -D \
-uhttpd -f -v -h http -T 10 -p 127.0.0.1:$((PORT+1)) \
+uhttpd -f -vvv -h http -T 10 -p 127.0.0.1:$((PORT+1)) \
 	-s 127.0.0.1:$PORT -C test.pem >uhttpd.log 2>&1 &
 UHPID=$!
 trap 'kill $UHPID 2>/dev/null' EXIT
@@ -97,7 +97,7 @@ printf 'Hello\n' >http/hello.txt
 ok='HTTP/1.1 200 \r\nContent-Type: text/plain\r\nAccept-Ranges: bytes\r\nContent-Length: 6\r\nConnection: close\r\n\r\nHello\n'
 
 printf 'GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
-	| openssl s_client -connect 127.0.0.1:$PORT -quiet 2>/dev/null >RESPONSE.log \
+	| openssl s_client -connect 127.0.0.1:$PORT -quiet 2>s_client_stderr.log >RESPONSE.log \
 	|| die "s_client handshake/GET failed"
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' -e '/^Server: /d' RESPONSE.log >RESPONSE.cmp
 printf "$ok" >EXPECTED.cmp

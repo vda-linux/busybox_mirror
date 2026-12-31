@@ -39,8 +39,6 @@ c=$((ncpu * 2)); test $c -lt 128 && c=128
 # Startup
 mkdir http
 #strace -tt -s99 -ff -o ustrace.log -D \
-#uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
-#strace -tt -s99 -ff -o ustrace.log -D \
 uhttpd -f -h http -p 127.0.0.1:8080 >uhttpd.log 2>&1 &
 UHPID=$!
 trap 'kill $UHPID 2>/dev/null' EXIT
