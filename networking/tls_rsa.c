@@ -85,7 +85,7 @@ int32 psRsaCrypt(psPool_t *pool, const unsigned char *in, uint32 inlen,
 		return PS_FAILURE;
 	}
 	/* Sanity check on the input */
-	if (pstm_cmp(&key->N, &tmp) == PSTM_LT) {
+	if (pstm_cmp(&key->N, &tmp) != PSTM_GT) {
 		res = PS_LIMIT_FAIL;
 		goto done;
 	}

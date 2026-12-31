@@ -492,7 +492,7 @@ static void dump_tls_record(const void *vp, int len)
 void FAST_FUNC tls_get_random(void *buf, unsigned len)
 {
 	if (len != open_read_close("/dev/urandom", buf, len))
-		xfunc_die();
+		tls_crypto_die("can't read /dev/urandom");
 }
 
 #if !TLS_DEBUG_HASH
@@ -613,6 +613,16 @@ static void tls_longjmp(bb_jmp *err)
 {
 	longjmp(err->jmp, 1);
 }
+// Same for the crypto code, which is not given tls->err: this points to it.
+// Set in server functions only. Clients can exit, they have one connection.
+static bb_jmp *crypto_err;
+void FAST_FUNC tls_crypto_die(const char *msg)
+{
+	bb_simple_error_msg(msg);
+	if (crypto_err)
+		tls_longjmp(crypto_err);
+	xfunc_die();
+}
 #define ERRJMP_PARAM bb_jmp *err,
 #define TLS_ERRJMP   &tls->err,
 #define ERRJMP       err,
@@ -691,7 +701,7 @@ static void tls_free_outbuf(tls_state_t *tls)
 static void *tls_get_outbuf(tls_state_t *tls, int len)
 {
 	if (len > TLS_MAX_OUTBUF)
-		xfunc_die();
+		tls_simple_error_msg_and_die("record is too long");
 	len += OUTBUF_PFX + OUTBUF_SFX;
 	if (tls->outbuf_size < len) {
 		tls->outbuf_size = len;
@@ -2221,6 +2231,8 @@ static void send_client_key_exchange(tls_state_t *tls)
 			record->key + 2, sizeof(record->key) - 2,
 			data_param_ignored
 		);
+		if (len < 0)
+			tls_die(); /* message already printed */
 		/* keylen16 exists for RSA (in TLS, not in SSL), but not for some other key types */
 		record->key[0] = len >> 8;
 		record->key[1] = len; // & 0xff implicit
@@ -3064,14 +3076,16 @@ static int get_client_key_exchange(tls_state_t *tls)
 
 	if (!(tls->flags & NEED_EC_KEY)) {
 		/* RSA key exchange */
-		int enckey_len;
+		unsigned enckey_len;
 
 		/* Get the length of the encrypted premaster secret */
 		enckey_len = (key_data[0] << 8) | key_data[1];
 		key_data += 2;
-		dbg("enckey_len:%d len:%d", enckey_len, len);
+		dbg("enckey_len:%u len:%d", enckey_len, len);
 
-		if (enckey_len < 128 || enckey_len > 512) {
+		if (enckey_len != tls->server_ctx->rsa_priv_key.size
+		 || len != 4 + 2 + (int)enckey_len
+		) {
 			tls_simple_error_msg_and_die("bad encrypted premaster length");
 		}
 
@@ -3505,6 +3519,7 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+	crypto_err = &tls->err;
 
 	// If we have unsent handshake data, try to send it
 	if (flush_twrite(tls) == TLS_WANT_WRITE)
@@ -3625,6 +3640,7 @@ int FAST_FUNC tls_read(tls_state_t *tls, void *buf, unsigned len)
 {
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+	crypto_err = &tls->err;
 
 	for (;;) {
 		unsigned avail;
@@ -3663,6 +3679,7 @@ int FAST_FUNC tls_write(tls_state_t *tls, const void *buf, unsigned len)
 {
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+	crypto_err = &tls->err;
 
 	while (len != 0) {
 		unsigned chunk = len;
@@ -3686,6 +3703,7 @@ int FAST_FUNC tls_write_flush(tls_state_t *tls)
 {
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+	crypto_err = &tls->err;
 	return flush_twrite(tls);
 }
 
@@ -3701,6 +3719,7 @@ int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
 
 	if (setjmp(tls->err.jmp))
 		return TLS_FATAL;
+	crypto_err = &tls->err;
 
 	p = tls_get_outbuf(tls, 2);
 	p[0] = 1; // "warning" (IOW: not error)
