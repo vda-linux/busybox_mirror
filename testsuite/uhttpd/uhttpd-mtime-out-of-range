@@ -1,0 +1,115 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA CONFIG_LONG_OPTS
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+"$bb" nc --help >/dev/null || die "No nc applet"
+
+# Prep
+# Per-script test dir: tests can run in parallel
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+# We want pidof/killall to see our processes not all named "busybox",
+# for this to work, they need to be started under their names, not via "busybox APPLET"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+# We want our nc, not the system one: we use "local:SOCKET" peer address
+ln -s -- "$bb" bin/nc
+export PATH="$PWD/bin:$PATH"
+
+# Files with mtimes which an HTTP date can't show. Not every
+# filesystem can store them (ext4 stops at the year 2446): use
+# /dev/shm (tmpfs) if ours can't.
+home="$PWD/http"
+mkdir "$home"
+touch "$home/probe"
+touch -d @253402300800 "$home/probe" 2>/dev/null || true
+if test "`stat -c %Y "$home/probe"`" != 253402300800; then
+	home=`mktemp -d /dev/shm/uhttpd-mtime.XXXXXX 2>/dev/null` || home=
+	if test "$home"; then
+		touch "$home/probe"
+		touch -d @253402300800 "$home/probe" 2>/dev/null || true
+		test "`stat -c %Y "$home/probe"`" = 253402300800 || { rm -rf "$home"; home=; }
+	fi
+	if ! test "$home"; then
+		echo "UNTESTED: ${0##*/}: no filesystem here stores the year 10000"
+		exit 0
+	fi
+	trap 'rm -rf "$home"' EXIT
+fi
+rm "$home/probe"
+printf 'year 10000\n' >"$home/y10000.txt"
+touch -d @253402300800 "$home/y10000.txt" # 10000-01-01: 5-digit year
+printf 'too late\n' >"$home/late.txt"
+touch -d @100000000000000000 "$home/late.txt" # gmtime() fails
+printf 'too early\n' >"$home/early.txt"
+touch -d @-100000000000000000 "$home/early.txt"
+
+# Startup
+#strace -tt -s99 -ff -o ustrace.log -D \
+uhttpd -f -v -h "$home" -p local:uhttpd.socket --workers 1 >uhttpd.log 2>&1 &
+UHPID=$!
+trap 'kill $UHPID 2>/dev/null; test "$home" = "$PWD/http" || rm -rf "$home"' EXIT
+sleep 0.1
+test -S uhttpd.socket || die "No uhttpd.socket??"
+
+# Tests
+# Such a file gets the current time as Last-Modified (RFC 9110 8.8.2.1
+# says so for a future mtime), not a 5-digit year (which overflowed
+# a stack buffer), and the worker must not die (it did when gmtime()
+# returned NULL).
+get() { # get FILE BODY
+	printf 'GET /%s HTTP/1.1\r\nConnection: close\r\n\r\n' "$1" \
+		| nc local:uhttpd.socket >RESPONSE.log || true
+	if ! head -n1 RESPONSE.log | grep -q '^HTTP/1.1 200 '; then
+		echo "--- got ($1):"; od -c RESPONSE.log | head -n20
+		die "FAIL: $1 was not served"
+	fi
+	if ! grep -q '^Last-Modified: [A-Z][a-z][a-z], [0-9][0-9] [A-Z][a-z][a-z] [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] GMT'"$(printf '\r')"'$' RESPONSE.log; then
+		echo "--- got ($1):"; cat RESPONSE.log
+		die "FAIL: $1: bad Last-Modified"
+	fi
+	test "`tail -n1 RESPONSE.log`" = "$2" || die "FAIL: $1: wrong body"
+}
+get y10000.txt 'year 10000'
+get late.txt 'too late'
+get early.txt 'too early'
+
+# The directory listing shows no date for them, and all three files
+printf 'GET / HTTP/1.1\r\nConnection: close\r\n\r\n' \
+	| nc local:uhttpd.socket >RESPONSE.log || true
+head -n1 RESPONSE.log | grep -q '^HTTP/1.1 200 ' || die "FAIL: no directory listing"
+for f in y10000.txt late.txt early.txt; do
+	grep -q "<a href='$f'>$f</a><td class=sz>[0-9]*<td class=dt>\$" RESPONSE.log \
+		|| { cat RESPONSE.log; die "FAIL: listing: no $f, or it has a date"; }
+done
+
+if grep 'exited' uhttpd.log; then
+	die "FAIL: the worker died"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+test "$home" = "$PWD/http" || rm -rf "$home"
+# FYI for the user (not considered an error): "did my other tests erroneously left running test servers?"
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true # don't exit with possibly nonzero exitcode of "test"
