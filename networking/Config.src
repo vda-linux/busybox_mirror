@@ -84,20 +84,34 @@ config FEATURE_TLS_SHA1
 	considered possibly insecure (although not yet definitely broken).
 
 config FEATURE_TLS_X86_AES
-	bool "Use X86 AES instructions if detected"
+	bool "Use X86 AES instructions if detected (350 bytes)"
 	default y
 	depends on TLS
 	help
-	On x86, this adds ~1k bytes of code. This speeds up HTTPS
-	by at least x3, often more.
+	On x86, this speeds up HTTPS by nearly an order of magnitude
+	for AES-CBC ciphers.
+	Enabling SHA1_HWACCEL and SHA256_HWACCEL in library settings
+	is also recommended, otherwise AES-CBC will be
+	about 3 times slower than with those options enabled.
 
 config FEATURE_TLS_X86_PCLMUL
-	bool "Use X86 PCLMUL instructions if detected"
+	bool "Use X86 PCLMUL instructions if detected (470 bytes)"
 	default y
 	depends on TLS
 	help
-	On x86, use PCLMULQDQ for AES-GCM.
-	This adds ~0.5k bytes of code.
+	On x86, use PCLMULQDQ in AES-GCM ciphers.
+	AES-GCM ciphers will be slow if this is not enabled,
+	even if TLS_X86_AES is enabled - most of the time
+	will be spent in GHASH calculations.
+
+config FEATURE_TLS_UNROLL_CTR
+	bool "Unrolled AES-CTR code (170 bytes)"
+	default n
+	depends on TLS
+	help
+	This theoretically can be faster, but in testing
+	it wasn't conclusive. The option is retained
+	to make experimenting easier.
 
 INSERT
 

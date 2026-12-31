@@ -163,7 +163,7 @@ static void aes_encrypt_one_block_x86(struct tls_aes *aes, const void *data, voi
 	put_unaligned128(dst, state);
 }
 
-#if TLS_HAS_AES_CTR
+#if ENABLE_FEATURE_TLS_UNROLL_CTR
 static vector128 aesenc_once(struct tls_aes *aes, vector128 state)
 {
 	unsigned i;
@@ -599,7 +599,7 @@ void FAST_FUNC aes_encrypt_one_block(struct tls_aes *aes, const void *data, void
 	memcpy16(ct, astate);
 }
 
-#if TLS_HAS_AES_CTR
+#if ENABLE_FEATURE_TLS_UNROLL_CTR
 // CTR mode (used by AES-GCM). nonce is the 16-byte counter block,
 // its big-endian 32-bit counter at nonce[12] is incremented per
 // 16-byte block and is left pointing past the last block used.

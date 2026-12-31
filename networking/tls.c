@@ -1025,7 +1025,7 @@ static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 	/* seq64 is not used later in this func, can increment here */
 	tls->write_seq64_be = SWAP_BE64(1 + SWAP_BE64(t64));
 
-	if (!TLS_HAS_AES_CTR) {
+	if (!ENABLE_FEATURE_TLS_UNROLL_CTR) {
 		unsigned remaining = size;
 		unsigned cnt = 1;
 		while (remaining != 0) {
@@ -1207,7 +1207,7 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 				tls_error_msg_and_die("GCM: bad record mac");
 	}
 
-	if (!TLS_HAS_AES_CTR) {
+	if (!ENABLE_FEATURE_TLS_UNROLL_CTR) {
 		unsigned cnt;
 		unsigned remaining;
 		cnt = 1;
