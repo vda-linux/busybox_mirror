@@ -26,7 +26,7 @@ static void dump_hex(const char *fmt, const void *vp, int len)
 # define dump_hex(...) ((void)0)
 #endif
 
-typedef uint32_t sp_digit;
+typedef bb__aliased_uint32_t sp_digit; /* 64-bit code accesses them as uint64_t's */
 typedef int32_t signed_sp_digit;
 
 /* 64-bit optimizations:
