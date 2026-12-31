@@ -122,13 +122,12 @@ int FAST_FUNC update_passwd(const char *filename,
 	sfx_char = &fnamesfx[strlen(fnamesfx)-1];
 	name_colon = xasprintf("%s:", name ? name : "");
 
-	if (shadow)
-		old_fp = fopen(filename, "r+");
-	else
-		old_fp = fopen_or_warn(filename, "r+");
+	old_fp = fopen(filename, "r+");
 	if (!old_fp) {
-		if (shadow)
+		if (shadow && errno == ENOENT)
 			ret = 0; /* missing shadow is not an error */
+		else
+			bb_simple_perror_msg(filename);
 		goto free_mem;
 	}
 	old_fd = fileno(old_fp);
