@@ -81,6 +81,17 @@ post --post-file file $url
 test -e open || die "FAIL: wget closed the connection for writing"
 rm open
 
+cat file | post --post-file - $url $url
+cmp -s file body1 || die "FAIL: POST data from a pipe"
+cmp -s file body2 || die "FAIL: POST data from a pipe for the second URL"
+post --post-file - $url $url <file
+cmp -s file body1 || die "FAIL: POST data from stdin"
+cmp -s file body2 || die "FAIL: POST data from stdin for the second URL"
+mkfifo fifo
+cat file >fifo &
+post --post-file fifo $url
+cmp -s file body1 || die "FAIL: POST data from a FIFO"
+
 post --post-data 'a=1&b=2' $url $url
 test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data for the second URL"
 

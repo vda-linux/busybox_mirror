@@ -265,6 +265,7 @@ struct globals {
 #if ENABLE_FEATURE_WGET_LONG_OPTIONS
 	char *post_str;
 	char *post_ptr; // what is not sent yet of post_str
+	size_t post_len; // length of post_str if it was read from a pipe or stdin
 	char *post_file;
 	int post_fd; // fd of --post-file
 	unsigned long long post_size; // remaining bytes to send (post_str or post_file)
@@ -1422,14 +1423,20 @@ static void download_one_url(const char *url)
 		if (G.post_file) {
 			G.post_fd = xopen_stdin(G.post_file);
 			G.post_size = xfstat_size(G.post_fd, G.post_file);
-			if (G.post_size == 0)
-				close(G.post_fd);
 			//G.post_str = NULL; // already is, ensured by main()
-			goto send_post_headers;
+			if (G.post_size != 0 && G.post_fd != STDIN_FILENO)
+				goto send_post_headers;
+			// Pipes have no size, and stdin can be read only once:
+			// use post_str (for the next URLs, too)
+			G.post_len = INT_MAX - 4095;
+			G.post_str = xmalloc_read(G.post_fd, &G.post_len);
+			if (!G.post_str)
+				bb_simple_perror_msg_and_die(G.post_file);
+			G.post_file = NULL;
 		}
 		if (G.post_str) {
 			G.post_ptr = G.post_str;
-			G.post_size = strlen(G.post_str);
+			G.post_size = G.post_len ? G.post_len : strlen(G.post_str);
  send_post_headers:
 			/* If user did not override it... */
 			if (!USR_HEADER_CONTENT_TYPE) {
