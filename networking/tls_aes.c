@@ -125,7 +125,7 @@ static uint32_t Subword(uint32_t x)
 
 // This function produces Nb(Nr+1) round keys.
 // The round keys are used in each round to decrypt the states.
-static int KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
+int FAST_FUNC aes_KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
 {
 	// Rcon[i] is x^i in GF(2^8), where x^i is represented by (1<<i).
 	// AES uses reduction polynomial x^8 + x^4 + x^3 + x + 1,
@@ -146,8 +146,10 @@ static int KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
 	words_RoundKey = 28 + key_len;
 
 	// The first round key is the key itself.
+	// Words hold key bytes in sequential (little-endian) order,
+	// so that AES-NI can load round keys without byte swapping.
 	for (i = 0; i < words_key; i++)
-		RoundKey[i] = get_unaligned_be32((uint32_t*)key + i);
+		RoundKey[i] = get_unaligned_le32((uint32_t*)key + i);
 	// i == words_key now
 
 	// All other round keys are found from the previous round keys.
@@ -157,10 +159,10 @@ static int KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len)
 
 		tempa = RoundKey[i - 1];
 		if (j == 0) {
-			// RotWord(): rotates the 4 bytes in a word to the left once.
-			tempa = (tempa << 8) | (tempa >> 24);
+			// RotWord(): [a0,a1,a2,a3] -> [a1,a2,a3,a0]
+			tempa = (tempa >> 8) | (tempa << 24);
 			tempa = Subword(tempa);
-			tempa ^= (uint32_t)Rcon[k] << 24;
+			tempa ^= Rcon[k];
 		} else if (words_key > 6 && j == 4) {
 			tempa = Subword(tempa);
 		}
@@ -189,10 +191,10 @@ static void AddRoundKey(state_t astate[16], const uint32_t *RoundKeys)
 
 	for (i = 0; i < 16; i += 4) {
 		uint32_t n = *RoundKeys++;
-		astate[i + 0] ^= (n >> 24);
-		astate[i + 1] ^= (n >> 16) & 255;
-		astate[i + 2] ^= (n >> 8) & 255;
-		astate[i + 3] ^= n & 255;
+		astate[i + 0] ^= n;
+		astate[i + 1] ^= (n >> 8) & 255;
+		astate[i + 2] ^= (n >> 16) & 255;
+		astate[i + 3] ^= (n >> 24);
 	}
 }
 
@@ -348,11 +350,6 @@ static void aes_encrypt_1(struct tls_aes *aes, state_t astate[16])
 		MixColumns(astate);
 	}
 	AddRoundKey(astate, RoundKey);
-}
-
-void FAST_FUNC aes_setkey(struct tls_aes *aes, const void *key, unsigned key_len)
-{
-	aes->rounds = KeyExpansion(aes->key, key, key_len);
 }
 
 void FAST_FUNC aes_encrypt_one_block(struct tls_aes *aes, const void *data, void *dst)

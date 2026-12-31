@@ -6,7 +6,12 @@
  * Selected few declarations for AES.
  */
 
-void aes_setkey(struct tls_aes *aes, const void *key, unsigned key_len) FAST_FUNC;
+int FAST_FUNC aes_KeyExpansion(uint32_t *RoundKey, const void *key, unsigned key_len);
+// ^^^ only used in this public API:
+static ALWAYS_INLINE void aes_setkey(struct tls_aes *aes, const void *key, unsigned key_len)
+{
+	aes->rounds = aes_KeyExpansion(aes->key, key, key_len);
+}
 
 void aes_encrypt_one_block(struct tls_aes *aes, const void *data, void *dst) FAST_FUNC;
 
