@@ -3057,6 +3057,7 @@ static int get_client_key_exchange(tls_state_t *tls)
 	record = (void*)(tls->inbuf + RECHDR_LEN);
 
 	if (record->type != HANDSHAKE_CLIENT_KEY_EXCHANGE) {
+ bad_record:
 		bad_record_die(tls, "'client key exchange'", len);
 	}
 	dbg("<< CLIENT_KEY_EXCHANGE");
@@ -3109,6 +3110,9 @@ static int get_client_key_exchange(tls_state_t *tls)
 		client_pubkey = key_data;
 
 		dbg("ECDHE: client pubkey_len:%d", pubkey_len);
+
+		if (len != 4 + 1 + pubkey_len)
+			goto bad_record;
 
 		/* Compute shared secret using client's public key and our private key */
 		if (tls->flags & USE_EC_CURVE_X25519) {

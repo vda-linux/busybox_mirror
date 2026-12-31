@@ -1,0 +1,48 @@
+#!/bin/sh
+
+# A ClientKeyExchange which ends before the client's x25519 key: ssl_server
+# must refuse it, and not take the key from what follows in its input buffer.
+
+# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
+command -v openssl >/dev/null || die "openssl binary needed to create a certificate"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir"
+cd "$testdir"
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
+	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
+cat key.pem cert.pem >test.pem
+
+{
+	# ClientHello: TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256, group x25519
+	printf '\026\003\001\000\067\001\000\000\063\003\003%032d\000\000\002\300\047\001\000' 0
+	printf '\000\010\000\012\000\004\000\002\000\035'
+	# ClientKeyExchange: only the length of the key
+	printf '\026\003\003\000\005\020\000\000\041\040'
+} >client.bin
+
+# Test
+"$bb" ssl_server -f test.pem cat <client.bin >server.bin 2>err.log \
+	&& die "FAIL: no error"
+grep -q "expecting 'client key exchange'" err.log || {
+	cat err.log
+	die "FAIL: a different error"
+}
+
+echo "PASS: ${0##*/}"
