@@ -200,7 +200,7 @@ static NOINLINE vector128 bitrev128(vector128 v)
 void FAST_FUNC aesgcm_arch_init(tls_state_t *tls)
 {
 	vector128 t;
-	if (is_pclmulqdq_supported() > 0) {
+	if (is_pclmulqdq_supported_flag()) {
 		t = bitrev128(get_unaligned128(tls->H_tx));
 		put_unaligned128(tls->H_tx, t);
 		t = bitrev128(get_unaligned128(tls->H_rx));
@@ -367,7 +367,7 @@ void FAST_FUNC aesgcm_GHASH(byte* h,
     //was: byte* h = aes->H_tx;
 
 #if X86_PCLMUL
-	if (is_pclmulqdq_supported() > 0) {
+	if (is_pclmulqdq_supported_flag()) {
 		aesgcm_GHASH_x86(h, a, c, cSz, s);
 		return;
 	}

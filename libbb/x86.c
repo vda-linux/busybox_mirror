@@ -71,4 +71,11 @@ int8_t FAST_FUNC detect_x86_aes_pclmul(int want_aesni)
 	return want_aesni ? aes : ecx;
 }
 
+void FAST_FUNC detect_x86(void)
+{
+	if (!(x86_crypto_bits & 3))
+		detect_x86_shaNI();
+	if (!(x86_crypto_bits & 0xf0))
+		detect_x86_aes_pclmul(0);
+}
 #endif

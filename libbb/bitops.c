@@ -32,6 +32,11 @@ void FAST_FUNC xorbuf(void *dst, const void *src, unsigned count)
 	xorbuf_3(dst, dst, src, count);
 }
 
+void FAST_FUNC xorbuf16_3(void *dst, const void *src1, const void *src2)
+{
+	xorbuf_3(dst, src1, src2, 16);
+}
+
 void FAST_FUNC xorbuf16_aligned_long(void *dst, const void *src)
 {
 #if defined(__SSE__) /* any x86_64 has it */

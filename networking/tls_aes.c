@@ -40,6 +40,27 @@
  */
 #include "tls.h"
 
+#define memcpy16(a,b) memcpy((a),(b),16)
+
+#if 0
+static NOINLINE void memcpy16_3(void *dst1, void *dst2, const void *src)
+{
+	long *d1 = dst1;
+	long *d2 = dst2;
+	const long *s = src;
+	d1[0] = d2[0] = s[0];
+#if LONG_MAX <= 0x7fffffffffffffff
+	d1[1] = d2[1] = s[1];
+#if LONG_MAX == 0x7fffffff
+	d1[2] = d2[2] = s[2];
+	d1[3] = d2[3] = s[3];
+#endif
+#endif
+}
+#else
+# define memcpy16_3(d2,d1,s) do { memcpy16(d1,s); memcpy16(d2,s); } while(0)
+#endif
+
 //
 // Faster routines for x86
 //
@@ -87,6 +108,24 @@ static ALWAYS_INLINE vector128 aesdeclast(vector128 dest_xmm, vector128 src_xmm_
 	);
 	return dest_xmm;
 }
+// Workaround: explicit function for aligned arg
+static ALWAYS_INLINE vector128 aesdec_with_aligned_arg(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesdec %1,%0"
+	: "+x" (dest_xmm)
+	: "xm" (src_xmm_mem)
+	);
+	return dest_xmm;
+}
+// Workaround: explicit function for aligned arg
+static ALWAYS_INLINE vector128 aesdeclast_with_aligned_arg(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesdeclast %1,%0"
+	: "+x" (dest_xmm)
+	: "xm" (src_xmm_mem)
+	);
+	return dest_xmm;
+}
 static ALWAYS_INLINE vector128 aesimc(vector128 src_xmm_mem)
 {
 	vector128 dest_xmm;
@@ -97,7 +136,7 @@ static ALWAYS_INLINE vector128 aesimc(vector128 src_xmm_mem)
 	return dest_xmm;
 }
 
-#define KEY128(i)    (*(vector128u*)(aes->key + 4*(i)))
+#define KEY128(i) (*(vector128u*)(((uint8_t*)aes->key) + 16*(i)))
 
 // Build the AES-NI decryption key schedule:
 // reverse order + InvMixColumns on middle rounds
@@ -172,10 +211,10 @@ static void aes_ctr_crypt_x86(struct tls_aes *aes, void *nonce,
 }
 #endif
 
-/* NB: iv is const here:
- * the C versions copy it to a local and never store back,
- * and callers (tls.c) rely on that - e.g. the explicit IV
- * placed in the outgoing record must not be overwritten. */
+// NB: iv is const here:
+// the C versions copy it to a local and never store back,
+// and callers (tls.c) rely on that - e.g. the explicit IV
+// placed in the outgoing record must not be overwritten.
 static void aes_cbc_encrypt_x86(struct tls_aes *aes, const void *iv,
 		const void *data, size_t len, void *dst)
 {
@@ -202,20 +241,22 @@ static void aes_cbc_encrypt_x86(struct tls_aes *aes, const void *iv,
 static void aes_cbc_decrypt_x86(struct tls_aes *aes, const void *iv,
 		const void *data, size_t len, void *dst)
 {
-	vector128 dkeys[15];
+	vector128 dkeys[15] ALIGNED(16);
 	vector128 prev, state, ct;
 	unsigned rounds = aes->rounds;
 	unsigned i;
 
+//TODO: can we do this just once?
 	load_keys_for_decrypt(aes, dkeys);
+
 	prev = get_unaligned128(iv);
 	while (len >= 16) {
 		ct = get_unaligned128(data);
 		// Inverse cipher
 		state = ct ^ dkeys[0];
 		for (i = 1; i < rounds; i++)
-			state = aesdec(state, dkeys[i]);
-		state = aesdeclast(state, dkeys[rounds]);
+			state = aesdec_with_aligned_arg(state, dkeys[i]);
+		state = aesdeclast_with_aligned_arg(state, dkeys[rounds]);
 		// CBC unchaining
 		state = state ^ prev;
 		put_unaligned128(dst, state);
@@ -546,19 +587,16 @@ void FAST_FUNC aes_encrypt_one_block(struct tls_aes *aes, const void *data, void
 	state_t astate[16];
 	const uint8_t *pt = data;
 	uint8_t *ct = dst;
-	unsigned i;
 
 #if X86_AES
-	if (is_aesNI_supported() > 0) {
+	if (is_aesNI_supported_flag()) {
 		aes_encrypt_one_block_x86(aes, data, dst);
 		return;
 	}
 #endif
-	for (i = 0; i < 16; i++)
-		astate[i] = pt[i];
+	memcpy16(astate, pt);
 	aes_encrypt_1(aes, astate);
-	for (i = 0; i < 16; i++)
-		ct[i] = astate[i];
+	memcpy16(ct, astate);
 }
 
 #if TLS_HAS_AES_CTR
@@ -570,7 +608,7 @@ void FAST_FUNC aes_ctr_crypt(struct tls_aes *aes, void *nonce,
 		const void *src, size_t len, void *dst)
 {
 #if X86_AES
-	if (is_aesNI_supported() > 0) {
+	if (is_aesNI_supported_flag()) {
 		aes_ctr_crypt_x86(aes, nonce, src, len, dst);
 		return;
 	}
@@ -598,25 +636,22 @@ void FAST_FUNC aes_cbc_encrypt(struct tls_aes *aes, const void *iv, const void *
 	uint8_t *ct = dst;
 
 #if X86_AES
-	if (is_aesNI_supported() > 0) {
+	if (is_aesNI_supported_flag()) {
 		aes_cbc_encrypt_x86(aes, iv, data, len, dst);
 		return;
 	}
 #endif
-	memcpy(iv2, iv, 16);
+	memcpy16(iv2, iv);
 	while (len > 0) {
 		{
 			/* almost aes_encrypt_one_block(aes, pt, ct);
 			 * but xor'ing of IV with plaintext[] is combined
 			 * with plaintext[] -> astate[]
 			 */
-			int i;
 			state_t astate[16];
-			for (i = 0; i < 16; i++)
-				astate[i] = pt[i] ^ iv2[i];
+			xorbuf16_3(astate, pt, iv2);
 			aes_encrypt_1(aes, astate);
-			for (i = 0; i < 16; i++)
-				iv2[i] = ct[i] = astate[i];
+			memcpy16_3(ct, iv2, astate);
 		}
 		ct += 16;
 		pt += 16;
@@ -646,16 +681,12 @@ static void aes_decrypt_1(struct tls_aes *aes, state_t astate[16])
 static void aes_decrypt_one_block(struct tls_aes *aes, const void *data, void *dst)
 {
 	state_t astate[16];
-	unsigned i;
-
 	const uint8_t *ct = data;
 	uint8_t *pt = dst;
 
-	for (i = 0; i < 16; i++)
-		astate[i] = ct[i];
+	memcpy16(astate, ct);
 	aes_decrypt_1(aes, astate);
-	for (i = 0; i < 16; i++)
-		pt[i] = astate[i];
+	memcpy16(pt, astate);
 }
 #endif
 
@@ -669,25 +700,22 @@ void FAST_FUNC aes_cbc_decrypt(struct tls_aes *aes, const void *iv, const void *
 	const uint8_t *ct = data;
 
 #if X86_AES
-	if (is_aesNI_supported() > 0) {
+	if (is_aesNI_supported_flag()) {
 		aes_cbc_decrypt_x86(aes, iv, data, len, dst);
 		return;
 	}
 #endif
-	ivbuf = memcpy(iv2, iv, 16);
+	ivbuf = memcpy16(iv2, iv);
 	while (len) {
 		ivnext = (ivbuf==iv2) ? iv3 : iv2;
 		{
 			/* almost aes_decrypt_one_block(aes, ct, pt)
 			 * but xor'ing of ivbuf is combined with astate[] -> plaintext[]
 			 */
-			int i;
 			state_t astate[16];
-			for (i = 0; i < 16; i++)
-				ivnext[i] = astate[i] = ct[i];
+			memcpy16_3(ivnext, astate, ct);
 			aes_decrypt_1(aes, astate);
-			for (i = 0; i < 16; i++)
-				pt[i] = astate[i] ^ ivbuf[i];
+			xorbuf16_3(pt, astate, ivbuf);
 		}
 		ivbuf = ivnext;
 		ct += 16;

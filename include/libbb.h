@@ -406,6 +406,7 @@ typedef struct {
 extern int8_t x86_crypto_bits;
 int8_t detect_x86_shaNI(void) FAST_FUNC;
 int8_t detect_x86_aes_pclmul(int want_aesni) FAST_FUNC;
+void detect_x86(void) FAST_FUNC;
 
 static ALWAYS_INLINE int8_t is_shaNI_supported(void)
 {
@@ -428,10 +429,35 @@ static ALWAYS_INLINE int8_t is_pclmulqdq_supported(void)
 		return r;
 	return detect_x86_aes_pclmul(0); // same cpuid leaf as AES-NI
 }
+// The above works badly if you call it to dispatch the call
+// immediately on your function's entry - a lot of callee-clobbered
+// argument registers (up to six!) saving/restoring is generated
+// around detect...() calls.
+// In cases like this, arrange to call detect_x86() once,
+// then use these much cheaper accessors:
+static ALWAYS_INLINE int is_shaNI_supported_flag(void)
+{
+	int8_t r = (int8_t)(x86_crypto_bits << 6); // & 0xC0 implicit
+	return r > 0;
+}
+static ALWAYS_INLINE int is_aesNI_supported_flag(void)
+{
+	int8_t r = (int8_t)((x86_crypto_bits /*<< 0*/) & 0xC0);
+	return r > 0;
+}
+static ALWAYS_INLINE int is_pclmulqdq_supported_flag(void)
+{
+	int8_t r = (int8_t)((x86_crypto_bits << 2) & 0xC0);
+	return r > 0;
+}
 #else
-#define is_shaNI_supported()      (-1)
-#define is_aesNI_supported()      (-1)
-#define is_pclmulqdq_supported()  (-1)
+#define detect_x86()               ((void)0)
+#define is_shaNI_supported()       (-1)
+#define is_aesNI_supported()       (-1)
+#define is_pclmulqdq_supported()   (-1)
+#define is_shaNI_supported_flag()     0
+#define is_aesNI_supported_flag()     0
+#define is_pclmulqdq_supported_flag() 0
 #endif
 
 #if defined(errno)
@@ -1242,11 +1268,7 @@ typedef struct tls_state {
 #endif
 } tls_state_t;
 
-static inline tls_state_t *new_tls_state(void)
-{
-	tls_state_t *tls = xzalloc(sizeof(*tls));
-	return tls;
-}
+tls_state_t FAST_FUNC *new_tls_state(void);
 void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni);
 void FAST_FUNC tls_handshake_as_server(tls_state_t *tls, const char *pem_filename);
 #define TLSLOOP_EXIT_ON_LOCAL_EOF (1 << 0)
@@ -1531,6 +1553,7 @@ extern const char c_escape_conv_str00[];
 
 void FAST_FUNC xorbuf_3(void *dst, const void *src1, const void *src2, unsigned count);
 void FAST_FUNC xorbuf(void* buf, const void* mask, unsigned count);
+void FAST_FUNC xorbuf16_3(void *dst, const void *src1, const void *src2);
 void FAST_FUNC xorbuf16_aligned_long(void* buf, const void* mask);
 void FAST_FUNC xorbuf64_3_aligned64(void *dst, const void *src1, const void *src2);
 #if BB_UNALIGNED_MEMACCESS_OK

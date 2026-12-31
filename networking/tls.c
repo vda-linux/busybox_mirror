@@ -2447,6 +2447,14 @@ static int get_finished(tls_state_t *tls, const char *expected)
 	return 0;
 }
 
+tls_state_t FAST_FUNC *new_tls_state(void)
+{
+#if X86_AES || X86_PCLMUL
+	detect_x86();
+#endif
+	return xzalloc(sizeof(tls_state_t));
+}
+
 void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 {
 	// Client              RFC 5246                Server
