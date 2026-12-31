@@ -29,9 +29,9 @@
 #define ALLOW_ECDHE_RSA_WITH_AES_128_CBC_SHA256         1
 #define ALLOW_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256       1
 #define ALLOW_ECDHE_RSA_WITH_AES_128_GCM_SHA256         1
-#define ALLOW_RSA_WITH_AES_128_CBC_SHA256       1
-#define ALLOW_RSA_WITH_AES_256_CBC_SHA256       1
-#define ALLOW_RSA_WITH_AES_128_GCM_SHA256       1
+#define ALLOW_RSA_WITH_AES_128_CBC_SHA256               1
+#define ALLOW_RSA_WITH_AES_256_CBC_SHA256               1
+#define ALLOW_RSA_WITH_AES_128_GCM_SHA256               1
 #define ALLOW_CURVE_P256        1
 #define ALLOW_CURVE_X25519      1
 
@@ -1044,7 +1044,7 @@ static void twrite_encrypted_aesgcm(tls_state_t *tls, unsigned size, unsigned ty
 		remaining -= n;
 	}
 
-	aesgcm_GHASH(tls->H, aad, /*sizeof(aad),*/ tls->outbuf + OUTBUF_PFX, size, authtag /*, sizeof(authtag)*/);
+	aesgcm_GHASH(tls->H_tx, aad, /*sizeof(aad),*/ tls->outbuf + OUTBUF_PFX, size, authtag /*, sizeof(authtag)*/);
 	COUNTER(nonce) = htonl(1);
 	aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
 	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
@@ -1164,24 +1164,44 @@ static const char *alert_text(int code)
 static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 {
 #define COUNTER(v) (*(uint32_t*)(v + 12))
-
-	//uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
+	uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
 	uint8_t nonce[12 + 4] ALIGNED_long; /* +4 creates space for AES block counter */
+	uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
 	uint8_t scratch[AES_BLOCK_SIZE] ALIGNED_long; //[16]
-	//uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
 	unsigned remaining;
 	unsigned cnt;
 
-	//memcpy(aad, buf, 8);
-	//aad[8] = type;
-	//aad[9] = TLS_MAJ;
-	//aad[10] = TLS_MIN;
-	//aad[11] = size >> 8;
-	///* set aad[12], and clear aad[13..15] */
-	//COUNTER(aad) = SWAP_LE32(size & 0xff);
+	// AAD = seq(8) | type(1) | ver(2) | len(2), zero-padded to [16].
+	// NB: AAD's seq is the actual record sequence number, NOT the
+	// 8-byte explicit nonce: e.g. OpenSSL uses random nonces there.
+	// The 5-byte record header is just before buf.
+	move_to_unaligned64(aad, tls->read_seq64_be);
+	aad[8] = buf[-5]; // record type
+	aad[9] = buf[-4]; // proto_maj
+	aad[10] = buf[-3]; // proto_min
+	aad[11] = size >> 8;
+	// set aad[12], and clear aad[13..15]
+	COUNTER(aad) = SWAP_LE32(size & 0xff);
 
 	memcpy(nonce,     tls->peer_write_IV, 4);
 	memcpy(nonce + 4, buf, 8);
+
+	// Verify the tag before any decrypted byte is used.
+	// GHASH covers the ciphertext, therefore it must run
+	// before decryption moves data down over the nonce.
+	// The 16-byte received tag is at buf + 8 + size.
+	aesgcm_GHASH(tls->H_rx, aad, buf + 8, size, authtag);
+	COUNTER(nonce) = htonl(1);
+	aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
+	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
+	{
+		unsigned n;
+		long *ours = (void*)(authtag);
+		long *rcvd = (void*)(buf + 8 + size);
+		for (n = 0; n < AES_BLOCK_SIZE / sizeof(long); n++)
+			if (ours[n] != rcvd[n])
+				tls_error_msg_and_die("GCM: bad record mac");
+	}
 
 	cnt = 1;
 	remaining = size;
@@ -1197,12 +1217,8 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 		remaining -= n;
 	}
 
-	//aesgcm_GHASH(tls->H, aad, tls->inbuf + RECHDR_LEN, size, authtag);
-	//COUNTER(nonce) = htonl(1);
-	//aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
-	//xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
-
-	//memcmp(buf, authtag, sizeof(authtag)) || DIE("HASH DOES NOT MATCH!");
+	// advance the record sequence number
+	tls->read_seq64_be = SWAP_BE64(1 + SWAP_BE64(tls->read_seq64_be));
 #undef COUNTER
 }
 
@@ -1270,7 +1286,7 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 			/* AESGCM */
 			uint8_t *p = tls->inbuf + RECHDR_LEN;
 
-			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce, drop hash */
+			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce; the 16-byte tag stays at p + 8 + sz, verified inside */
 			tls_aesgcm_decrypt(tls, p, sz);
 			dbg("encrypted size:%u", sz);
 		} else
@@ -1331,7 +1347,7 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 			goto again;
 		}
 		/* p[0] not 1 or 2: not defined in protocol */
-		dbg("got unknown alert class %u", szp[0]);
+		dbg("got unknown alert class %u", p[0]);
 //TODO: die instead?
 		return TLS_EOF;
 	}
@@ -2177,12 +2193,14 @@ static void derive_master_secret_and_keys(tls_state_t *tls, uint8_t *premaster, 
 
 static void initialize_aes_keys(tls_state_t *tls)
 {
-	uint8_t iv[AES_BLOCK_SIZE];
 	aes_setkey(&tls->aes_decrypt, tls->peer_write_key, tls->key_size);
 	aes_setkey(&tls->aes_encrypt, tls->our_write_key, tls->key_size);
-	if (1) { //if AESGCM
+	if (tls->flags & ENCRYPTION_AESGCM) {
+		uint8_t iv[AES_BLOCK_SIZE];
 		memset(iv, 0, AES_BLOCK_SIZE);
-		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H);
+		// GHASH keys, one per direction: E_key(0) (RFC 5288)
+		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H_tx);
+		aes_encrypt_one_block(&tls->aes_decrypt, iv, tls->H_rx);
 	}
 }
 

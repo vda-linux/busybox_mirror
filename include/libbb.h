@@ -1164,6 +1164,7 @@ typedef struct tls_state {
 	//   exceed 2^64-1.
 	/*uint64_t read_seq64_be;*/
 	uint64_t write_seq64_be;
+	uint64_t read_seq64_be;
 
 	uint8_t *our_write_MAC_key;
 	uint8_t *peer_write_MAC_key;
@@ -1180,7 +1181,8 @@ typedef struct tls_state {
 
 	struct tls_aes aes_encrypt;
 	struct tls_aes aes_decrypt;
-	uint8_t H[16]; //used by AES_GCM
+	uint8_t H_tx[16]; //used by AES_GCM: E(our_write_key, 0), for sending
+	uint8_t H_rx[16]; //used by AES_GCM: E(peer_write_key, 0), for receiving
 
 #if TLS_SERVER
 	/* For ECDHE: server's ephemeral EC private key */
