@@ -88,6 +88,12 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
 #define xorbuf_aligned_AES_BLOCK_SIZE(dst,src) xorbuf16_aligned_long(dst,src)
 #define xorbuf_AES_BLOCK_SIZE(dst,src)         xorbuf16(dst,src)
 
+/* Hide from the compiler what it knows about the value of x.
+ * If it sees that a mask is the result of a comparison, or that it is
+ * always 0 or ~0, it can use a branch instead: clang does.
+ */
+#define hide_value(x) asm("" : "+r" (x))
+
 #define matrixCryptoGetPrngData(buf, len, userPtr) (tls_get_random(buf, len), PS_SUCCESS)
 
 #define psMalloc(pool, size) xmalloc(size)
@@ -96,8 +102,6 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
 
 /* Secure zerofill */
 #define memset_s(A,B,C,D) memset((A),(C),(D))
-/* Constant time memory comparison */
-#define memcmpct(s1, s2, len) memcmp((s1), (s2), (len))
 #undef  min
 #define min(x, y) ((x) < (y) ? (x) : (y))
 

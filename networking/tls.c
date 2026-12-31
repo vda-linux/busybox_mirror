@@ -317,6 +317,7 @@ enum {
 	USE_EC_CURVE_X25519    = 1 << 4,
 	ENCRYPTION_AESGCM      = 1 << 5, // else AES-SHA (or NULL-SHA if ALLOW_RSA_NULL_SHA256=1)
 	EXPECTING_1ST_PACKET   = (1 << 6) * TLS_SERVER,
+	ENCRYPTED_WRITES       = 1 << 7, // we sent ChangeCipherSpec
 };
 
 #if TLS_SERVER
@@ -1075,12 +1076,12 @@ static void twrite_encrypted(tls_state_t *tls, unsigned size, unsigned type)
 	twrite_encrypted_aesgcm(tls, size, type);
 }
 
-static void twrite_handshake_record(tls_state_t *tls, unsigned size)
+static void twrite_record(tls_state_t *tls, unsigned size, unsigned type)
 {
 	uint8_t *buf = tls->outbuf + OUTBUF_PFX;
 	struct record_hdr *xhdr = (void*)(buf - RECHDR_LEN);
 
-	xhdr->type = RECORD_TYPE_HANDSHAKE;
+	xhdr->type = type;
 	xhdr->proto_maj = TLS_MAJ;
 	xhdr->proto_min = TLS_MIN;
 	xhdr->len16_hi = size >> 8;
@@ -1090,10 +1091,24 @@ static void twrite_handshake_record(tls_state_t *tls, unsigned size)
 	dbg("wrote %u bytes", (int)RECHDR_LEN + size);
 }
 
+/* Send a fatal alert (after the caller printed why) and die */
+static void NORETURN tls_alert_die(tls_state_t *tls, unsigned code)
+{
+	uint8_t *buf = tls_get_outbuf(tls, 2);
+
+	buf[0] = 2; /* fatal */
+	buf[1] = code;
+	if (tls->flags & ENCRYPTED_WRITES)
+		twrite_encrypted(tls, 2, RECORD_TYPE_ALERT);
+	else
+		twrite_record(tls, 2, RECORD_TYPE_ALERT);
+	tls_die();
+}
+
 static void twrite_and_update_handshake_hash(tls_state_t *tls, unsigned size)
 {
 	uint8_t *buf;
-	twrite_handshake_record(tls, size);
+	twrite_record(tls, size, RECORD_TYPE_HANDSHAKE);
 	/* Handshake hash does not include record headers */
 	buf = tls->outbuf + OUTBUF_PFX;
 	hash_handshake(tls, ">> hash:%s", buf, size);
@@ -1161,27 +1176,156 @@ static const char *alert_text(int code)
 	return itoa(code);
 }
 
+/* For data whose value must not show in the timing: no branches and no
+ * memory accesses which depend on it. Results are all ones for true and 0
+ * for false. ct_lt() needs a and b below 2^31.
+ */
+static ALWAYS_INLINE unsigned ct_mask(unsigned x)
+{
+	hide_value(x);
+	x >>= sizeof(x) * 8 - 1;
+	hide_value(x);
+	return 0 - x;
+}
+static ALWAYS_INLINE unsigned ct_lt(unsigned a, unsigned b)
+{
+	return ct_mask(a - b);
+}
+static ALWAYS_INLINE unsigned ct_is_zero(unsigned x)
+{
+	return ct_mask(~x & (x - 1));
+}
+#define ct_eq(a, b) ct_is_zero((a) ^ (b))
+
+/* Like memcmp() != 0, in a time which depends only on len */
+static unsigned memcmp_ct(const uint8_t *a, const uint8_t *b, unsigned len)
+{
+	unsigned diff = 0;
+	while (len != 0) {
+		len--;
+		diff |= a[len] ^ b[len];
+	}
+	return diff;
+}
+
+static void NORETURN bad_record_mac_die(tls_state_t *tls)
+{
+	bb_simple_error_msg("bad record MAC");
+	tls_alert_die(tls, 20); /* bad_record_mac */
+}
+
+/* Return 0 if p[len..len+MAC_size) is the MAC of the received record
+ * whose content is p[0..len). With CBC, len depends on the padding,
+ * which must not show in the timing (Lucky Thirteen): the caller gives
+ * bounds min_len <= len <= max_len, and this hashes and reads the same
+ * bytes for any len in them. As OpenSSL's ssl3_cbc_digest_record(), it
+ * hashes the blocks which can hold the end of the content one by one,
+ * and keeps the hash state after the block where the content ends.
+ */
+static unsigned tls_mac_diff(tls_state_t *tls, uint8_t *p,
+		unsigned len, unsigned min_len, unsigned max_len)
+{
+	hmac_ctx_t ctx;
+	md5sha_ctx_t *c;
+	uint32_t inner[TLS_MAX_MAC_SIZE / 4];
+	uint32_t mac[TLS_MAX_MAC_SIZE / 4];
+	uint8_t hdr[8 + RECHDR_LEN];
+	unsigned mac_size = TLS_MAC_SIZE(tls);
+	unsigned i, j, k, end, final, diff;
+
+	/* MAC(MAC_read_key, seq_num + type + version + length + content) */
+	move_to_unaligned64(hdr, tls->read_seq64_be);
+	hdr[8] = tls->inbuf[0];
+	hdr[9] = TLS_MAJ;
+	hdr[10] = TLS_MIN;
+	hdr[11] = len >> 8;
+	hdr[12] = len;
+	hmac_begin(&ctx, tls->peer_write_MAC_key, mac_size,
+			(ENABLE_FEATURE_TLS_SHA1 && mac_size == SHA1_OUTSIZE)
+				? sha1_begin
+				: sha256_begin
+	);
+	/* c has hashed the 64 bytes of key^ipad. Next are hdr, the content,
+	 * 0x80, zeros, and the bit count of all this in the last 8 bytes of
+	 * the block (13 + len + 8) / 64. hdr and the blocks which are content
+	 * for any len are hashed normally, the others byte by byte.
+	 */
+	c = &ctx.hashed_key_xor_ipad;
+	md5sha_hash(c, hdr, sizeof(hdr));
+	j = (sizeof(hdr) + min_len) & ~63;
+	if (j != 0)
+		md5sha_hash(c, p, j - sizeof(hdr));
+	else
+		j = sizeof(hdr);
+	len += sizeof(hdr); /* where 0x80 goes */
+	final = (len + 8) / 64;
+	end = ((sizeof(hdr) + max_len + 8) | 63) + 1;
+	memset(inner, 0, sizeof(inner));
+	for (; j < end; j++) {
+		unsigned is_final = ct_eq(j / 64, final);
+		unsigned b = 0;
+		if (j - sizeof(hdr) < max_len)
+			b = p[j - sizeof(hdr)];
+		b &= ct_lt(j, len);
+		b |= 0x80 & ct_eq(j, len);
+		if ((j & 63) >= 60) /* the bit count is < 2^32 */
+			b |= (((64 + len) * 8) >> ((63 - (j & 63)) * 8)) & is_final;
+		c->wbuffer[j & 63] = b;
+		if ((j & 63) == 63) {
+			c->process_block(c);
+			for (i = 0; i < mac_size / 4; i++)
+				inner[i] |= c->hash[i] & is_final;
+		}
+	}
+	for (i = 0; i < mac_size / 4; i++)
+		inner[i] = SWAP_BE32(inner[i]);
+	md5sha_hash(&ctx.hashed_key_xor_opad, inner, mac_size);
+	sha_end(&ctx.hashed_key_xor_opad, mac);
+	len -= sizeof(hdr);
+
+	/* Compare it with the received MAC at all places where it can be */
+	diff = 0;
+	for (i = min_len; i <= max_len; i++) {
+		uint32_t d = 0;
+		for (k = 0; k < mac_size / 4; k++) {
+			uint32_t v;
+			memcpy(&v, p + i + k * 4, 4);
+			d |= v ^ mac[k];
+		}
+		diff |= d & ct_eq(i, len);
+	}
+	return diff;
+}
+
 static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 {
 #define COUNTER(v) (*(uint32_t*)(v + 12))
 
-	//uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
+	uint8_t aad[13 + 3] ALIGNED_long; /* +3 creates [16] buffer, simplifying GHASH() */
 	uint8_t nonce[12 + 4] ALIGNED_long; /* +4 creates space for AES block counter */
 	uint8_t scratch[AES_BLOCK_SIZE] ALIGNED_long; //[16]
-	//uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
+	uint8_t authtag[AES_BLOCK_SIZE] ALIGNED_long; //[16]
 	unsigned remaining;
 	unsigned cnt;
 
-	//memcpy(aad, buf, 8);
-	//aad[8] = type;
-	//aad[9] = TLS_MAJ;
-	//aad[10] = TLS_MIN;
-	//aad[11] = size >> 8;
-	///* set aad[12], and clear aad[13..15] */
-	//COUNTER(aad) = SWAP_LE32(size & 0xff);
+	move_to_unaligned64(aad, tls->read_seq64_be);
+	aad[8] = tls->inbuf[0]; /* type */
+	aad[9] = TLS_MAJ;
+	aad[10] = TLS_MIN;
+	aad[11] = size >> 8;
+	/* set aad[12], and clear aad[13..15] */
+	COUNTER(aad) = SWAP_LE32(size & 0xff);
 
 	memcpy(nonce,     tls->peer_write_IV, 4);
 	memcpy(nonce + 4, buf, 8);
+
+	/* Check the tag, which is over the ciphertext, before decrypting */
+	aesgcm_GHASH(tls->peer_H, aad, buf + 8, size, authtag);
+	COUNTER(nonce) = htonl(1);
+	aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
+	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
+	if (memcmp_ct(authtag, buf + 8 + size, sizeof(authtag)) != 0)
+		bad_record_mac_die(tls);
 
 	cnt = 1;
 	remaining = size;
@@ -1196,13 +1340,6 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 		buf += n;
 		remaining -= n;
 	}
-
-	//aesgcm_GHASH(tls->H, aad, tls->inbuf + RECHDR_LEN, size, authtag);
-	//COUNTER(nonce) = htonl(1);
-	//aes_encrypt_one_block(&tls->aes_encrypt, nonce, scratch);
-	//xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
-
-	//memcmp(buf, authtag, sizeof(authtag)) || DIE("HASH DOES NOT MATCH!");
 #undef COUNTER
 }
 
@@ -1263,24 +1400,28 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 
 	/* Needs to be decrypted? */
 	if (tls->min_encrypted_len_on_read != 0) {
-		if (sz < (int)tls->min_encrypted_len_on_read)
-			tls_error_msg_and_die("bad encrypted len:%u", sz);
+		uint8_t *p = tls->inbuf + RECHDR_LEN;
+
+		if (sz < (int)tls->min_encrypted_len_on_read) {
+ bad_len:
+			bb_error_msg("bad encrypted len:%u", sz);
+			tls_alert_die(tls, 20); /* bad_record_mac */
+		}
 
 		if (tls->flags & ENCRYPTION_AESGCM) {
 			/* AESGCM */
-			uint8_t *p = tls->inbuf + RECHDR_LEN;
-
 			sz -= 8 + AES_BLOCK_SIZE; /* we will overwrite nonce, drop hash */
 			tls_aesgcm_decrypt(tls, p, sz);
 			dbg("encrypted size:%u", sz);
 		} else
-		if (tls->min_encrypted_len_on_read > TLS_MAC_SIZE(tls)) {
+		if (!ALLOW_RSA_NULL_SHA256
+		 || tls->min_encrypted_len_on_read > TLS_MAC_SIZE(tls)
+		) {
 			/* AES+SHA */
-			uint8_t *p = tls->inbuf + RECHDR_LEN;
-			int padding_len;
+			unsigned max_len, pad, good, i;
 
 			if (sz & (AES_BLOCK_SIZE-1))
-				tls_error_msg_and_die("bad encrypted len:%u", sz);
+				goto bad_len;
 
 			/* Decrypt content+MAC+padding, moving it over IV in the process */
 			sz -= AES_BLOCK_SIZE; /* we will overwrite IV now */
@@ -1290,18 +1431,35 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 				p + AES_BLOCK_SIZE, sz, /* ciphertext */
 				p /* plaintext */
 			);
-			padding_len = p[sz - 1];
-			dbg("encrypted size:%u type:0x%02x padding_length:0x%02x", sz, p[0], padding_len);
-			padding_len++;
-			sz -= TLS_MAC_SIZE(tls) + padding_len; /* drop MAC and padding */
+			/* The last byte is padding_length, and so are the
+			 * padding_length bytes before it. RFC 5246 6.2.3.2:
+			 * "implementations MUST ensure that record processing
+			 * time is essentially the same whether or not the
+			 * padding is correct": check it and the MAC in the same
+			 * time for any padding, taking a bad one as 0.
+			 * sz > MAC_size: see min_encrypted_len_on_read.
+			 */
+			max_len = sz - 1 - TLS_MAC_SIZE(tls);
+			pad = p[sz - 1];
+			good = ~ct_lt(max_len, pad);
+			for (i = 1; i < 256 && i < sz; i++)
+				good &= ~(ct_lt(i - 1, pad) & (p[sz - 1 - i] ^ pad));
+			good = ct_is_zero(~good);
+			pad &= good;
+			sz = max_len - pad; /* drop MAC and padding */
+			good &= ct_is_zero(tls_mac_diff(tls, p, sz,
+					max_len > 255 ? max_len - 255 : 0, max_len));
+			if (!good)
+				bad_record_mac_die(tls);
+			dbg("encrypted size:%u type:0x%02x padding_length:0x%02x", sz, p[0], pad);
 		} else {
-			/* if nonzero, then it's TLS_RSA_WITH_NULL_SHA256: drop MAC */
-			/* else: no encryption yet on input, subtract zero = NOP */
+			/* TLS_RSA_WITH_NULL_SHA256: check and drop MAC */
 			sz -= tls->min_encrypted_len_on_read;
+			if (tls_mac_diff(tls, p, sz, sz, sz) != 0)
+				bad_record_mac_die(tls);
 		}
+		tls->read_seq64_be = SWAP_BE64(1 + SWAP_BE64(tls->read_seq64_be));
 	}
-	if (sz < 0)
-		tls_simple_error_msg_and_die("encrypted data too short");
 
 	//dump_hex("<< %s", tls->inbuf, RECHDR_LEN + sz);
 
@@ -2183,6 +2341,7 @@ static void initialize_aes_keys(tls_state_t *tls)
 	if (1) { //if AESGCM
 		memset(iv, 0, AES_BLOCK_SIZE);
 		aes_encrypt_one_block(&tls->aes_encrypt, iv, tls->H);
+		aes_encrypt_one_block(&tls->aes_decrypt, iv, tls->peer_H);
 	}
 }
 
@@ -2294,6 +2453,7 @@ static void send_change_cipher_spec(tls_state_t *tls)
 {
 	dbg(">> CHANGE_CIPHER_SPEC");
 	twrite(tls, rec_CHANGE_CIPHER_SPEC, sizeof(rec_CHANGE_CIPHER_SPEC));
+	tls->flags |= ENCRYPTED_WRITES;
 }
 
 // 7.4.9.  Finished
@@ -2333,31 +2493,41 @@ static void send_change_cipher_spec(tls_state_t *tls)
 // suite.  Any cipher suite which does not explicitly specify
 // verify_data_length has a verify_data_length equal to 12.  This
 // includes all existing cipher suites.
-static void send_finished(tls_state_t *tls, const char *msg_to_encrypt)
+enum { VERIFY_DATA_LEN = 12 };
+static void calc_verify_data(tls_state_t *tls, uint8_t *verify_data, const char *label)
+{
+	/* Finish a copy of the handshake hash: the server's Finished
+	 * is also over the client's one */
+	md5sha_ctx_t ctx = tls->hsd->handshake_hash_ctx; /* struct copy */
+	uint8_t handshake_hash[TLS_MAX_MAC_SIZE];
+	unsigned len;
+
+	len = sha_end(&ctx, handshake_hash);
+
+	prf_hmac_sha256(/*tls,*/
+		verify_data, VERIFY_DATA_LEN,
+		tls->hsd->master_secret, sizeof(tls->hsd->master_secret),
+		label,
+		handshake_hash, len
+	);
+	dump_hex("from secret: %s", tls->hsd->master_secret, sizeof(tls->hsd->master_secret));
+	dump_hex("from labelSeed: %s", label, strlen(label));
+	dump_hex("handshake_hash: %s", handshake_hash, sizeof(handshake_hash));
+	dump_hex("=> digest: %s", verify_data, VERIFY_DATA_LEN);
+}
+
+static void send_finished(tls_state_t *tls, const char *label)
 {
 	struct finished {
 		uint8_t type;
 		uint8_t len24_hi, len24_mid, len24_lo;
-		uint8_t prf_result[12];
+		uint8_t prf_result[VERIFY_DATA_LEN];
 	};
 	struct finished *record;
-	uint8_t handshake_hash[TLS_MAX_MAC_SIZE];
-	unsigned len;
 
 	record = get_outbuf_fill_handshake_record(tls, HANDSHAKE_FINISHED, sizeof(*record));
-
-	len = sha_end(&tls->hsd->handshake_hash_ctx, handshake_hash);
-
-	prf_hmac_sha256(/*tls,*/
-		record->prf_result, sizeof(record->prf_result),
-		tls->hsd->master_secret, sizeof(tls->hsd->master_secret),
-		msg_to_encrypt,
-		handshake_hash, len
-	);
-	dump_hex("from secret: %s", tls->hsd->master_secret, sizeof(tls->hsd->master_secret));
-	dump_hex("from labelSeed: %s", msg_to_encrypt, strlen(msg_to_encrypt));
-	dump_hex("handshake_hash: %s", handshake_hash, sizeof(handshake_hash));
-	dump_hex("=> digest: %s", record->prf_result, sizeof(record->prf_result));
+	calc_verify_data(tls, record->prf_result, label);
+	hash_handshake(tls, ">> hash:%s", record, sizeof(*record));
 
 	dbg(">> FINISHED");
 	twrite_encrypted(tls, sizeof(*record), RECORD_TYPE_HANDSHAKE);
@@ -2383,9 +2553,9 @@ static int get_change_cipher_spec(tls_state_t *tls)
 		tls->min_encrypted_len_on_read = tls->MAC_size;
 	} else
 	if (!(tls->flags & ENCRYPTION_AESGCM)) {
-		unsigned mac_blocks = (unsigned)(TLS_MAC_SIZE(tls) + AES_BLOCK_SIZE-1) / AES_BLOCK_SIZE;
+		unsigned mac_blocks = (unsigned)(TLS_MAC_SIZE(tls) + AES_BLOCK_SIZE) / AES_BLOCK_SIZE;
 		/* all incoming packets now should be encrypted and have
-		 * at least IV + (MAC padded to blocksize):
+		 * at least IV + (MAC and padding_length padded to blocksize):
 		 */
 		tls->min_encrypted_len_on_read = AES_BLOCK_SIZE + (mac_blocks * AES_BLOCK_SIZE);
 	} else {
@@ -2396,21 +2566,27 @@ static int get_change_cipher_spec(tls_state_t *tls)
 }
 
 /* Receive encrypted Finished message */
-static int get_finished(tls_state_t *tls, const char *expected)
+static int get_finished(tls_state_t *tls, const char *label)
 {
+	uint8_t finished[4 + VERIFY_DATA_LEN];
 	int len;
 
-	len = tls_xread_record(tls, expected);
+	/* verify_data is over the handshake messages before this Finished,
+	 * which tls_xread_record() adds to the hash */
+	fill_handshake_record_hdr(finished, HANDSHAKE_FINISHED, sizeof(finished));
+	calc_verify_data(tls, finished + 4, label);
+
+	len = tls_xread_record(tls, label);
 	if (len < 0)
 		return len; /* async mode only: WANT_READ or clean EOF */
-	if (len < 4 || tls->inbuf[RECHDR_LEN] != HANDSHAKE_FINISHED)
-		bad_record_die(tls, expected, len);
+	if (len != sizeof(finished) || tls->inbuf[0] != RECORD_TYPE_HANDSHAKE)
+		bad_record_die(tls, label, len);
 	dbg("<< FINISHED");
 
-	/* TODO: Verify the Finished message contents */
-	/* The Finished message contains verify_data which is:
-	 * PRF(master_secret, "client finished"/"server finished", SHA256(handshake_messages))
-	 */
+	if (memcmp_ct(tls->inbuf + RECHDR_LEN, finished, sizeof(finished)) != 0) {
+		bb_error_msg("bad %s", label);
+		tls_alert_die(tls, 51); /* decrypt_error */
+	}
 	return 0;
 }
 
@@ -2510,10 +2686,14 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 
 	send_finished(tls, "client finished");
 
-	get_change_cipher_spec(tls);
-
-	/* Get (encrypted) FINISHED from the server */
-	get_finished(tls, "'server finished'");
+	/* Get CHANGE_CIPHER_SPEC and (encrypted) FINISHED from the server.
+	 * EOF instead of them is an error: it did not show that it has the keys.
+	 */
+	if (get_change_cipher_spec(tls) < 0
+	 || get_finished(tls, "server finished") < 0
+	) {
+		bad_record_die(tls, "server finished", 0);
+	}
 
 	/* application data can be sent/received */
 
@@ -3563,7 +3743,7 @@ int FAST_FUNC tls_handshake_server_step(tls_state_t *tls)
 		/* FALLTHRU */
 	case 4: // receive Finished, send ChangeCipherSpec + Finished
 		// Get (encrypted) FINISHED from the client
-		r = get_finished(tls, "'client finished'");
+		r = get_finished(tls, "client finished");
 		if (r < 0)
 			return r; // TLS_WANT_READ or TLS_EOF
 		send_change_cipher_spec(tls);

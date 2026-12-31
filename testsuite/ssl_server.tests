@@ -1,0 +1,143 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+# A 1024-bit RSA key and a self-signed certificate for it.
+# bad_key is the same key with its CRT coefficient (qInv) increased by one,
+# so that RSA private key operations which use the CRT give wrong results.
+key_start='-----BEGIN RSA PRIVATE KEY-----
+MIICXQIBAAKBgQC3FlBX6rUlcGfrvrVshJzyQTkvG8XV3QoniQndY9jQGgThJFtj
+mCFxVPi+wBI7nY9lFeH953owW79sSgeCDaWg1rkiMR0CCGqr2d16TLHL7yPiIlyf
+Zxc2prmFR3HF4w15kIgwVuI/HrQCvvdnqq5rkohL+n0tSHv8uedIFfS2OwIDAQAB
+AoGBAIgM8M8j/lA/4zlvkel98hKjHRdAkBaIFs+iKc52L9sUOqQDHFY56kAJYH5+
+xA3A25nGVRUUOdxNkUWrDUE7WuOUYKuZZreSYCN2ny0UR0EvlEizz978BS6ZXQJE
+0XYz8rbLnc4Ze9wdQDRtEpravdKULA2vZm4nLVzzy6RkrvWhAkEA29fQwGXuyqo0
+9+5XWuDG7N0XLajnmWLHQrulrX0hsYoLwrJcmIvSUM3TKTpQA8d1GYEQ3IITk9+1
+kqRIE6h4jwJBANUy8aG8ueoBBxcTY1orkuc1G50fca4Zz+PF4Zw/u5wXx2L0E1T7
+yqP9xN4jfiZnjhtXKibE+DOX3JWAZaEYRZUCQQCxZhFZb+elOnvLpVRwTPm4oR/X
+BHj+2SqZuvoSaOsLbK3YyjzWC94GvlAq8JcotYbUscV9aqmJpffLAS34TvYZAkBs
+4Nhvrc8QRzgUu80IVqpuMzwH8PAAZqQ5gWwnfJDWNXqY+WcKBpDFUSsB+wRInqf/
+JHOdWwgaaRq4qtq7+4ZFAkBa30IybZCP6lIhffzDbakr6BwPV1661Q8ox4HdN7Q0'
+key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7h
+-----END RSA PRIVATE KEY-----
+"
+bad_key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7i
+-----END RSA PRIVATE KEY-----
+"
+cert='-----BEGIN CERTIFICATE-----
+MIIB0DCCATmgAwIBAgIUPbJF5l2EnmmuUrBy/Zj1z+TyKrIwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHYnVzeWJveDAgFw0yNjEyMjcxNjE5NTRaGA8yMTI2MTIw
+MzE2MTk1NFowEjEQMA4GA1UEAwwHYnVzeWJveDCBnzANBgkqhkiG9w0BAQEFAAOB
+jQAwgYkCgYEAtxZQV+q1JXBn6761bISc8kE5LxvF1d0KJ4kJ3WPY0BoE4SRbY5gh
+cVT4vsASO52PZRXh/ed6MFu/bEoHgg2loNa5IjEdAghqq9ndekyxy+8j4iJcn2cX
+Nqa5hUdxxeMNeZCIMFbiPx60Ar73Z6qua5KIS/p9LUh7/LnnSBX0tjsCAwEAAaMh
+MB8wHQYDVR0OBBYEFK1piVPvC5b5K4gVauEZMZjAAKfbMA0GCSqGSIb3DQEBCwUA
+A4GBAEfoguc7Pp4cnywpHrYMy6zwBMgy4Az66RCg+sXAKBeNlguWMQI32S6tzfvk
+CZVI5EGsQDer/t85sLW6tfH8iToQVsL570281k5ElFduAoKPN9QsVD3dJomW1lfL
+QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
+-----END CERTIFICATE-----
+'
+
+optional SSL_CLIENT
+testing "ssl_server" \
+	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
+	"Hello\n0\n" \
+	"$key$cert" ""
+
+# ssl_server must not send (or use) a wrong RSA result
+testing "ssl_server with a bad RSA CRT coefficient" \
+	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
+	"1\n" \
+	"$bad_key$cert" ""
+
+# A man in the middle: "sh tamper.sh REC OFS" copies the TLS records of
+# stdin to stdout, with the byte OFS of the body of the RECth record XORed
+# with 1 (OFS < 0: from the end).
+cat >tamper.sh <<'EOF'
+rec=$1 ofs=$2 n=0
+while set -- $(dd bs=1 count=5 2>/dev/null | od -b); [ $# = 7 ]; do
+	printf "\\$2\\$3\\$4\\$5\\$6"
+	len=$((0$5 * 256 + 0$6))
+	n=$((n + 1))
+	if [ $n = $rec ]; then
+		[ $ofs -lt 0 ] && ofs=$((len + ofs))
+		dd bs=1 count=$ofs 2>/dev/null
+		set -- $(dd bs=1 count=1 2>/dev/null | od -b)
+		printf "\\$(printf %o $((0$2 ^ 1)))"
+		len=$((len - ofs - 1))
+	fi
+	dd bs=1 count=$len 2>/dev/null
+done
+EOF
+rm -f tamper.fifo; mkfifo tamper.fifo
+# "sh -c "$c2s" REC OFS": ssl_client's records go through tamper.sh to
+# ssl_server, and no shell keeps the pipe from ssl_server to ssl_client
+# open. "sh -c "$s2c" REC OFS": ssl_server's records go through tamper.sh
+# to ssl_client, and cat reads what ssl_client sends after ssl_server exited.
+c2s='exec 3<&0; sh tamper.sh $0 $1 <&3 >tamper.fifo 3<&- & exec ssl_server -f input head -n1 <tamper.fifo 3<&-'
+s2c='ssl_server -f input echo Hello 2>/dev/null | sh tamper.sh $0 $1; exec cat >/dev/null'
+# ssl_server chooses an ECDHE_RSA CBC cipher suite with ssl_client. The
+# client sends ClientHello, ClientKeyExchange, ChangeCipherSpec, Finished
+# and the data, the server ServerHello, Certificate, ServerKeyExchange,
+# ServerHelloDone, ChangeCipherSpec, Finished and the data. A change in
+# the IV changes the same bit in the first plaintext block: "Hello\n" and
+# the first bytes of the MAC. A changed record must get a bad_record_mac
+# alert, a Finished over a changed handshake message a decrypt_error one.
+testing "ssl_server rejects a changed record" \
+	"ssl_client -e sh -c '$c2s' 5 0 2>&1; echo \$?" \
+	"ssl_server: bad record MAC\nssl_client: TLS error from peer (alert code 20): bad MAC\n1\n" \
+	"$key$cert" "Hello\n"
+testing "ssl_server rejects a record with a changed MAC" \
+	"ssl_client -e sh -c '$c2s' 5 6 2>&1; echo \$?" \
+	"ssl_server: bad record MAC\nssl_client: TLS error from peer (alert code 20): bad MAC\n1\n" \
+	"$key$cert" "Hello\n"
+testing "ssl_client rejects a changed record" \
+	"ssl_client -e sh -c '$s2c' 7 0 2>&1; echo \$?" \
+	"ssl_client: bad record MAC\n1\n" \
+	"$key$cert" ""
+# The ClientHello without its renegotiation SCSV (00 ff -> 00 fe)
+testing "ssl_server rejects a Finished over a changed ClientHello" \
+	"ssl_client -e sh -c '$c2s' 1 42 2>&1; echo \$?" \
+	"ssl_server: bad client finished\nssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
+	"$key$cert" "Hello\n"
+# The last byte of the signature of the certificate, which is not checked
+testing "ssl_server rejects a Finished over a changed Certificate" \
+	"ssl_client -e sh -c '$s2c' 2 -1 2>&1; echo \$?" \
+	"ssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
+	"$key$cert" ""
+rm -f tamper.sh tamper.fifo
+
+# A server which does not show that it has the keys: it sends ServerHello
+# (TLS_RSA_WITH_AES_128_GCM_SHA256), Certificate (with a made-up RSA key,
+# and only what ssl_client parses), ServerHelloDone, and then $2 instead of
+# ChangeCipherSpec and Finished. ssl_client must not take this for a
+# finished handshake.
+no_finished_test() {
+	testing "ssl_client rejects $1 instead of the server's Finished" \
+		"ssl_client -e sh -c 'cat input; exec cat >/dev/null' 2>&1; echo \$?" \
+		"ssl_client: got bad TLS record (len:0) while expecting server finished\n1\n" \
+		"$(echo "
+		16030300 2a 02 000026 0303
+		0000000000000000000000000000000000000000000000000000000000000000
+		00 009c 00
+		16030300 77 0b 000073 000070 00006d
+		306b 3069 020101 3000 3000 3000 3000
+		305c 300d06092a864886f70d0101010500 034b00 3048 0241
+		00c5898759b80143bcba40f8e3bf9028ba6a2b86d4c1b5ed033179d1ec9fc5580c
+		6c5283c5f90fdfd42e889336b7e105f2711d29c88bf85629d46679d5a4b8575b
+		0203010001
+		16030300 04 0e 000000
+		$2" | tr -d ' \t\n' | sed 's/../\\x&/g')" ""
+}
+no_finished_test "close_notify and data in the clear" \
+	"15030300 02 0100 15030300 02 0100 17030300 06 48656c6c6f0a"
+no_finished_test "EOF" ""
+no_finished_test "ChangeCipherSpec and EOF" "14030300 01 01"
+SKIP=
+
+exit $FAILCOUNT
