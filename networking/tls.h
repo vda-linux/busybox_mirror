@@ -92,7 +92,12 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
 
 #define psMalloc(pool, size) xmalloc(size)
 #define psFree(p, pool)    free(p)
-#define psTraceCrypto(msg) bb_simple_error_msg_and_die(msg)
+#if TLS_ASYNC
+void tls_crypto_die(const char *msg) NORETURN FAST_FUNC;
+#else
+# define tls_crypto_die(msg) bb_simple_error_msg_and_die(msg)
+#endif
+#define psTraceCrypto(msg) tls_crypto_die(msg)
 
 /* Secure zerofill */
 #define memset_s(A,B,C,D) memset((A),(C),(D))
