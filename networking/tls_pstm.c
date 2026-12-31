@@ -729,7 +729,7 @@ int32 FAST_FUNC s_pstm_sub(pstm_int *a, pstm_int *b, pstm_int *c)
 	for (; x < a->used; x++) {
 		t = ((pstm_word)a->dp[x]) - t;
 		c->dp[x] = (pstm_digit)t;
-		t = (t >> DIGIT_BIT);
+		t = (t >> DIGIT_BIT)&1; //bbox: "&1" was missing
 	}
 	for (; x < oldused; x++) {
 		c->dp[x] = 0;
@@ -762,12 +762,12 @@ static int32 s_pstm_add(pstm_int *a, pstm_int *b, pstm_int *c)
 
 	t = 0;
 	for (x = 0; x < y; x++) {
-		if (a->used < x) {
+		if (a->used <= x) { //bbox: "<=" was "<"
 			adp = 0;
 		} else {
 			adp = (pstm_word)a->dp[x];
 		}
-		if (b->used < x) {
+		if (b->used <= x) { //bbox: "<=" was "<"
 			bdp = 0;
 		} else {
 			bdp = (pstm_word)b->dp[x];
@@ -2303,6 +2303,114 @@ LBL_X: pstm_clear(&x);
 	return res;
 }
 #endif //UNUSED
+
+#if ENABLE_UNIT_TEST
+static void pstm_from_hex(pstm_int *a, const char *hex)
+{
+	uint8_t buf[200];
+	int len = (uint8_t*)hex2bin((char*)buf, hex, sizeof(buf)) - buf;
+
+	pstm_init_for_read_unsigned_bin(NULL, a, len);
+	pstm_read_unsigned_bin(a, buf, len);
+}
+
+BBUNIT_DEFINE_TEST(pstm_sub)
+{
+	pstm_int a, b, c, want;
+
+	/* 5 * 2^128 - 1: the borrow goes through zero digits */
+	pstm_from_hex(&a, "0500000000000000000000000000000000");
+	pstm_from_hex(&b, "01");
+	pstm_from_hex(&want, "04ffffffffffffffffffffffffffffffff");
+	pstm_from_hex(&c, "00");
+	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_sub(&a, &b, &c));
+	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
+
+	BBUNIT_ENDTEST;
+}
+
+BBUNIT_DEFINE_TEST(pstm_add)
+{
+	/* b fills its allocation: b_dp[1] is not part of it */
+	pstm_digit b_dp[2] = { 1, 0x55555555 };
+	pstm_int a, b, c, want;
+
+	b.dp = b_dp;
+	b.used = b.alloc = 1;
+	b.sign = PSTM_ZPOS;
+	pstm_from_hex(&a, "0100000000000000000000000000000000");
+	pstm_from_hex(&want, "0100000000000000000000000000000001");
+	pstm_from_hex(&c, "00");
+	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&a, &b, &c));
+	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
+	BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_add(&b, &a, &c));
+	BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&c, &want));
+
+	BBUNIT_ENDTEST;
+}
+
+/* Inputs for which pstm_exptmod() gave wrong results, from
+ * Hanno Boeck's https://github.com/hannob/bignum-fuzz (CC0)
+ */
+static const char *const pstm_exptmod_tests[][4] = {
+	{ /* CVE-2016-6887: g, x, p, g^x mod p */
+		"2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f00000000000000000000000000000000"
+		"00dfff0000000000000000000000000000000000000000000000000000000000"
+		"000000400000c7000000000000f8000000000000002f2f2f2f2f2f2f2f2f2f2f"
+		"2f2f2f2f2f2f2f2d2f2f2f2f2f2f2f2f2f2f2f2f382f2f2f2f2f2f2f2f2f2f2f"
+		"2f2f2f2f2f3e2f2f2f2f2f2f2f2f3d2f2fffffff7f2f2f282f2f",
+		"2f2f2f2f2f2f2f2f2f2f2f2f322f2f2f",
+		"2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f00000000000000000000000000000000"
+		"2f2f2f2f0000002f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f000000000000000000"
+		"0000fdffffff002f2f2f2f0000000000000000000000000000000000000d0013"
+		"c4bb83590006e077aa2f2f2f2f2f222f2f",
+		"0e44dbf77e532e83f75480d9504af0df6775bb3ee24384c1e736c73d5480cc5a"
+		"6985a416e94e33fcccc05b09c9fcc9e1eff0e69322a73ccbee61dc6aaf3383a5"
+		"eec4fbd27ea6fbfb25218489f76116a0fba88a7ed4d519b8989513711252c63a"
+		"e03d26b3c3f6023f00f45d7edd80b8b2eb",
+	},
+	{ /* CVE-2016-8671: g, x, p, g^x mod p */
+		"e700000000000000000000000080000000000000000000000000000000000000"
+		"00000000000000000000000000000000000000000000000000040000000000ff"
+		"00000000000000000000000000000000000000000000ffff0000000000000000"
+		"0000000000000000000100ffffffe10000000000400014000000000000000000"
+		"0074000000000000000000000000000000000000000000000000000000000000"
+		"0000000000000000000000000000000000000000000000000000000000000000"
+		"b7cc030000",
+		"0c00000000000000000000000000000000000000000000000000000000000000"
+		"000000000000000000000000000000000000",
+		"e700000000000000000000000080000000000000000000000000000000000000"
+		"000000000000000000000000000000000000000000000000ccb96c00000000ff",
+		"d508a6ca98bf4a32aa6d6f7a4f305f5a774e897165a8a0ed03c7849b40604995"
+		"7eb000b3c38bb1520154c88995a80486e90d6d6ce4595d1216e3ccc8e1b1dd47",
+	},
+};
+
+BBUNIT_DEFINE_TEST(pstm_exptmod)
+{
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(pstm_exptmod_tests); i++) {
+		const char *const *v = pstm_exptmod_tests[i];
+		pstm_int g, x, p, y, want;
+
+		pstm_from_hex(&g, v[0]);
+		pstm_from_hex(&x, v[1]);
+		pstm_from_hex(&p, v[2]);
+		pstm_from_hex(&want, v[3]);
+		pstm_from_hex(&y, "00");
+		BBUNIT_ASSERT_EQ(PSTM_OKAY, pstm_exptmod(NULL, &g, &x, &p, &y));
+		BBUNIT_ASSERT_EQ(PSTM_EQ, pstm_cmp(&y, &want));
+		pstm_clear(&g);
+		pstm_clear(&x);
+		pstm_clear(&p);
+		pstm_clear(&y);
+		pstm_clear(&want);
+	}
+
+	BBUNIT_ENDTEST;
+}
+#endif
 
 #endif /* !DISABLE_PSTM */
 /******************************************************************************/
