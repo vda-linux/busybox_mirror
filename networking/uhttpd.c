@@ -860,7 +860,7 @@ static int cgi_set_polling_return_0(http_conn_t *c)
 	ioloop_want_write21(c, c->xsent < c->xlen
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 		// TLS: not-yet-flushed records count as "unsent" too
-		|| (c->tls && c->tls->out_queue_size != 0)
+		|| (c->tls && c->tls->out_queue_buffered != 0)
 #endif
 	);
 	return 0;
@@ -993,10 +993,14 @@ static int cgi_send_to_net(http_conn_t *c)
 			goto abort;
 		refresh_conn_close_deadline(c);
 		c->response_sent += n;
+		if (r == TLS_WANT_WRITE) {
+			// "Buffer is full": do not read more from the CGI
+			// until the socket takes the queued records
+			c->xsent = c->xlen = XBUF_SIZE;
+			goto wait;
+		}
 		// One chunk fully sent (head + block/body): restart counters
 		c->xsent = c->xlen = 0;
-		if (r == TLS_WANT_WRITE)
-			goto wait;
 		goto check_cgi_stdout;
 	}
 #endif
