@@ -1,0 +1,49 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_HTTPD_LAST_MODIFIED CONFIG_FEATURE_HTTPD_DATE
+
+# A file with a mtime which gmtime() can't represent must be served too,
+# with the time of Date as Last-Modified.
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" httpd --help >/dev/null || die "No httpd applet"
+
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/http"
+cd "$testdir"
+
+# ext4 can't store this mtime, tmpfs and btrfs can. touch can't always
+# set it (glibc's mktime() fails), tar can.
+mtime=67768036191676800 # its year does not fit into an int
+tmp=`mktemp -d /dev/shm/httpd.XXXXXX` || tmp=http
+trap 'rm -rf $tmp' EXIT
+for home in http $tmp; do
+	"$bb" uudecode -o - <<EOF | "$bb" tar xz -C $home || true
+begin-base64 644 hello.tar.gz
+H4sIAAAAAAACA8tIzcnJ1yupKGGgHTAAAjMTEzANBOg0SJahAaTww6HVNSEr
+GwwMDQ1MjRkUDBjoAEqLSxKLFBQYRijwAMU/F8MoGAWjYBSMghEGAMqoQfIA
+CAAA
+====
+EOF
+	test "`stat -c %Y $home/hello.txt`" != $mtime || break
+done
+if test "`stat -c %Y $home/hello.txt`" != $mtime; then
+	echo "UNTESTED: ${0##*/}: no filesystem which can store the mtime"
+	exit 0
+fi
+
+printf 'GET /hello.txt HTTP/1.1\r\nHost: x\r\n\r\n' | "$bb" httpd -i -h $home | tr -d '\r' >RESPONSE.log
+cat RESPONSE.log
+grep -q '^HTTP/1.1 200 OK$' RESPONSE.log || die "FAIL: no 200 response"
+date=`sed -n 's/^Date: //p' RESPONSE.log`
+grep -q "^Last-Modified: $date\$" RESPONSE.log || die "FAIL: bad Last-Modified"
+test "`tail -n1 RESPONSE.log`" = Hello || die "FAIL: bad body"
+echo "PASS: ${0##*/}"

@@ -284,6 +284,43 @@ testing "ls -qQ" \
 '"\\001\\002\\003\\004\\005\\006\\a\\b\\t\\n\\v\\f\\r\\016\\017\\020\\021\\022\\023\\024\\025\\026\\027\\030\\031\\032\\033\\034\\035\\036\\037_\\177\\200\\376\\377_\\"_'$sq'_\\\\"\n' \
 "" ""
 
+# An empty file with a mtime whose year does not fit into an int. touch can't
+# set it (glibc's mktime() fails). ext4 can't store it, tmpfs and btrfs can.
+far=67768036191676800
+for dir in ls.testdir /dev/shm/ls.tests.$$; do
+	mkdir -p $dir
+	uudecode -o - <<-EOF | tar xz -C $dir
+	begin-base64 644 file.tar.gz
+	H4sIAAAAAAACA0vLzElloDEwAAIzExMwDQToNJjdAFL44dDqmpCVDQaGQGjMoGDAQAdQWlySWAR0
+	CsMoGAWjYBSMLAAAxw63tAAGAAA=
+	====
+	EOF
+	test x"`stat -c %Y $dir/file`" = x"$far" && break
+done 2>/dev/null
+
+optional FEATURE_LS_TIMESTAMPS
+test x"`stat -c %Y $dir/file 2>/dev/null`" = x"$far" || SKIP=1
+testing "ls -l with a year which does not fit into an int" \
+"TZ=UTC0 ls -l $dir/file | sed 's/.* \(.*\) .*/\1/'" \
+"$far\n" \
+"" ""
+
+# asctime() of musl can't print more than 4 digits, that of glibc not more than an int
+testing "ls -l with years which asctime() can't print" \
+"for t in 253402300800 67768036191676799; do
+	TZ=UTC0 touch -d @\$t $dir/file; TZ=UTC0 ls -l $dir/file
+done | sed -E 's/.*(Jan|Dec)(.*) .*/\1\2/'" \
+"Jan  1 10000\nDec 31 2147485547\n" \
+"" ""
+
+test x"$SKIP" = x && optional FEATURE_LS_TIMESTAMPS LONG_OPTS
+testing "ls --full-time with a 10-digit year" \
+"TZ=UTC0 touch -d @60000000000000000 $dir/file; TZ=UTC0 ls -l --full-time $dir/file | sed 's/.*\(1901326280.*\) .*/\1/'" \
+"1901326280-05-29 10:40:00 +0000\n" \
+"" ""
+SKIP=
+rm -rf $dir
+
 # Clean up
 rm -rf ls.testdir 2>/dev/null
 

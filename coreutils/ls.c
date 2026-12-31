@@ -557,6 +557,9 @@ static NOINLINE unsigned display_single(const struct dnode *dn)
 #if ENABLE_FEATURE_LS_FILETYPES
 	char append = append_char(dn->dn_mode);
 #endif
+#if ENABLE_FEATURE_LS_TIMESTAMPS
+	struct tm *ptm;
+#endif
 
 	opt = option_mask32;
 
@@ -631,20 +634,32 @@ static NOINLINE unsigned display_single(const struct dnode *dn)
 		}
 #if ENABLE_FEATURE_LS_TIMESTAMPS
 		/* long listing: show {m,c,a}time */
-		if (opt & OPT_full_time) { /* --full-time */
+		ptm = localtime(&dn->dn_time);
+		if (!ptm) {
+			/* The year does not fit into an int.
+			 * Show seconds, as coreutils do.
+			 */
+			column += printf("%12lld ", (long long)dn->dn_time);
+		} else if (opt & OPT_full_time) { /* --full-time */
 			/* coreutils 8.4 ls --full-time prints:
 			 * 2009-07-13 17:49:27.000000000 +0200
 			 * we don't show fractional seconds.
 			 */
-			char buf[sizeof("YYYY-mm-dd HH:MM:SS TIMEZONE")];
-			strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z",
-					localtime(&dn->dn_time));
+			char buf[sizeof("-YYYYYYYYYY-mm-dd HH:MM:SS TIMEZONE")];
+			strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %z", ptm);
 			column += printf("%s ", buf);
 		} else { /* ordinary time format */
 			/* G.current_time_t is ~== time(NULL) */
-			char *filetime = ctime(&dn->dn_time);
-			/* filetime's format: "Wed Jun 30 21:49:08 1993\n" */
 			time_t age = G.current_time_t - dn->dn_time;
+			long long year = 1900LL + ptm->tm_year;
+			char *filetime;
+
+			/* Not every asctime() can print the year: musl's
+			 * crashes after 9999, glibc's returns NULL after INT_MAX.
+			 */
+			ptm->tm_year = 0;
+			filetime = asctime(ptm);
+			/* filetime's format: "Wed Jun 30 21:49:08 1900\n" */
 			if (age < 3600L * 24 * 365 / 2 && age > -15 * 60) {
 				/* less than 6 months old */
 				/* "mmm dd hh:mm " */
@@ -652,8 +667,7 @@ static NOINLINE unsigned display_single(const struct dnode *dn)
 			} else {
 				/* "mmm dd  yyyy " */
 				/* "mmm dd yyyyy " after year 9999 :) */
-				strchr(filetime + 20, '\n')[0] = ' ';
-				printf("%.7s%6s", filetime + 4, filetime + 20);
+				printf("%.7s%5lld ", filetime + 4, year);
 			}
 			column += 13;
 		}

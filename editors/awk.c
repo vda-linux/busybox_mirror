@@ -2998,6 +2998,7 @@ static NOINLINE var *exec_builtin(node *op, var *res)
 	uint32_t isr, info;
 	int nargs;
 	time_t tt;
+	struct tm *ptm;
 	int i, l, ll, n;
 
 	tmpvars = nvalloc(4);
@@ -3137,9 +3138,12 @@ static NOINLINE var *exec_builtin(node *op, var *res)
 			tt = getvar_i(av[1]);
 		else
 			time(&tt);
-		i = strftime(g_buf, MAXVARFMT,
-			((nargs > 0) ? as[0] : "%a %b %d %H:%M:%S %Z %Y"),
-			localtime(&tt));
+		i = 0;
+		ptm = localtime(&tt);
+		if (ptm) /* the year fits into an int */
+			i = strftime(g_buf, MAXVARFMT,
+				((nargs > 0) ? as[0] : "%a %b %d %H:%M:%S %Z %Y"),
+				ptm);
 		setvar_sn(res, g_buf, i);
 		break;
 

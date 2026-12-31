@@ -832,10 +832,19 @@ testing 'awk gensub backslash*8 + & in replacement'  'awk '$sq'{ print gensub(/b
 testing 'awk gensub backslash*10 + & in replacement' 'awk '$sq'{ print gensub(/b/, "_\\\\\\\\\\&_", 1) }'$sq   'a_\\\\&_c\n' 	'' 'abc\n'
 testing 'awk gensub backslash*12 + & in replacement' 'awk '$sq'{ print gensub(/b/, "_\\\\\\\\\\\\&_", 1) }'$sq 'a_\\\\\\b_c\n' 	'' 'abc\n'
 
+testing "awk strftime()" \
+	"TZ=UTC awk 'BEGIN { print strftime(\"%Y-%m-%d %H:%M:%S\", 1000000000) }'" \
+	"2001-09-09 01:46:40\n" \
+	"" ""
+
 optional TIME64
 testing "awk mktime() beyond 2038" \
 	"TZ=UTC awk 'BEGIN { printf \"%.0f %.0f\\n\", mktime(\"2038 01 19 03 14 08\"), mktime(\"2040 01 01 00 00 00\") }'" \
 	"2147483648 2208988800\n" \
+	"" ""
+testing "awk strftime() with a year which does not fit into an int" \
+	"awk 'BEGIN { print \"<\" strftime(\"%Y\", 1e17) \">\" }'" \
+	"<>\n" \
 	"" ""
 SKIP=
 
