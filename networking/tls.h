@@ -10,7 +10,7 @@
  */
 #include "libbb.h"
 
-/* Config tweaks */
+/* PSTM config tweaks */
 #define HAVE_NATIVE_INT64
 #undef  USE_1024_KEY_SPEED_OPTIMIZATIONS
 #undef  USE_2048_KEY_SPEED_OPTIMIZATIONS
@@ -100,6 +100,16 @@ void tls_get_random(void *buf, unsigned len) FAST_FUNC;
 #define memcmpct(s1, s2, len) memcmp((s1), (s2), (len))
 #undef  min
 #define min(x, y) ((x) < (y) ? (x) : (y))
+
+/* Conditionally enabled hardware acceleration */
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+#define X86_AES    ENABLE_FEATURE_TLS_X86_AES
+#define X86_PCLMUL ENABLE_FEATURE_TLS_X86_PCLMUL
+#else
+#define X86_AES    0
+#define X86_PCLMUL 0
+#endif
 
 #include "tls_pstm.h"
 #include "tls_aes.h"

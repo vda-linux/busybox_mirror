@@ -40,6 +40,195 @@
  */
 #include "tls.h"
 
+//
+// Faster routines for x86
+//
+#if X86_AES
+#pragma GCC target("sse2") //,ssse3,aes
+
+// This is how <*mmintrin.h> define __m128i and __m128i_u:
+typedef uint64_t vector128  __attribute__((vector_size(16), may_alias));
+typedef uint64_t vector128u __attribute__((vector_size(16), may_alias, aligned(1)));
+//_Static_assert(__alignof__(vector128u) == 1, "wrong alignment");
+//_Static_assert(__alignof__(vector128) == 16, "wrong alignment");
+
+#define get_unaligned128(p)   (*(const vector128u*)(p))
+#define put_unaligned128(p,v) (*(vector128u*)(p) = (v))
+
+static ALWAYS_INLINE vector128 aesenc(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesenc %1,%0"
+	: "+x" (dest_xmm)
+	: "x" (src_xmm_mem) // "xm" should work, modulo 'how to tell gcc to use "m" only when sufficiently aligned'?
+	); // aesenc does crash because of this: it tries to use insufficiently-aligned aes->key[] through KEY128()
+	return dest_xmm;
+}
+static ALWAYS_INLINE vector128 aesenclast(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesenclast %1,%0"
+	: "+x" (dest_xmm)
+	: "x" (src_xmm_mem) // "xm" should work
+	);
+	return dest_xmm;
+}
+static ALWAYS_INLINE vector128 aesdec(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesdec %1,%0"
+	: "+x" (dest_xmm)
+	: "x" (src_xmm_mem) // "xm" should work, and would actually be useful for aesdec
+	);
+	return dest_xmm;
+}
+static ALWAYS_INLINE vector128 aesdeclast(vector128 dest_xmm, vector128 src_xmm_mem)
+{
+	asm volatile("aesdeclast %1,%0"
+	: "+x" (dest_xmm)
+	: "x" (src_xmm_mem) // "xm" should work
+	);
+	return dest_xmm;
+}
+static ALWAYS_INLINE vector128 aesimc(vector128 src_xmm_mem)
+{
+	vector128 dest_xmm;
+	asm volatile("aesimc %1,%0"
+	: "=x" (dest_xmm)
+	: "x" (src_xmm_mem) // "xm" should work
+	);
+	return dest_xmm;
+}
+
+#define KEY128(i)    (*(vector128u*)(aes->key + 4*(i)))
+
+// Build the AES-NI decryption key schedule:
+// reverse order + InvMixColumns on middle rounds
+static void load_keys_for_decrypt(const struct tls_aes *aes, vector128 *dkeys)
+{
+	unsigned i;
+	unsigned rounds = aes->rounds;
+
+	dkeys[0] = KEY128(rounds);
+	for (i = 1; i < rounds; i++)
+		dkeys[i] = aesimc(KEY128(rounds - i));
+	dkeys[rounds] = KEY128(0);
+}
+
+static void aes_encrypt_one_block_x86(struct tls_aes *aes, const void *data, void *dst)
+{
+	vector128 state;
+	unsigned i;
+
+	state = get_unaligned128(data) ^ KEY128(0);
+	for (i = 1; i < aes->rounds; i++)
+		state = aesenc(state, KEY128(i));
+	state = aesenclast(state, KEY128(aes->rounds));
+	put_unaligned128(dst, state);
+}
+
+#if TLS_HAS_AES_CTR
+static vector128 aesenc_once(struct tls_aes *aes, vector128 state)
+{
+	unsigned i;
+
+	state = state ^ KEY128(0);
+	for (i = 1; i < aes->rounds; i++)
+		state = aesenc(state, KEY128(i));
+	return aesenclast(state, KEY128(aes->rounds));
+}
+
+// CTR mode, as used by AES-GCM: nonce is the 16-byte counter block,
+// its big-endian 32-bit counter at nonce[12] is incremented per
+// 16-byte block and is left pointing past the last block used.
+// dst may equal src, or be src - 8: GCM records are decrypted
+// moving data over the 8-byte explicit nonce in front of them.
+static void aes_ctr_crypt_x86(struct tls_aes *aes, void *nonce,
+		const void *src, size_t len, void *dst)
+{
+	vector128 state;
+
+	while (len >= 16) {
+		state = aesenc_once(aes, get_unaligned128(nonce));
+		state = state ^ get_unaligned128(src);
+		put_unaligned128(dst, state);
+		put_unaligned_be32(
+			1 + get_unaligned_be32((uint8_t *)nonce + 12),
+			(uint8_t *)nonce + 12);
+		src = (const uint8_t *)src + 16;
+		dst = (uint8_t *)dst + 16;
+		len -= 16;
+	}
+	if (len) { // partial last block
+		uint8_t scratch[16];
+		unsigned j;
+
+		state = aesenc_once(aes, get_unaligned128(nonce));
+		put_unaligned128(scratch, state);
+		// byte loop: safe even for the overlapping decrypt case
+		for (j = 0; j < len; j++)
+			((uint8_t *)dst)[j] = ((const uint8_t *)src)[j] ^ scratch[j];
+		put_unaligned_be32(
+			1 + get_unaligned_be32((uint8_t *)nonce + 12),
+			(uint8_t *)nonce + 12);
+	}
+}
+#endif
+
+/* NB: iv is const here:
+ * the C versions copy it to a local and never store back,
+ * and callers (tls.c) rely on that - e.g. the explicit IV
+ * placed in the outgoing record must not be overwritten. */
+static void aes_cbc_encrypt_x86(struct tls_aes *aes, const void *iv,
+		const void *data, size_t len, void *dst)
+{
+	vector128 prev, state;
+	unsigned rounds = aes->rounds;
+	unsigned i;
+
+	prev = get_unaligned128(iv);
+	while (len >= 16) {
+		// CBC chaining + initial whitening
+		state = get_unaligned128(data) ^ prev;
+		state = state ^ KEY128(0);
+		for (i = 1; i < rounds; i++)
+			state = aesenc(state, KEY128(i));
+		state = aesenclast(state, KEY128(rounds));
+		put_unaligned128(dst, state);
+		prev = state;
+		data = (const uint8_t *)data + 16;
+		dst = (uint8_t *)dst + 16;
+		len -= 16;
+	}
+}
+
+static void aes_cbc_decrypt_x86(struct tls_aes *aes, const void *iv,
+		const void *data, size_t len, void *dst)
+{
+	vector128 dkeys[15];
+	vector128 prev, state, ct;
+	unsigned rounds = aes->rounds;
+	unsigned i;
+
+	load_keys_for_decrypt(aes, dkeys);
+	prev = get_unaligned128(iv);
+	while (len >= 16) {
+		ct = get_unaligned128(data);
+		// Inverse cipher
+		state = ct ^ dkeys[0];
+		for (i = 1; i < rounds; i++)
+			state = aesdec(state, dkeys[i]);
+		state = aesdeclast(state, dkeys[rounds]);
+		// CBC unchaining
+		state = state ^ prev;
+		put_unaligned128(dst, state);
+		prev = ct;
+		data = (const uint8_t *)data + 16;
+		dst = (uint8_t *)dst + 16;
+		len -= 16;
+	}
+}
+#endif // X86_AES
+
+// Generic implementation
+
 // The lookup-tables are marked const so they can be placed in read-only storage instead of RAM
 // The numbers below can be computed dynamically trading ROM for RAM -
 // This can be useful in (embedded) bootloader applications, where ROM is often limited.
@@ -355,11 +544,16 @@ static void aes_encrypt_1(struct tls_aes *aes, state_t astate[16])
 void FAST_FUNC aes_encrypt_one_block(struct tls_aes *aes, const void *data, void *dst)
 {
 	state_t astate[16];
-	unsigned i;
-
 	const uint8_t *pt = data;
 	uint8_t *ct = dst;
+	unsigned i;
 
+#if X86_AES
+	if (is_aesNI_supported() > 0) {
+		aes_encrypt_one_block_x86(aes, data, dst);
+		return;
+	}
+#endif
 	for (i = 0; i < 16; i++)
 		astate[i] = pt[i];
 	aes_encrypt_1(aes, astate);
@@ -367,13 +561,48 @@ void FAST_FUNC aes_encrypt_one_block(struct tls_aes *aes, const void *data, void
 		ct[i] = astate[i];
 }
 
-void FAST_FUNC aes_cbc_encrypt(struct tls_aes *aes, void *iv, const void *data, size_t len, void *dst)
+#if TLS_HAS_AES_CTR
+// CTR mode (used by AES-GCM). nonce is the 16-byte counter block,
+// its big-endian 32-bit counter at nonce[12] is incremented per
+// 16-byte block and is left pointing past the last block used.
+// dst may equal src, or be src - 8 (see aes_ctr_crypt_ni).
+void FAST_FUNC aes_ctr_crypt(struct tls_aes *aes, void *nonce,
+		const void *src, size_t len, void *dst)
+{
+#if X86_AES
+	if (is_aesNI_supported() > 0) {
+		aes_ctr_crypt_x86(aes, nonce, src, len, dst);
+		return;
+	}
+#endif
+	while (len) {
+		uint8_t scratch[16];
+		unsigned n = len > 16 ? 16 : len;
+
+		aes_encrypt_one_block(aes, nonce, scratch);
+		xorbuf_3(dst, src, scratch, n);
+		put_unaligned_be32(
+			1 + get_unaligned_be32((uint8_t *)nonce + 12),
+			(uint8_t *)nonce + 12);
+		src = (const uint8_t *)src + n;
+		dst = (uint8_t *)dst + n;
+		len -= n;
+	}
+}
+#endif
+
+void FAST_FUNC aes_cbc_encrypt(struct tls_aes *aes, const void *iv, const void *data, size_t len, void *dst)
 {
 	uint8_t iv2[16];
-
 	const uint8_t *pt = data;
 	uint8_t *ct = dst;
 
+#if X86_AES
+	if (is_aesNI_supported() > 0) {
+		aes_cbc_encrypt_x86(aes, iv, data, len, dst);
+		return;
+	}
+#endif
 	memcpy(iv2, iv, 16);
 	while (len > 0) {
 		{
@@ -416,8 +645,6 @@ static void aes_decrypt_1(struct tls_aes *aes, state_t astate[16])
 #if 0 //UNUSED
 static void aes_decrypt_one_block(struct tls_aes *aes, const void *data, void *dst)
 {
-	unsigned rounds = aes->rounds;
-	const uint32_t *RoundKey = aes->key;
 	state_t astate[16];
 	unsigned i;
 
@@ -432,16 +659,21 @@ static void aes_decrypt_one_block(struct tls_aes *aes, const void *data, void *d
 }
 #endif
 
-void FAST_FUNC aes_cbc_decrypt(struct tls_aes *aes, void *iv, const void *data, size_t len, void *dst)
+void FAST_FUNC aes_cbc_decrypt(struct tls_aes *aes, const void *iv, const void *data, size_t len, void *dst)
 {
 	uint8_t iv2[16];
 	uint8_t iv3[16];
 	uint8_t *ivbuf;
 	uint8_t *ivnext;
-
-	const uint8_t *ct = data;
 	uint8_t *pt = dst;
+	const uint8_t *ct = data;
 
+#if X86_AES
+	if (is_aesNI_supported() > 0) {
+		aes_cbc_decrypt_x86(aes, iv, data, len, dst);
+		return;
+	}
+#endif
 	ivbuf = memcpy(iv2, iv, 16);
 	while (len) {
 		ivnext = (ivbuf==iv2) ? iv3 : iv2;

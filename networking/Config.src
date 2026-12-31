@@ -83,6 +83,22 @@ config FEATURE_TLS_SHA1
 	Most TLS servers support SHA256 today (2018), since SHA1 is
 	considered possibly insecure (although not yet definitely broken).
 
+config FEATURE_TLS_X86_AES
+	bool "Use X86 AES instructions if detected"
+	default y
+	depends on TLS
+	help
+	On x86, this adds ~1k bytes of code. This speeds up HTTPS
+	by at least x3, often more.
+
+config FEATURE_TLS_X86_PCLMUL
+	bool "Use X86 PCLMUL instructions if detected"
+	default y
+	depends on TLS
+	help
+	On x86, use PCLMULQDQ for AES-GCM.
+	This adds ~0.5k bytes of code.
+
 INSERT
 
 source networking/udhcp/Config.in
