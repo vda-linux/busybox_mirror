@@ -53,6 +53,8 @@ int dpkg_deb_main(int argc UNUSED_PARAM, char **argv)
 
 	/* Setup the tar archive handle */
 	tar_archive = init_handle();
+	/* The standard tool extracts with tar, which restores mtimes */
+	tar_archive->ah_flags = ARCHIVE_RESTORE_DATE;
 
 	/* Setup an ar archive handle that refers to the gzip sub archive */
 	ar_archive = init_handle();

@@ -209,6 +209,8 @@ void create_or_remember_link(llist_t **link_placeholders,
 		const char *linkname,
 		int hard_link) FAST_FUNC;
 void create_links_from_list(llist_t *list) FAST_FUNC;
+/* Set the attributes of the directories data_extract_all() extracted */
+void restore_dir_attributes(void);
 
 void data_align(archive_handle_t *archive_handle, unsigned boundary) FAST_FUNC;
 const llist_t *find_list_entry(const llist_t *list, const char *filename) FAST_FUNC;

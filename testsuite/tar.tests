@@ -177,7 +177,6 @@ SKIP=
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
 mkdir tar.tempdir && cd tar.tempdir || exit 1
-test x"$SKIP_KNOWN_BUGS" = x"" && {
 # Needs to be run under non-root for meaningful test
 optional FEATURE_TAR_CREATE
 testing "tar writing into read-only dir" '\
@@ -201,7 +200,45 @@ dr-xr-x--- input_dir
 " \
 "" ""
 SKIP=
-}
+cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+
+mkdir tar.tempdir && cd tar.tempdir || exit 1
+# The mtime of a directory must be set after its files are extracted
+optional FEATURE_TAR_CREATE FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
+testing "tar restores mtime of directories" '\
+mkdir -p dir/sub
+>dir/sub/file
+touch -t 200102030405 ref dir/sub dir
+tar cf test.tar dir
+rm -rf dir
+tar xf test.tar
+t=$(stat -c %Y ref)
+stat -c "%Y %n" dir dir/sub | sed "s/^$t /ref /"
+' "\
+ref dir
+ref dir/sub
+" \
+"" ""
+SKIP=
+cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+
+mkdir tar.tempdir && cd tar.tempdir || exit 1
+# Needs to be run under non-root for meaningful test
+optional FEATURE_TAR_CREATE FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
+testing "tar restores mtime of an existing directory we cannot read" '\
+mkdir dir
+touch -t 200102030405 ref dir
+tar cf test.tar dir
+rm -r dir; mkdir dir; chmod 300 dir
+tar xf test.tar
+t=$(stat -c %Y ref)
+stat -c "%Y %n" dir | sed "s/^$t /ref /"
+chmod 700 dir
+' "\
+ref dir
+" \
+"" ""
+SKIP=
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
 mkdir tar.tempdir && cd tar.tempdir || exit 1

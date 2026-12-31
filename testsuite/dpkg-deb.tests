@@ -71,7 +71,52 @@ PKG/bin/hello
 " \
 	"" ""
 
+# Needs to be run under non-root for meaningful test
+testing "dpkg-deb -x over an existing read-only directory" \
+	'mkdir -p PKG/bin; chmod 555 PKG/bin; dpkg-deb -x hello.deb PKG 2>&1; echo $?; find PKG; chmod -R u+w PKG; rm -rf PKG' \
+	"\
+0
+PKG
+PKG/bin
+PKG/bin/hello
+" \
+	"" ""
+
 }
+
+# A package whose files and directories have an old mtime
+mk_old_deb()
+{
+	mkdir mkdeb
+	cd mkdeb || exit 1
+	mkdir bin
+	echo >bin/f
+	printf 'Package: old\n' >control
+	touch -t 200102030405 bin/f bin control
+	tar czf data.tar.gz bin
+	tar czf control.tar.gz control
+	printf '2.0\n' >debian-binary
+	ar rc ../old.deb debian-binary control.tar.gz data.tar.gz
+	cd .. || exit 1
+	rm -rf mkdeb
+}
+
+optional FEATURE_TOUCH_SUSV3 FEATURE_STAT_FORMAT
+testing "dpkg-deb -x and -e restore mtimes" '\
+(set -e; mk_old_deb)
+dpkg-deb -x old.deb PKG; dpkg-deb -e old.deb; echo $?
+touch -t 200102030405 ref
+t=$(stat -c %Y ref)
+stat -c "%Y %n" PKG/bin PKG/bin/f DEBIAN/control | sed "s/^$t /ref /"
+rm -rf PKG DEBIAN old.deb ref
+' "\
+0
+ref PKG/bin
+ref PKG/bin/f
+ref DEBIAN/control
+" \
+	"" ""
+SKIP=
 
 cd .. || exit 1
 rm -rf dpkg.testdir

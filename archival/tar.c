@@ -1267,6 +1267,7 @@ int tar_main(int argc UNUSED_PARAM, char **argv)
 		bb_got_signal = EXIT_SUCCESS; /* saw at least one header, good */
 
 	create_links_from_list(tar_handle->link_placeholders);
+	restore_dir_attributes();
 
 	/* Check that every file that should have been extracted was */
 	while (tar_handle->accept) {
