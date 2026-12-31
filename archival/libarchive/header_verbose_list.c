@@ -9,7 +9,7 @@ void FAST_FUNC header_verbose_list(archive_handle_t *archive_handle)
 {
 	const file_header_t *file_header = archive_handle->file_header;
 	struct tm tm_time;
-	struct tm *ptm = &tm_time; //localtime(&file_header->mtime);
+	char mtime[sizeof("YYYYYYYYYY-MM-DD HH:MM:SS")];
 	char modestr[12];
 	/* "tar xvvOf TARFILE >OUTFILE" should use stderr for file list output: */
 	FILE *fp = (archive_handle->action_data == data_extract_to_stdout) ? stderr : stdout;
@@ -19,9 +19,20 @@ void FAST_FUNC header_verbose_list(archive_handle_t *archive_handle)
 	/*char gid[sizeof(int)*3 + 2];*/
 	char *user;
 	char *group;
+#endif
 
-	localtime_r(&file_header->mtime, ptm);
+	if (localtime_r(&file_header->mtime, &tm_time))
+		sprintf(mtime, "%4u-%02u-%02u %02u:%02u:%02u",
+			1900 + tm_time.tm_year,
+			1 + tm_time.tm_mon,
+			tm_time.tm_mday,
+			tm_time.tm_hour,
+			tm_time.tm_min,
+			tm_time.tm_sec);
+	else /* the year does not fit into an int */
+		sprintf(mtime, "%19lld", (long long)file_header->mtime);
 
+#if ENABLE_FEATURE_TAR_UNAME_GNAME
 	user = file_header->tar__uname;
 	if (user == NULL) {
 		sprintf(uid, "%u", (unsigned)file_header->uid);
@@ -32,34 +43,22 @@ void FAST_FUNC header_verbose_list(archive_handle_t *archive_handle)
 		/*sprintf(gid, "%u", (unsigned)file_header->gid);*/
 		group = utoa(file_header->gid);
 	}
-	fprintf(fp, "%s %s/%s %9"OFF_FMT"u %4u-%02u-%02u %02u:%02u:%02u %s",
+	fprintf(fp, "%s %s/%s %9"OFF_FMT"u %s %s",
 		bb_mode_string(modestr, file_header->mode),
 		user,
 		group,
 		file_header->size,
-		1900 + ptm->tm_year,
-		1 + ptm->tm_mon,
-		ptm->tm_mday,
-		ptm->tm_hour,
-		ptm->tm_min,
-		ptm->tm_sec,
+		mtime,
 		printable_string(file_header->name));
 
 #else /* !FEATURE_TAR_UNAME_GNAME */
 
-	localtime_r(&file_header->mtime, ptm);
-
-	fprintf(fp, "%s %u/%u %9"OFF_FMT"u %4u-%02u-%02u %02u:%02u:%02u %s",
+	fprintf(fp, "%s %u/%u %9"OFF_FMT"u %s %s",
 		bb_mode_string(modestr, file_header->mode),
 		(unsigned)file_header->uid,
 		(unsigned)file_header->gid,
 		file_header->size,
-		1900 + ptm->tm_year,
-		1 + ptm->tm_mon,
-		ptm->tm_mday,
-		ptm->tm_hour,
-		ptm->tm_min,
-		ptm->tm_sec,
+		mtime,
 		printable_string(file_header->name));
 
 #endif /* FEATURE_TAR_UNAME_GNAME */

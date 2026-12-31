@@ -262,7 +262,9 @@ int date_main(int argc UNUSED_PARAM, char **argv)
 #if !ENABLE_FEATURE_DATE_NANO
 	ts.tv_nsec = 0;
 #endif
-	localtime_r(&ts.tv_sec, &tm_time);
+	/* Fails if the year does not fit into an int */
+	if (!localtime_r(&ts.tv_sec, &tm_time))
+		bb_error_msg_and_die("time %lld is out of range", (long long)ts.tv_sec);
 
 	/* If date string is given, update tm_time, and maybe set date */
 	if (date_str != NULL) {
