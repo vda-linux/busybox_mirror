@@ -1151,8 +1151,7 @@ LBL_DONE:
 /*
 	b = a/2
 */
-#if 0 //UNUSED
-int32 pstm_div_2(pstm_int * a, pstm_int * b)
+int32 FAST_FUNC pstm_div_2(pstm_int * a, pstm_int * b)
 {
 	int	x, oldused; //bbox: was int16
 
@@ -1195,7 +1194,6 @@ int32 pstm_div_2(pstm_int * a, pstm_int * b)
 	pstm_clamp (b);
 	return PSTM_OKAY;
 }
-#endif
 
 /******************************************************************************/
 /*
