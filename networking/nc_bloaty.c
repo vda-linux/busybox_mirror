@@ -352,10 +352,8 @@ static void dolisten(int is_persistent, char **proggie)
 
 		/* If peer address is specified, connect to it */
 		remend.len = LSA_SIZEOF_SA;
-		if (themaddr) {
-			remend = *themaddr;
+		if (themaddr)
 			xconnect(netfd, &themaddr->u.sa, themaddr->len);
-		}
 		/* peek first packet and remember peer addr */
 		arm(o_wait);                /* might as well timeout this, too */
 		if (setjmp(jbuf) == 0) {       /* do timeout for initial connect */
@@ -914,7 +912,6 @@ int nc_main(int argc UNUSED_PARAM, char **argv)
 		if (!themaddr)
 			bb_show_usage();
 
-		remend = *themaddr;
 		if (o_verbose)
 			themdotted = xmalloc_sockaddr2dotted(&themaddr->u.sa);
 
