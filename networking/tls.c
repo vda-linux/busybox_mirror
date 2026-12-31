@@ -2678,10 +2678,14 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 
 	send_finished(tls, "client finished");
 
-	get_change_cipher_spec(tls);
-
-	/* Get (encrypted) FINISHED from the server */
-	get_finished(tls, "server finished");
+	/* Get CHANGE_CIPHER_SPEC and (encrypted) FINISHED from the server.
+	 * EOF instead of them is an error: it did not show that it has the keys.
+	 */
+	if (get_change_cipher_spec(tls) < 0
+	 || get_finished(tls, "server finished") < 0
+	) {
+		bad_record_die(tls, "server finished", 0);
+	}
 
 	/* application data can be sent/received */
 

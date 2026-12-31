@@ -111,6 +111,33 @@ testing "ssl_server rejects a Finished over a changed Certificate" \
 	"ssl_client: TLS error from peer (alert code 51): decrypt error\n1\n" \
 	"$key$cert" ""
 rm -f tamper.sh tamper.fifo
+
+# A server which does not show that it has the keys: it sends ServerHello
+# (TLS_RSA_WITH_AES_128_GCM_SHA256), Certificate (with a made-up RSA key,
+# and only what ssl_client parses), ServerHelloDone, and then $2 instead of
+# ChangeCipherSpec and Finished. ssl_client must not take this for a
+# finished handshake.
+no_finished_test() {
+	testing "ssl_client rejects $1 instead of the server's Finished" \
+		"ssl_client -e sh -c 'cat input; exec cat >/dev/null' 2>&1; echo \$?" \
+		"ssl_client: got bad TLS record (len:0) while expecting server finished\n1\n" \
+		"$(echo "
+		16030300 2a 02 000026 0303
+		0000000000000000000000000000000000000000000000000000000000000000
+		00 009c 00
+		16030300 77 0b 000073 000070 00006d
+		306b 3069 020101 3000 3000 3000 3000
+		305c 300d06092a864886f70d0101010500 034b00 3048 0241
+		00c5898759b80143bcba40f8e3bf9028ba6a2b86d4c1b5ed033179d1ec9fc5580c
+		6c5283c5f90fdfd42e889336b7e105f2711d29c88bf85629d46679d5a4b8575b
+		0203010001
+		16030300 04 0e 000000
+		$2" | tr -d ' \t\n' | sed 's/../\\x&/g')" ""
+}
+no_finished_test "close_notify and data in the clear" \
+	"15030300 02 0100 15030300 02 0100 17030300 06 48656c6c6f0a"
+no_finished_test "EOF" ""
+no_finished_test "ChangeCipherSpec and EOF" "14030300 01 01"
 SKIP=
 
 exit $FAILCOUNT
