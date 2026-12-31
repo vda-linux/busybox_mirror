@@ -1,0 +1,40 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+optional FEATURE_STAT_FORMAT
+touch -d @1000000000 stat.testfile
+testing "stat -c %y" \
+"TZ=UTC0 stat -c %y stat.testfile" \
+"2001-09-09 01:46:40.000000000 +0000\n" \
+"" ""
+SKIP=
+rm -f stat.testfile
+
+# An empty file with a mtime whose year does not fit into an int. touch can't
+# set it (glibc's mktime() fails). ext4 can't store it, tmpfs and btrfs can.
+far=67768036191676800
+for dir in stat.testdir /dev/shm/stat.tests.$$; do
+	mkdir -p $dir
+	uudecode -o - <<-EOF | tar xz -C $dir
+	begin-base64 644 file.tar.gz
+	H4sIAAAAAAACA0vLzElloDEwAAIzExMwDQToNJjdAFL44dDqmpCVDQaGQGjMoGDAQAdQWlySWAR0
+	CsMoGAWjYBSMLAAAxw63tAAGAAA=
+	====
+	EOF
+	test x"`stat -c %Y $dir/file`" = x"$far" && break
+done 2>/dev/null
+
+optional FEATURE_STAT_FORMAT
+test x"`stat -c %Y $dir/file 2>/dev/null`" = x"$far" || SKIP=1
+testing "stat with a year which does not fit into an int" \
+"TZ=UTC0 stat -c %y $dir/file" \
+"$far.000000000\n" \
+"" ""
+SKIP=
+rm -rf stat.testdir $dir
+
+exit $FAILCOUNT

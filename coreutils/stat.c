@@ -152,13 +152,19 @@ static const char *file_type(const struct stat *st)
 static const char *human_time(struct timespec *ts)
 {
 	char fmt[sizeof("%Y-%m-%d %H:%M:%S.123456789 %z") + /*paranoia*/ 8];
+	struct tm *ptm;
 
 	/* coreutils 6.3 compat */
 #define buf bb_common_bufsiz1
 	setup_common_bufsiz();
 
-	sprintf(stpcpy(fmt, "%Y-%m-%d %H:%M:%S"), ".%09u %%z", (unsigned)ts->tv_nsec);
-	strftime(buf, COMMON_BUFSIZE, fmt, localtime(&ts->tv_sec));
+	ptm = localtime(&ts->tv_sec);
+	if (!ptm) { /* the year does not fit into an int */
+		sprintf(buf, "%lld.%09u", (long long)ts->tv_sec, (unsigned)ts->tv_nsec);
+	} else {
+		sprintf(stpcpy(fmt, "%Y-%m-%d %H:%M:%S"), ".%09u %%z", (unsigned)ts->tv_nsec);
+		strftime(buf, COMMON_BUFSIZE, fmt, ptm);
+	}
 	return buf;
 #undef buf
 }

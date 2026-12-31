@@ -1183,7 +1183,7 @@ static void send_headers(unsigned responseNum)
 	 */
 
 	{
-#if ENABLE_FEATURE_HTTPD_DATE
+#if ENABLE_FEATURE_HTTPD_DATE || ENABLE_FEATURE_HTTPD_LAST_MODIFIED
 		time_t timer = time(NULL);
 		strftime(date_str, sizeof(date_str), RFC1123FMT, gmtime_r(&timer, &tm));
 		/* ^^^ using gmtime_r() instead of gmtime() to not use static data */
@@ -1251,7 +1251,9 @@ static void send_headers(unsigned responseNum)
 
 	if (file_size != -1) {    /* file */
 #if ENABLE_FEATURE_HTTPD_LAST_MODIFIED
-		strftime(date_str, sizeof(date_str), RFC1123FMT, gmtime_r(&last_mod, &tm));
+		/* If the year does not fit into an int, send the time of "Date:" */
+		if (gmtime_r(&last_mod, &tm))
+			strftime(date_str, sizeof(date_str), RFC1123FMT, &tm);
 #endif
 #if ENABLE_FEATURE_HTTPD_RANGES
 		if (responseNum == HTTP_PARTIAL_CONTENT) {
