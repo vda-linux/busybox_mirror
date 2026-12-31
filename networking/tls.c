@@ -1179,13 +1179,20 @@ static const char *alert_text(int code)
  * memory accesses which depend on it. Results are all ones for true and 0
  * for false. ct_lt() needs a and b below 2^31.
  */
+static ALWAYS_INLINE unsigned ct_mask(unsigned x)
+{
+	hide_value(x);
+	x >>= sizeof(x) * 8 - 1;
+	hide_value(x);
+	return 0 - x;
+}
 static ALWAYS_INLINE unsigned ct_lt(unsigned a, unsigned b)
 {
-	return 0 - ((a - b) >> (sizeof(unsigned) * 8 - 1));
+	return ct_mask(a - b);
 }
 static ALWAYS_INLINE unsigned ct_is_zero(unsigned x)
 {
-	return 0 - ((~x & (x - 1)) >> (sizeof(unsigned) * 8 - 1));
+	return ct_mask(~x & (x - 1));
 }
 #define ct_eq(a, b) ct_is_zero((a) ^ (b))
 
