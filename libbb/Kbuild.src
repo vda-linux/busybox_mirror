@@ -57,6 +57,7 @@ lib-y += login.o
 lib-y += make_directory.o
 lib-y += makedev.o
 lib-y += hash_md5_sha.o
+lib-y += x86.o
 lib-y += hash_sha1_x86-64.o
 lib-y += hash_sha1_hwaccel_x86-64.o
 lib-y += hash_sha1_hwaccel_x86-32.o

@@ -395,6 +395,45 @@ typedef struct {
 	jmp_buf jmp;
 } bb_jmp;
 
+// x86 CPU crypto feature detection (AES-NI, SHA-NI, PCLMULQDQ).
+// The 2-bit groups in x86_crypto_bits are:
+// bits 1:0 SHA-NI
+// bits 3:2 unused
+// bits 5:4 PCLMULQDQ
+// bits 7:6 AES-NI
+// Per group: 00 = not checked yet, 01 = supported, 1x = not supported.
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+extern int8_t x86_crypto_bits;
+int8_t detect_x86_shaNI(void) FAST_FUNC;
+int8_t detect_x86_aes_pclmul(int want_aesni) FAST_FUNC;
+
+static ALWAYS_INLINE int8_t is_shaNI_supported(void)
+{
+	int8_t r = (int8_t)(x86_crypto_bits << 6); // & 0xC0 implicit
+	if (r != 0)
+		return r;
+	return detect_x86_shaNI();
+}
+static ALWAYS_INLINE int8_t is_aesNI_supported(void)
+{
+	int8_t r = (int8_t)((x86_crypto_bits /*<< 0*/) & 0xC0);
+	if (r != 0)
+		return r;
+	return detect_x86_aes_pclmul(1);
+}
+static ALWAYS_INLINE int8_t is_pclmulqdq_supported(void)
+{
+	int8_t r = (int8_t)((x86_crypto_bits << 2) & 0xC0);
+	if (r != 0)
+		return r;
+	return detect_x86_aes_pclmul(0); // same cpuid leaf as AES-NI
+}
+#else
+#define is_shaNI_supported()      (-1)
+#define is_aesNI_supported()      (-1)
+#define is_pclmulqdq_supported()  (-1)
+#endif
+
 #if defined(errno)
 /* If errno is a define, assume it's "define errno (*__errno_location())"
  * and we will cache its result in this variable */

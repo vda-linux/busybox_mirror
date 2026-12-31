@@ -15,32 +15,6 @@
 
 #if ENABLE_SHA1_HWACCEL || ENABLE_SHA256_HWACCEL
 # if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-static void cpuid_eax_ebx_ecx(unsigned *eax, unsigned *ebx, unsigned *ecx, unsigned *edx)
-{
-	asm("cpuid"
-		: "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
-		: "0" (*eax), "1" (*ebx), "2" (*ecx)
-	);
-}
-static smallint shaNI;
-static NOINLINE int get_shaNI(void)
-{
-	/* Get leaf 7 subleaf 0. Exists on all CPUs since Merom (2006).
-	 * "If a value entered for CPUID.EAX is higher than the maximum
-	 * input value for basic or extended function for that processor
-	 * then the data for the highest basic information leaf is returned".
-	 * This means that Pentiums 4 would return leaf 5 or 6 instead of 7,
-	 * which happen to have zero in EBX bit 29. Thus they should work too.
-	 */
-	unsigned eax = 7;
-	unsigned ecx = 0;
-	unsigned ebx = 0; /* should not be needed, paranoia */
-	unsigned edx;
-	cpuid_eax_ebx_ecx(&eax, &ebx, &ecx, &edx);
-	ebx = ((ebx >> 28) & 2) - 1; /* bit 29 -> 1 or -1 */
-	shaNI = (int)ebx;
-	return (int)ebx;
-}
 void FAST_FUNC sha1_process_block64_shaNI(sha1_ctx_t *ctx);
 void FAST_FUNC sha256_process_block64_shaNI(sha256_ctx_t *ctx);
 #  if defined(__i386__)
@@ -1193,10 +1167,7 @@ void FAST_FUNC sha1_begin(sha1_ctx_t *ctx)
 #if ENABLE_SHA1_HWACCEL
 # if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
 	{
-		int ni = shaNI;
-		if (!ni)
-			ni = get_shaNI();
-		if (ni > 0)
+		if (is_shaNI_supported() > 0)
 			ctx->process_block = sha1_process_block64_shaNI;
 	}
 # endif
@@ -1254,10 +1225,7 @@ void FAST_FUNC sha256_begin(sha256_ctx_t *ctx)
 #if ENABLE_SHA256_HWACCEL
 # if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
 	{
-		int ni = shaNI;
-		if (!ni)
-			ni = get_shaNI();
-		if (ni > 0)
+		if (is_shaNI_supported() > 0)
 			ctx->process_block = sha256_process_block64_shaNI;
 	}
 # endif
