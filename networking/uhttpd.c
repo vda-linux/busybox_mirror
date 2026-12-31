@@ -8,7 +8,7 @@
 //config:	bool "uhttpd (26 kb)"
 //config:	default y
 //config:	help
-//config:	HTTP server.
+//config:	Performance-optimized HTTP server.
 //config:
 //config:config FEATURE_UHTTPD_HTTPS
 //config:	bool "HTTPS support (TLS)"
@@ -17,8 +17,7 @@
 //config:	select TLS
 //config:	help
 //config:	Serve HTTPS on -s [IP:]PORT ports, using the built-in TLS
-//config:	code (shared with wget's HTTPS client and ssl_server).
-//config:	-C and -K load the server certificate and key (PEM).
+//config:	code. -C and -K load the server certificate and key (PEM).
 
 //applet:IF_UHTTPD(APPLET(uhttpd, BB_DIR_USR_SBIN, BB_SUID_DROP))
 
@@ -521,8 +520,7 @@ typedef struct http_conn {
 	unsigned hdr_linecnt;   // complete lines seen so far, empty terminator line excluded
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-	tls_state_t *tls;       // non-NULL for -s ports: TLS byte transform.
-	                        // Handshake progress: tls->handshake_step == 5 == done.
+	tls_state_t *tls;       // non-NULL for HTTPS connections
 #endif
 	char ipstr[DOTTED_IP_STR_SIZE];
 	char rdbuf[REQ_BUFSIZE] ALIGN8;
@@ -584,7 +582,7 @@ static int close_conn_return_minus_1(http_conn_t *c, int rst)
 	release_cgi_slot(c); // -n: our CGI (if any) is over with this conn
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	if (c->tls) {
-		if (!rst && c->tls->handshake_step == 5)
+		if (!rst && c->tls->handshake_step == TLS_HANDSHAKE_STEP_DONE)
 			tls_send_close_notify(c->tls); // best effort, one flush try
 		tls_free_state(c->tls);
 		c->tls = NULL;
@@ -600,6 +598,8 @@ static int close_conn_return_minus_1(http_conn_t *c, int rst)
 	dbg("close fd:%d RST:%d", c->f12.read_fd, rst);
 	conn_close_fds_remove_and_free((connection_t*)c); // closes socket and file
 	G.nconns--;
+	if (G.verbose >= 3)
+		bb_error_msg("%s, active:%u", rst ? "RST" : "closed", G.nconns);
 	if (G.accepting_paused) // we were full: not anymore, accept again
 		resume_all_listening_sockets();
 	return -1; // our callers usually also return this, help them
@@ -698,7 +698,7 @@ static void set_up_response_in_xbuf(http_conn_t *c, unsigned status, const char 
 	p = stpcpy(p, c->persistent ? "\r\n" : "Connection: close\r\n" "\r\n");
 
 	c->xlen = p - c->xbuf;
-	if (G.verbose >= 3)
+	if (G.verbose >= 4)
 		bb_error_msg("R:'%.*s'", (int)c->xlen, c->xbuf);
 	c->xsent = 0;
 	c->state = CS_SEND_HDRS;
@@ -820,7 +820,7 @@ static char *get_line(char **pp, smallint hdr_name)
 	if (p != s && p[-1] == '\r')
 		p--;
 	*p = '\0';
-	if (G.verbose >= 3)
+	if (G.verbose >= 4)
 		bb_error_msg("H:'%s'", s);
 	return s;
 }
@@ -1141,7 +1141,7 @@ static void cgi_parse_headers(http_conn_t *c, unsigned hdrlen)
 	memmove(q, c->xbuf + XBUF_CGI_OFS, c->xlen - XBUF_CGI_OFS);
 	c->xlen -= XBUF_CGI_OFS - (q - c->xbuf);
 	c->xsent = 0;
-	if (G.verbose >= 3)
+	if (G.verbose >= 4)
 		bb_error_msg("R:'%.*s'", (int)c->xlen, c->xbuf);
 
  relay_all:
@@ -1179,8 +1179,8 @@ static int cgi_read_stdout(void *this)
 		if (c->state == CS_CGI_HDRS) {
 			// No complete header block: nothing to send.
 			// (Also covers "CGI produced no output")
-			if (G.verbose >= 3)
-				bb_simple_error_msg("CGI did not generate complete header");
+			if (G.verbose >= 2)
+				bb_simple_error_msg("CGI incomplete header");
 			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
 		if (c->xsent == c->xlen) {
@@ -1212,8 +1212,8 @@ static int cgi_read_stdout(void *this)
 				return cgi_set_polling_return_0(c); // 0
 			}
 			// Header block does not fit: bail out
-			if (G.verbose >= 3)
-				bb_simple_error_msg("headers sent by CGI are too big");
+			if (G.verbose >= 2)
+				bb_simple_error_msg("CGI headers too big");
 			return cgi_send_BAD_GATEWAY_to_net(c); // 0 or -1
 		}
 		// Have complete headers
@@ -1551,9 +1551,9 @@ static int cgi_start(http_conn_t *c,
 	}
 	// Parent
 
-	if (G.verbose >= 2) {
-		*dir = '/';
-		bb_error_msg("cgi pid %d: %s", (int)pid, script_name);
+	if (G.verbose >= 4) {
+		*dir = '/'; // fix script_name[0]
+		bb_error_msg("cgi pid %u: %s", (unsigned)pid, script_name);
 	}
 
 	c->f12.write    = cgi_write_stdin;
@@ -1691,12 +1691,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	char *if_range = NULL;
 	char lastmod[HTTP_DATE_BUFSIZE];
 //TODO: maybe move these largish buffers to G, to reduce stack usage and generate smaller code
-	// "mtime_sec-mtime_nsec-size", each in hex, quoted
-	char etag[sizeof("\"--\"") + 2 * (sizeof(long long) * 2) + sizeof(long) * 2];
+	// "mtime_sec-size", each in hex, quoted
+	char etag[sizeof("\"-\"") + sizeof(long)*2 + sizeof(off_t)*2];
 	// Last-Modified + ETag + (Accept-Ranges or Content-Range) headers.
-	// Content-Range: 3 numbers, each has less than 3 digits per byte
+	// Content-Range: 3 off_t's, each has less than 3 digits per byte
 	char xhdr[sizeof("Last-Modified: \r\n" "ETag: \r\n") + sizeof(lastmod) + sizeof(etag)
-		+ sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t) * 3)];
+		+ sizeof("Content-Range: bytes -/\r\n") + 3 * (sizeof(off_t)*3)];
 	// (Fits into xbuf[]'s head area together with other 301 headers)
 	char location[sizeof("Location: ") + 224];
 
@@ -1923,7 +1923,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	fd = open(url[1] ? url + 1 : ".", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 	if (fd < 0)
 		goto open_err;
-	fstat(fd, &st); // assume this can't fail
+	if (fstat(fd, &st) != 0)
+		goto close_fd_and_send_err;
 	mime = NULL;
 	if (S_ISDIR(st.st_mode)) {
 		llist_t *l;
@@ -1965,16 +1966,13 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 					status = ST_FORBIDDEN;
 				continue;
 			}
-			fstat(fd2, &st);
-			if (S_ISREG(st.st_mode))
+			if (fstat(fd2, &st) == 0 && S_ISREG(st.st_mode))
 				goto found_index_file;
 			close(fd2);
 		}
 		// No index file
-		if (option_mask32 & OPT_NO_DIRLIST) { // -D?
-			close(fd);
-			goto err;
-		}
+		if (option_mask32 & OPT_NO_DIRLIST) // -D?
+			goto close_fd_and_send_err;
 		// Generate a listing by a "private CGI"
 		cgi_started = dirlist_start(c, url, fd);
 		goto check_cgi_start;
@@ -1983,14 +1981,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 		fd = fd2;
 		mime = get_mime_type(l->data);
 	}
-	if (!S_ISREG(st.st_mode)) {
-		close(fd);
-		status = ST_FORBIDDEN;
-		goto err;
-	}
+	if (!S_ISREG(st.st_mode))
+		goto close_fd_and_send_err;
 	if (!mime)
 		mime = get_mime_type(url);
 	c->f21.read_fd = fd; // 21 flow's source
+	// NB: from now on, ioloop_flow21_drop_read_fd(c) instead of close(fd)!
 	//c->file_ofs = 0; // already set to 0
 	c->file_end = st.st_size;
 //TODO: FEATURE_UHTTPD_FAST? More aggressive readahead: later sendfile() calls
@@ -2001,9 +1997,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	// ETag includes nanoseconds: a file changed twice within a second
 	// still gets a new ETag (nginx's "sec-size" ETag doesn't).
 	format_http_date(lastmod, DATEFMT, st.st_mtime);
-	sprintf(etag, "\"%llx-%lx-%llx\"",
-			(unsigned long long)st.st_mtime, (long)st.st_mtim.tv_nsec,
-			(unsigned long long)st.st_size);
+	sprintf(etag, "\"%lx-%"OFF_FMT"x\"", (unsigned long)st.st_mtime, st.st_size);
+//^^^ if you change this, check etag[] size calc!
 	xptr = xhdr + sprintf(xhdr,
 			// Last-Modified: mtime (also enables heuristic caching)
 			"Last-Modified: %s\r\n"
@@ -2041,13 +2036,16 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 				last = st.st_size - 1;
 		}
 //can we optimize range parsing to store directly into c->file_ofs/end?
+		if (lseek(fd, first, SEEK_SET) < 0)
+			goto cant_range;
 		c->file_ofs = first;
 		c->file_end = last + 1;
 		// Content-Range: which part of the file this body is
-		sprintf(xptr, "Content-Range: bytes %"OFF_FMT"d-%"OFF_FMT"d/%"OFF_FMT"d\r\n",
+		sprintf(xptr, "Content-Range: bytes %"OFF_FMT"u-%"OFF_FMT"u/%"OFF_FMT"u\r\n",
 				first, last, st.st_size);
 		status = ST_PARTIAL_CONTENT;
 	} else {
+ cant_range:
 		// Accept-Ranges: "Range requests are supported"
 		strcpy(xptr, "Accept-Ranges: bytes\r\n");
 		status = ST_OK;
@@ -2060,10 +2058,12 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
  unsatisfiable:
 	ioloop_flow21_drop_read_fd(c); // closes fd
 	// Content-Range: for 416, the actual file size
-	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"d\r\n", st.st_size);
+	sprintf(xhdr, "Content-Range: bytes */%"OFF_FMT"u\r\n", st.st_size);
 	set_up_response_in_xbuf(c, ST_RANGE_NOT_SATISFIABLE, NULL, 0, xhdr);
 	return;
 
+ close_fd_and_send_err: // some operation on fd failed, need to close
+	close(fd);
  open_err:
 	status = (errno == EACCES) ? ST_FORBIDDEN : ST_NOT_FOUND;
 	goto err;
@@ -2277,7 +2277,7 @@ static int http_send_to_net(void *this)
 		int r;
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-		if (c->tls && c->tls->handshake_step != 5) {
+		if (c->tls && c->tls->handshake_step != TLS_HANDSHAKE_STEP_DONE) {
 			// Writable socket during the handshake: flush the
 			// pending handshake records and resume the step.
 			// http_recv_from_net() is the handshake driver.
@@ -2348,7 +2348,7 @@ static int http_recv_from_net(void *this)
 	int n;
 
 #if ENABLE_FEATURE_UHTTPD_HTTPS
-	if (c->tls && c->tls->handshake_step != 5) {
+	if (c->tls && c->tls->handshake_step != TLS_HANDSHAKE_STEP_DONE) {
 		// Drive the handshake first (state stays CS_READ_REQ:
 		// the conn looks "idle" to eviction,
 		// which is correct - the client can always reconnect).
@@ -2676,8 +2676,6 @@ static int accept_new_client(void *this)
 	c->f21.write_fd = fd; // 21: write responses to socket
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 	if (a->is_tls) {
-		// TLS byte transform on both flows. The handshake is
-		// driven from http_recv_from_net() (tls->handshake_step != 5).
 		c->tls = new_tls_state();
 		c->tls->async = 1;
 		c->tls->ifd = c->tls->ofd = fd;
@@ -2686,22 +2684,22 @@ static int accept_new_client(void *this)
 #endif
 	// state = CS_READ_REQ, rdlen = 0: done by memset
 	port = sockaddr2dotted_noport(c->ipstr, &peer.u.sa);
-	if (G.verbose) {
-		const char *fmt = "connected"; // we want to see AF_UNIX connects too (used in tests)
+	G.nconns++;
+	if (G.verbose >= 2) {
+		const char *fmt = "connected:"; // we want to see AF_UNIX connects too (used in tests)
 		if (port >= 0) {
-			fmt = "connected %s:%u";
+			fmt = "connected:%s:%u active:%u";
 			// A protocol-specific hack. My eyes!!!
 			if (peer.u.sa.sa_family == AF_INET6)
-				fmt = "connected [%s]:%u";
+				fmt = "connected:[%s]:%u active:%u";
 		}
-		bb_error_msg(fmt, c->ipstr, port);
+		bb_error_msg(fmt, c->ipstr, port, G.nconns);
 	}
 
 	// We cork with MSG_MORE ourselves; avoid Nagle delays at response end
 	setsockopt_1(fd, IPPROTO_TCP, TCP_NODELAY);
 
 	ioloop_insert_conn(a->io, (connection_t*)c);
-	G.nconns++;
 	refresh_conn_close_deadline(c);
 	dbg("accepted fd:%d", fd);
 
@@ -2724,32 +2722,29 @@ static int accept_new_client(void *this)
 	return 0;
 }
 
-/*
- * Worker processes
- */
+// Worker processes
+
 #if BB_MMU
-/* Workers log as "uhttpd[PID]: ...", master as "uhttpd: ...",
- * so master's messages are easy to spot.
- */
+// Workers log as "uhttpd[PID]: ...", master as "uhttpd: ...",
+// so master's messages are easy to spot.
 static void set_applet_name_with_pid(void)
 {
 	applet_name = xasprintf("%s[%u]", applet_name, (unsigned)getpid());
 }
 
-/* Master process: keeps nworkers workers running.
- * Returns only in a worker process.
- *
- * No signal forwarding: master keeps default SIGTERM/SIGINT actions and
- * simply dies; workers have PR_SET_PDEATHSIG, so the kernel sends them
- * SIGTERM when master exits for any reason (even SIGKILL or a crash).
- */
+// Master process: keeps nworkers workers running.
+// Returns only in a worker process.
+//
+// No signal forwarding: master keeps default SIGTERM/SIGINT actions and
+// simply dies; workers have PR_SET_PDEATHSIG, so the kernel sends them
+// SIGTERM when master exits for any reason (even SIGKILL or a crash).
 static void run_master(unsigned nworkers)
 {
 // Enable this if someone actually says they need this:
 //	pid_t master_pid = getpid();
 
 	if (G.verbose)
-		bb_error_msg("starting %u workers", nworkers);
+		bb_error_msg("starting workers:%u", nworkers);
 
 	// nworkers: how many workers need to be (re)started
 	for (;;) {
@@ -2884,7 +2879,7 @@ static unsigned measure_max_conns(unsigned max_conns)
 
 	// To safely open max_conns,
 	// will need (a bit less than) this number of free fds:
-	max_conns = (max_conns * 3) + 6;
+	max_conns = (max_conns * 3) + 8;
 
 	// Try opening them all
 	fds = xmalloc(max_conns * sizeof(fds[0]));
@@ -2902,15 +2897,15 @@ static unsigned measure_max_conns(unsigned max_conns)
 	// before fd exhaustion.
 	// We can support about three times fewer clients
 	// (in case each of them would use a CGI).
-	max_conns -= 6;
+	max_conns -= 8;
 	max_conns /= 3;
-	// Why is there this +-6 dance, you ask?
+	// Why is there this +-8 dance, you ask?
 	// We will transiently need a few more open fds, account for that
-	// (probably can be 3 instead of 6, but what if I can't count?)
+	// (probably can be 3 instead of 8, but what if I can't count?)
 
 	if ((int)max_conns < 1)
 		bb_error_msg_and_die("max conns per worker: %d", max_conns);
-	if (G.verbose >= 2)
+	if (G.verbose)
 		bb_error_msg("max conns per worker: %d", max_conns);
 	return max_conns;
 }
@@ -2932,7 +2927,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	unsigned timeout_sec = 30;
 	unsigned idle_sec = 20;
 	unsigned tcp_ka_sec = 0;
-	unsigned nworkers = 0; // 0: auto
+	unsigned nworkers = UINT_MAX; // auto
 	unsigned env_cnt;
 	char *envbuf_end;
 
@@ -3127,9 +3122,8 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 #if BB_MMU
-	if (nworkers <= 0 // no --worker option given
-	 || nworkers > SANITY_LIMIT_WORKERS
-	// someone has "uhttpd --workers $((BUGGY MATH))" scripted? Avert a disaster
+	if (nworkers > SANITY_LIMIT_WORKERS // someone has "uhttpd --workers $((BUGGY MATH))" scripted? Avert a disaster
+	 // || nworkers == UINT_MAX // no --worker option given?
 	) {
 		nworkers = count_allowed_cpus(); // never zero
 # if !ENABLE_FEATURE_IOLOOP_EPOLL
@@ -3139,7 +3133,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 		// (select() re-registers on every call). Both costs grow with the
 		// number of workers. With 512 workers on a 512-CPU machine:
 		// 28 times fewer conns/sec than epoll, with 300+ CPUs burnt in sys.
-		// Cap it (epoll has neither problem: EPOLLEXCLUSIVE, registers once).
+		// Cap it. epoll has neither problem: EPOLLEXCLUSIVE, registers once.
 		if (nworkers > 8)
 			nworkers = 8; // (explicit --workers N is not capped)
 # endif
@@ -3151,7 +3145,8 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	if (max_conns != 0) {
 		// -N MAX is for all workers together: each gets its share,
 		// rounded up (the total can be a bit more than MAX)
-		max_conns = (max_conns - 1) / nworkers + 1;
+		if (nworkers != 0)
+			max_conns = (max_conns - 1) / nworkers + 1;
 		if (max_conns > SANITY_LIMIT_CONNS)
 			max_conns = SANITY_LIMIT_CONNS;
 	} else {
@@ -3162,13 +3157,18 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 	G.max_conns = measure_max_conns(max_conns);
 
 #if BB_MMU
-	if (nworkers > 1)
+	if (nworkers != 0) {
+		// ^^ NOT "nworkers > 1"!
+		// We always have a "watcher" process, even for just one worker,
+		// this allows to not worry about rare errors in workers
+		// (OOMs, potential rarely triggering crashing bugs we did not find yet).
+		// Only explicit "--workers 0" makes us not have a watcher.
+		// We don't document this in --help ;)
 		run_master(nworkers); // returns only in a worker
+	} // else: with 1 worker, no master process: we run the loop ourselves
 #else
 //TODO: NOMMU: no fork(); start workers with vfork+re-exec, passing the listening fd
 #endif
-	// (with 1 worker, no master process: we run the loop ourselves)
-
 	// Auto-reap dead CGI processes: the server never tracks, waits for
 	// or signals them (the -t timeout is alarm() inside the CGI itself),
 	// so there are no zombies and no pid-reuse races.
