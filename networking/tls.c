@@ -1927,7 +1927,8 @@ static void get_server_hello(tls_state_t *tls)
 	if (hp->type != HANDSHAKE_SERVER_HELLO
 	 || hp->len24_hi  != 0
 	 || hp->len24_mid != 0
-	 /* hp->len24_lo checked later */
+	 || hp->len24_lo > len - 4
+	 /* the minimum of hp->len24_lo checked later */
 	 || hp->proto_maj != TLS_MAJ
 	 || hp->proto_min != TLS_MIN
 	) {
