@@ -1676,6 +1676,8 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			//42.134.72.206.61.3.1   is primeCurve
 			//42.134.72.206.61.3.1.7 is curve_secp256r1
 		};
+		if (end - der < (int)sizeof(OID_RSA_KEY_ALG))
+			goto unknown_key;
 		if (memcmp(der, OID_RSA_KEY_ALG, sizeof(OID_RSA_KEY_ALG)) == 0) {
 			dbg("RSA key");
 			tls->flags |= GOT_CERT_RSA_KEY_ALG;
@@ -1684,6 +1686,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			dbg("ECDSA key");
 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
 		} else {
+ unknown_key:
 			tls_simple_error_msg_and_die("not RSA or ECDSA cert");
 		}
 	}
