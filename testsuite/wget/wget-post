@@ -1,0 +1,121 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_LONG_OPTIONS CONFIG_FEATURE_WGET_TIMEOUT CONFIG_TCPSVD CONFIG_TIMEOUT
+
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir "$testdir"
+cd "$testdir"
+# Like many servers, this one reads all POST data before it responds.
+# Request number N goes to the file "bodyN"
+cat >httpd.sh <<'EOF'
+echo >>log
+n=`grep -c '' log`
+len=0
+while read -r name value && test ${#name} -gt 1; do
+	case $name in
+	Content-Length:) len=${value%?};;
+	esac
+done
+if test -e early$n; then
+	# This one does not read the data
+	cat early$n
+	exec sleep 3
+fi
+if test -e send100; then
+	printf 'HTTP/1.1 100 Continue\r\n\r\n'
+fi
+head -c $len >body$n
+if test -e open; then
+	# Servers may take EOF for the end of the client
+	"$bb" timeout 1 cat >/dev/null && rm open
+fi
+if test -e answer$n; then
+	cat answer$n
+else
+	printf 'HTTP/1.1 200 OK\r\n\r\nHello'
+fi
+EOF
+
+# Startup
+export bb
+"$bb" tcpsvd local:http.socket 0 sh httpd.sh &
+SVPID=$!
+trap 'kill $SVPID 2>/dev/null' EXIT
+sleep 0.1
+
+# Tests
+url=http://local:http.socket/
+post() {
+	rm -f log body*
+	"$bb" wget -q -T 5 -O out.txt "$@" 2>err.txt || die "FAIL: $*: `cat err.txt`"
+}
+post --post-data 'a=1&b=2' $url
+test "`cat body1`" = 'a=1&b=2' || die "FAIL: POST data"
+test "`cat out.txt`" = Hello || die "FAIL: response"
+
+# More than the socket's buffers can take
+{ seq 0 49999; printf '\0\n'; seq 50000 99999; } >file
+post --post-file file $url
+cmp -s file body1 || die "FAIL: POST data from a file"
+
+>send100
+post --post-file file $url
+cmp -s file body1 || die "FAIL: POST data after '100 Continue'"
+rm send100
+
+>open
+post --post-file file $url
+test -e open || die "FAIL: wget closed the connection for writing"
+rm open
+
+cat file | post --post-file - $url $url
+cmp -s file body1 || die "FAIL: POST data from a pipe"
+cmp -s file body2 || die "FAIL: POST data from a pipe for the second URL"
+post --post-file - $url $url <file
+cmp -s file body1 || die "FAIL: POST data from stdin"
+cmp -s file body2 || die "FAIL: POST data from stdin for the second URL"
+mkfifo fifo
+cat file >fifo &
+post --post-file fifo $url
+cmp -s file body1 || die "FAIL: POST data from a FIFO"
+
+post --post-data 'a=1&b=2' $url $url
+test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data for the second URL"
+
+printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: /b\r\n\r\n' >answer1
+post --post-data 'a=1&b=2' $url
+test "`cat body2`" = 'a=1&b=2' || die "FAIL: POST data after a redirect"
+post --post-file file $url
+cmp -s file body2 || die "FAIL: POST data from a file after a redirect"
+
+# Files of incomplete uploads must be closed, the next upload starts anew
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	cp answer1 early$i
+done
+(ulimit -n 12; post --post-file file $url)
+cmp -s file body11 || die "FAIL: POST data after 10 incomplete uploads"
+
+>early1
+if (post -T 1 --post-file file $url) 2>/dev/null; then
+	die "FAIL: no response, but exit code is 0"
+fi
+grep -q "timed out" err.txt || die "FAIL: no response, but no timeout: `cat err.txt`"
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill $SVPID
+wait
+trap - EXIT

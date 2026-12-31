@@ -106,6 +106,19 @@ wget -q -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.socket
 	|| die "wget GET POST failed"
 cmp -s large.txt RESPONSE.log || die "FAIL: wget response differs"
 
+# A server which reads everything before it responds
+printf '#!/bin/sh\nn=`wc -c`\necho "Content-Type: text/plain"\necho\necho $n\n' >http/cgi-bin/size.sh
+chmod +x http/cgi-bin/size.sh
+wget -q -T 60 -O RESPONSE.log --post-file large.txt "https://local:uhttpd_https.socket/cgi-bin/size.sh" \
+	|| die "wget POST to size.sh failed"
+test "`cat RESPONSE.log`" = 1288890 || die "FAIL: wget response from size.sh differs"
+
+# POST data from stdin, for two URLs
+wget -q -T 60 -O - --post-file - "https://local:uhttpd_https.socket/cgi-bin/size.sh" \
+	"https://local:uhttpd_https.socket/cgi-bin/size.sh" <large.txt >RESPONSE.log \
+	|| die "wget POST from stdin failed"
+printf '1288890\n1288890\n' | cmp -s - RESPONSE.log || die "FAIL: wget responses to POST from stdin differ"
+
 echo "PASS: ${0##*/}"
 
 # Cleanup
