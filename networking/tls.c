@@ -1666,7 +1666,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			//0x05,0x00, // NULL
 		};
 		static const uint8_t OID_ECDSA_KEY_ALG[] ALIGN1 = {
-			0x30,0x13, // SEQ 0x13 bytes
+			//0x30,0x13, // SEQ 0x13 bytes for prime256v1, 0x10 for secp384r1
 			0x06,0x07, 0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,      //OID_ECDSA_KEY_ALG 42.134.72.206.61.2.1
 		//allow any curve code for now...
 		//	0x06,0x08, 0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07, //OID_EC_prime256v1 42.134.72.206.61.3.1.7
@@ -1680,7 +1680,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			dbg("RSA key");
 			tls->flags |= GOT_CERT_RSA_KEY_ALG;
 		} else
-		if (memcmp(der, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
+		if (memcmp(der + 2, OID_ECDSA_KEY_ALG, sizeof(OID_ECDSA_KEY_ALG)) == 0) {
 			dbg("ECDSA key");
 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
 		} else {
@@ -3710,3 +3710,35 @@ int FAST_FUNC tls_send_close_notify(tls_state_t *tls)
 }
 # endif // TLS_ASYNC
 #endif // TLS_SERVER
+
+#if ENABLE_UNIT_TEST
+
+BBUNIT_DEFINE_TEST(find_key_in_der_cert)
+{
+	/* A certificate with a secp384r1 key.
+	 * Items which are not looked at are empty.
+	 */
+	static const uint8_t cert[] ALIGN1 = {
+		0x30,0x24, 0x30,0x22, 0x02,0x01,0x01, 0x30,0x00, 0x30,0x00, 0x30,0x00, 0x30,0x00,
+		0x30,0x15, 0x30,0x10,
+			0x06,0x07, 0x2a,0x86,0x48,0xce,0x3d,0x02,0x01, // ecPublicKey
+			0x06,0x05, 0x2b,0x81,0x04,0x00,0x22, // secp384r1
+		0x03,0x01,0x00,
+	};
+	tls_state_t *tls = new_tls_state();
+	smallint died = 1;
+
+#if TLS_ASYNC
+	if (setjmp(tls->err.jmp) == 0)
+#endif
+	{
+		find_key_in_der_cert(tls, (uint8_t*)cert, sizeof(cert));
+		died = 0;
+	}
+	free(tls);
+	BBUNIT_ASSERT_FALSE(died);
+
+	BBUNIT_ENDTEST;
+}
+
+#endif /* ENABLE_UNIT_TEST */
