@@ -1,0 +1,85 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UHTTPD_HTTPS
+
+# uhttpd does not renegotiate: when a client tries, uhttpd must close
+# its connection, and other connections to the same worker go on.
+
+# If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest uhttpd", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" uhttpd --help >/dev/null || die "No uhttpd applet"
+command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/uhttpd
+export PATH="$PWD/bin:$PATH"
+
+# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
+PORT=$((15000 + $$ % 5000))
+
+# wait_for REGEX FILE: up to 5 seconds
+wait_for() {
+	n=0
+	until grep -q -- "$1" "$2"; do
+		n=$((n + 1))
+		test $n -lt 50 || return 1
+		sleep 0.1
+	done
+}
+
+# Startup
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
+	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
+mkdir http
+echo Hello >http/hello.txt
+mkfifo 1.fifo 2.fifo
+exec 3<>1.fifo 4<>2.fifo
+uhttpd --workers 1 -f -v -h http -T 20 -s 127.0.0.1:$PORT -C cert.pem -K key.pem \
+	>uhttpd.log 2>&1 3<&- 4<&- &
+UHPID=$!
+trap 'kill $UHPID $C1PID $C2PID 2>/dev/null' EXIT
+sleep 0.2
+
+# Tests
+# Connection 1 is in the middle of a request...
+openssl s_client -connect 127.0.0.1:$PORT -tls1_2 <1.fifo >RESPONSE.log 2>&1 3<&- 4<&- &
+C1PID=$!
+wait_for 'Verify return code' RESPONSE.log || die "s_client handshake failed"
+printf 'GET /hello.txt HTTP/1.1\r\n' >&3
+# ...when connection 2 tries to renegotiate (s_client takes R as a command)
+openssl s_client -connect 127.0.0.1:$PORT -tls1_2 <2.fifo >s_client.log 2>&1 3<&- 4<&- &
+C2PID=$!
+wait_for 'Verify return code' s_client.log || die "s_client handshake failed"
+echo R >&4
+wait_for 'bad TLS record' uhttpd.log || { cat uhttpd.log; die "FAIL: renegotiation was not refused"; }
+wait $C2PID || true # an error is fine, but it must see that the connection is closed
+
+printf 'Host: localhost\r\nConnection: close\r\n\r\n' >&3
+wait_for '^Hello$' RESPONSE.log || { cat uhttpd.log; die "FAIL: no response on the other connection"; }
+wait $C1PID || die "FAIL: s_client's exit status is $?"
+
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill "$UHPID"
+wait
+trap - EXIT
+u=`pidof uhttpd` || true # for set -e
+test "$u" && echo "uhttpd process(es) still exist? pids: $u"
+true
