@@ -335,7 +335,6 @@ static void ensure_free_bytes(int n)
 		int count;
  again:
 		count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
-		count = BUFSIZE - iobuf->wridx;
 		count = safe_write(netfd, BUF_TTY2NET + iobuf->wridx, count);
 		if (count < 0) {
 			if (errno == EAGAIN) {
@@ -677,6 +676,8 @@ static int write_to_net(void *this UNUSED_PARAM)
 		iobuf->rdidx = 0;
 		iobuf->wridx = 0;
 	}
+	if (CONN->f21.read_fd >= 0)
+		ioloop_want_read21(CONN, 1); // have space to read into
 	update_write2net_polling();
 	return 0; // (ioloop only checks for < 0: "conn is gone")
 }

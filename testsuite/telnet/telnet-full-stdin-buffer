@@ -1,0 +1,15 @@
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD CONFIG_TIMEOUT
+
+# The server does not read until telnet's buffer for stdin is full.
+# telnet must go on with stdin after that.
+
+cat >server <<'EOF'
+sleep 1
+cat >received
+EOF
+seq 1000000 | tr '\n' ' ' >input
+busybox tcpsvd local:socket 0 sh ./server &
+trap "kill $!" EXIT
+sleep 0.3
+busybox timeout 20 busybox telnet local:socket <input
+cmp input received

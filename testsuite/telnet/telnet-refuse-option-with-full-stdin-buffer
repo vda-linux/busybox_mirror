@@ -1,0 +1,19 @@
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_TCPSVD CONFIG_TIMEOUT
+
+# The server does not read until telnet's buffer for stdin is full, then
+# it offers an option. The refusal must not damage the data from stdin.
+
+cat >server <<'EOF'
+sleep 1
+printf '\377\373d' # IAC WILL 100
+sleep 1
+cat >received
+EOF
+seq 1000000 | tr '\n' ' ' >input
+busybox tcpsvd local:socket 0 sh ./server &
+trap "kill $!" EXIT
+sleep 0.3
+busybox timeout 20 busybox telnet local:socket <input
+tr -d '\377\376d' <received | cmp - input
+tr -dc '\377\376d' <received >reply
+printf '\377\376d' | cmp - reply # IAC DONT 100
