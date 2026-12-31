@@ -857,11 +857,13 @@ static int cgi_set_polling_return_0(http_conn_t *c)
 	 * all the way to the CGI) */
 	ioloop_want_read21(c, c->f21.read_fd >= 0
 			&& c->xlen < XBUF_SIZE);
-	ioloop_want_write21(c, c->xsent < c->xlen
+	ioloop_want_write21(c, c->state == CS_CGI_SEND // CS_CGI_HDRS: nothing to send yet
+		&& (c->xsent < c->xlen
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 		// TLS: not-yet-flushed records count as "unsent" too
 		|| (c->tls && c->tls->out_queue_buffered != 0)
 #endif
+		)
 	);
 	return 0;
 }
