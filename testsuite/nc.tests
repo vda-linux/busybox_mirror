@@ -1,0 +1,41 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "commands" "expected result" "file input" "stdin"
+
+# IPv4 addresses have less memory than IPv6 ones. That nc does not read past
+# their end is only checked if built with CONFIG_DEBUG_SANITIZE.
+
+port=$((20000 + $$ % 5000))
+peer=$((port + 5000))
+
+# Wait up to 5 seconds until the server with this log listens
+listening() {
+	n=0
+	until grep -qs listening "$1"; do
+		n=$((n + 1))
+		[ $n -lt 50 ] || return 1
+		sleep 0.1
+	done
+}
+
+optional NC_SERVER NC_110_COMPAT
+testing "nc connects to IPv4 address" \
+	"nc -v -l -w 5 -s 127.0.0.1 -p $port -e echo OK 2>nc.log &
+	listening nc.log && nc 127.0.0.1 $port </dev/null" \
+	"OK\n" "" ""
+rm -f nc.log
+
+testing "nc -u -l with IPv4 address of peer" \
+	"nc -v -u -l -w 5 -s 127.0.0.1 -p $port 127.0.0.1 $peer \
+		-e sh -c 'head -n1 >nc.out' 2>nc.log &
+	listening nc.log && nc -u -s 127.0.0.1 -p $peer 127.0.0.1 $port -e echo OK
+	wait
+	cat nc.out" \
+	"OK\n" "" ""
+rm -f nc.log nc.out
+SKIP=
+
+exit $FAILCOUNT
