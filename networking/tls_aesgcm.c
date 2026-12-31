@@ -123,6 +123,16 @@ static void GMULT(byte* X, byte* Y)
     XMEMCPY(X, Z, AES_BLOCK_SIZE);
 }
 
+// GMULT() accesses x[] as longs. *(uint32_t*)p ^= ... would break
+// the aliasing rules: gcc -flto drops such writes
+static ALWAYS_INLINE void xor_be32(byte* p, word32 v)
+{
+    word32 t;
+    XMEMCPY(&t, p, 4);
+    t ^= SWAP_BE32(v);
+    XMEMCPY(p, &t, 4);
+}
+
 //bbox:
 // for TLS AES-GCM, a (which is AAD) is always 13 bytes long, and bbox code provides
 // extra 3 zeroed bytes, making it a[16], or a[AES_BLOCK_SIZE].
@@ -185,15 +195,43 @@ void FAST_FUNC aesgcm_GHASH(byte* h,
     //FlattenSzInBits(&scratch[8], cSz);
     //xorbuf_aligned_AES_BLOCK_SIZE(x, scratch);
     // simpler:
-#define P32(v) ((uint32_t*)v)
-  //P32(x)[0] ^= 0;
-    P32(x)[1] ^= SWAP_BE32(aSz * 8);
-  //P32(x)[2] ^= 0;
-    P32(x)[3] ^= SWAP_BE32(cSz * 8);
-#undef P32
+    xor_be32(x + 4, aSz * 8);
+    xor_be32(x + 12, cSz * 8);
 
     GMULT(x, h);
 
     /* Copy the result into s. */
     XMEMCPY(s, x, sSz);
 }
+
+#if ENABLE_UNIT_TEST
+
+BBUNIT_DEFINE_TEST(aesgcm_GHASH)
+{
+    /* A TLS 1.2 record with 20 bytes of data, sealed by OpenSSL 3.5.5:
+     * key de5e4518eee164d2ae8472c6a69f0604, nonce b99abaa95531a5b1eff2842d,
+     * tag d339bea2bfd89d3c080ff7d648907e06. H is AES(key, 0),
+     * GHASH is the tag ^ AES(key, nonce | 00000001).
+     */
+    static byte H[] = {
+        0x4f,0xbc,0x35,0xe8,0x74,0xf5,0x95,0xb8,0xd5,0x24,0xe9,0x64,0x87,0x92,0x12,0x8f,
+    };
+    static const byte aad[aSz + 3] = {
+        0x55,0x31,0xa5,0xb1,0xef,0xf2,0x84,0x2d,0x17,0x03,0x03,0x00,0x14,
+    };
+    static const byte data[] = {
+        0xec,0x29,0x17,0x53,0xe2,0x58,0xc4,0x4f,0x73,0x1f,0xb6,0xba,0xaf,0xda,0x59,0xb7,
+        0xd7,0xb8,0x0e,0x82,
+    };
+    static const byte want[] = {
+        0xd1,0x61,0x33,0xb8,0x38,0xf6,0x8e,0xa4,0xce,0x48,0x1e,0x21,0x12,0x20,0x9f,0xf7,
+    };
+    byte s[AES_BLOCK_SIZE];
+
+    aesgcm_GHASH(H, aad, data, sizeof(data), s);
+    BBUNIT_ASSERT_EQ(0, memcmp(s, want, sizeof(want)));
+
+    BBUNIT_ENDTEST;
+}
+
+#endif /* ENABLE_UNIT_TEST */
