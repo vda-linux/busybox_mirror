@@ -1342,6 +1342,23 @@ static int tls_process_buffered_record(tls_state_t *tls, const char *expected)
 /* HANDSHAKE HASH: */
 	// && do_we_know_which_hash_to_use /* server_hello() might not know it in the future! */
 	) {
+		if (!tls->hsd) {
+			/* The handshake is over, and we do not renegotiate.
+			 * RFC 5246 7.4.1.1: HelloRequest "MAY be ignored by
+			 * the client". It is four zero bytes: if it is split
+			 * or repeated, records still have only zero bytes.
+			 */
+			uint8_t *p = tls->inbuf + RECHDR_LEN;
+			int n = 0;
+#if TLS_SERVER
+			if (!tls->server_ctx) /* are we a client? */
+#endif
+				while (n < sz && p[n] == 0)
+					n++;
+			if (n == 0 || n != sz)
+				bad_record_die(tls, expected, sz);
+			return sz;
+		}
 		hash_handshake(tls, "<< hash:%s", tls->inbuf + RECHDR_LEN, sz);
 	}
 	dbg("got block len:%u", sz);
@@ -2649,7 +2666,9 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 				//continue;
 				break;
 			}
-			if (tls->inbuf[0] != RECORD_TYPE_APPLICATION_DATA)
+			if (tls->inbuf[0] == RECORD_TYPE_HANDSHAKE)
+				nread = 0; /* HelloRequest: ignore */
+			else if (tls->inbuf[0] != RECORD_TYPE_APPLICATION_DATA)
 				bad_record_die(tls, "encrypted data", nread);
 			xwrite(STDOUT_FILENO, tls->inbuf + RECHDR_LEN, nread);
 			/* We may already have a complete next record buffered,

@@ -1,0 +1,79 @@
+#!/bin/sh
+# FEATURE: CONFIG_TCPSVD CONFIG_CAT
+
+# ssl_server does not renegotiate: when a client tries,
+# it must end the connection with an error, and not crash.
+
+# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
+"$bb" tcpsvd --help >/dev/null || die "No tcpsvd applet"
+command -v openssl >/dev/null || die "openssl binary needed for TLS interop tests"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+ln -s -- "$bb" bin/busybox
+ln -s -- "$bb" bin/ssl_server
+ln -s -- "$bb" bin/tcpsvd
+ln -s -- "$bb" bin/cat
+export PATH="$PWD/bin:$PATH"
+
+# TLS needs TCP: pick a port unlikely to clash (sequential test runs)
+PORT=$((15000 + $$ % 5000))
+
+# wait_for REGEX FILE: up to 5 seconds
+wait_for() {
+	n=0
+	until grep -q -- "$1" "$2"; do
+		n=$((n + 1))
+		test $n -lt 50 || return 1
+		sleep 0.1
+	done
+}
+
+# Startup
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
+	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
+cat key.pem cert.pem >test.pem
+mkfifo client.fifo
+exec 3<>client.fifo
+tcpsvd -v 127.0.0.1 $PORT ssl_server -f test.pem cat >server.log 2>&1 3<&- &
+SPID=$!
+trap 'kill $SPID $CPID 2>/dev/null' EXIT
+wait_for listening server.log || die "tcpsvd does not start"
+openssl s_client -connect 127.0.0.1:$PORT -tls1_2 \
+	<client.fifo >RESPONSE.log 2>&1 3<&- &
+CPID=$!
+
+# Tests
+echo one >&3
+wait_for '^one$' RESPONSE.log || die "FAIL: no data from ssl_server"
+# s_client takes this as a command: renegotiate
+echo R >&3
+# tcpsvd logs how ssl_server ends
+wait_for ' end [0-9]* ' server.log || die "FAIL: the connection did not end"
+grep -q ' end [0-9]* exit 1' server.log \
+	|| { cat server.log; die "FAIL: ssl_server did not exit with an error"; }
+
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill $SPID $CPID 2>/dev/null || true
+wait
+trap - EXIT
+true
