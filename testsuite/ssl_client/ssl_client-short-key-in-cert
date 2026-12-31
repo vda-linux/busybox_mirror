@@ -1,0 +1,50 @@
+#!/bin/sh
+
+# A server's certificate with a key which has no content: ssl_client must
+# refuse it, and not read past the end of the certificate. Only a sanitizer
+# sees it (CONFIG_DEBUG_SANITIZE), and only if the message is just as long
+# as the input buffer: 2304 bytes, MAX_INBUF / 8 in networking/tls.c.
+# If that size changes, the lengths below must follow.
+
+# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir"
+cd "$testdir"
+
+{
+	# ServerHello: TLS_RSA_WITH_AES_128_CBC_SHA256
+	printf '\026\003\003\000\052\002\000\000\046\003\003%032d\000\000\074\000' 0
+	# Certificate: a record of 2304 bytes, with one certificate
+	printf '\026\003\003\010\373\013\000\010\367\000\010\364\000\010\361'
+	# SEQ (Certificate), SEQ (tbsCertificate), serialNumber, signatureAlgo
+	printf '\060\202\010\355\060\202\010\351\002\000\060\000'
+	# issuer (2267 bytes), validity, subject, subjectPublicKeyInfo
+	printf '\060\202\010\333%02267d\060\000\060\000\060\000' 0
+} >server.bin
+
+# Test
+"$bb" ssl_client -r 3 -s 4 3<server.bin 4>/dev/null 2>err.log </dev/null \
+	&& die "FAIL: no error"
+grep -q 'not RSA or ECDSA cert' err.log || {
+	cat err.log
+	die "FAIL: a different error"
+}
+
+echo "PASS: ${0##*/}"

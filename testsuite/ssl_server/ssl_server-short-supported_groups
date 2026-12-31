@@ -1,0 +1,49 @@
+#!/bin/sh
+
+# A ClientHello which ends with an empty supported_groups extension:
+# ssl_server must not read past the end of the message. Only a sanitizer
+# sees it (CONFIG_DEBUG_SANITIZE), and only if the message is just as long
+# as the input buffer: 2304 bytes, MAX_INBUF / 8 in networking/tls.c.
+# If that size changes, the lengths below must follow.
+
+# If run by "runtest ssl_server", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest ssl_server", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" ssl_server --help >/dev/null || die "No ssl_server applet"
+command -v openssl >/dev/null || die "openssl binary needed to create a certificate"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir"
+cd "$testdir"
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost \
+	-keyout key.pem -out cert.pem 2>/dev/null || die "Can't create a certificate"
+cat key.pem cert.pem >test.pem
+
+{
+	# ClientHello: a record of 2304 bytes, TLS_RSA_WITH_AES_128_CBC_SHA256
+	printf '\026\003\001\010\373\001\000\010\367\003\003%032d\000\000\002\000\074\001\000' 0
+	# 2252 bytes of extensions: padding (2244 bytes), supported_groups
+	printf '\010\314\000\025\010\304%02244d\000\012\000\000' 0
+} >client.bin
+
+# Test
+# The extension is ignored. The error is that the client goes away.
+"$bb" ssl_server -f test.pem cat <client.bin >server.bin \
+	&& die "FAIL: no error"
+printf '\026\003\003' >EXPECTED.cmp
+head -c 3 server.bin | cmp - EXPECTED.cmp || die "FAIL: no ServerHello"
+
+echo "PASS: ${0##*/}"

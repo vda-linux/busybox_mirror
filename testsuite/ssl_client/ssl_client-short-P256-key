@@ -1,0 +1,52 @@
+#!/bin/sh
+
+# A ServerKeyExchange which ends in the middle of the server's P-256 key:
+# ssl_client must refuse it, and not take the rest from its input buffer.
+
+# If run by "runtest ssl_client", the script is run in .tmpdir.APPLET/
+# The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
+# Under "runtest ssl_client", "set -e" is active, let's set it unconditionally:
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+"$bb" ssl_client --help >/dev/null || die "No ssl_client applet"
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir"
+cd "$testdir"
+
+{
+	# ServerHello: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+	printf '\026\003\003\000\052\002\000\000\046\003\003%032d\000\300\053\000' 0
+	# Certificate: one certificate
+	printf '\026\003\003\000\060\013\000\000\054\000\000\051\000\000\046'
+	# SEQ (Certificate), SEQ (tbsCertificate), serialNumber
+	printf '\060\044\060\042\002\001\001'
+	# signatureAlgo, issuer, validity, subject
+	printf '\060\000\060\000\060\000\060\000'
+	# subjectPublicKeyInfo: ecPublicKey, prime256v1
+	printf '\060\025\060\023\006\007\052\206\110\316\075\002\001'
+	printf '\006\010\052\206\110\316\075\003\001\007'
+	# ServerKeyExchange: secp256r1, 32 of the 65 bytes of the key
+	printf '\026\003\003\000\050\014\000\000\044\003\000\027\101\004%031d' 0
+} >server.bin
+
+# Test
+"$bb" ssl_client -r 3 -s 4 3<server.bin 4>/dev/null 2>err.log </dev/null \
+	&& die "FAIL: no error"
+grep -q 'malformed server key' err.log || {
+	cat err.log
+	die "FAIL: a different error"
+}
+
+echo "PASS: ${0##*/}"

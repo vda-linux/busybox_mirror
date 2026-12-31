@@ -1676,6 +1676,8 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			//42.134.72.206.61.3.1   is primeCurve
 			//42.134.72.206.61.3.1.7 is curve_secp256r1
 		};
+		if (end - der < (int)sizeof(OID_RSA_KEY_ALG))
+			goto unknown_key;
 		if (memcmp(der, OID_RSA_KEY_ALG, sizeof(OID_RSA_KEY_ALG)) == 0) {
 			dbg("RSA key");
 			tls->flags |= GOT_CERT_RSA_KEY_ALG;
@@ -1684,6 +1686,7 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 			dbg("ECDSA key");
 			//UNUSED: tls->flags |= GOT_CERT_ECDSA_KEY_ALG;
 		} else {
+ unknown_key:
 			tls_simple_error_msg_and_die("not RSA or ECDSA cert");
 		}
 	}
@@ -1924,7 +1927,8 @@ static void get_server_hello(tls_state_t *tls)
 	if (hp->type != HANDSHAKE_SERVER_HELLO
 	 || hp->len24_hi  != 0
 	 || hp->len24_mid != 0
-	 /* hp->len24_lo checked later */
+	 || hp->len24_lo > len - 4
+	 /* the minimum of hp->len24_lo checked later */
 	 || hp->proto_maj != TLS_MAJ
 	 || hp->proto_min != TLS_MIN
 	) {
@@ -2084,6 +2088,8 @@ static void process_server_key(tls_state_t *tls, int len)
 		 */
 		if (*keybuf++ != 4)
 			tls_simple_error_msg_and_die("compressed EC points not supported");
+		if (len < (1+2+1+1 + 2*32))
+			goto malformed;
 		memcpy(tls->hsd->ecc_pub_key32, keybuf, 2 * 32);
 		break;
 	default:
@@ -2818,8 +2824,11 @@ static int get_client_hello(tls_state_t *tls)
 
 		if (ext_type == 0x000a) { /* supported_groups */
 			/* Parse named curve list */
-			int curve_list_len = (p[0] << 8) | p[1];
+			int curve_list_len;
 			dbg("Found supported_groups extension");
+			if (ext_len < 2)
+				return 0; /* malformed */
+			curve_list_len = (p[0] << 8) | p[1];
 			p += 2;
 			ext_len -= 2;
 			if (ext_len != curve_list_len || (ext_len & 1))
