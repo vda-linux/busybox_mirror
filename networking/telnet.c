@@ -677,6 +677,8 @@ static int write_to_net(void *this UNUSED_PARAM)
 		iobuf->rdidx = 0;
 		iobuf->wridx = 0;
 	}
+	if (CONN->f21.read_fd >= 0)
+		ioloop_want_read21(CONN, 1); // have space to read into
 	update_write2net_polling();
 	return 0; // (ioloop only checks for < 0: "conn is gone")
 }
