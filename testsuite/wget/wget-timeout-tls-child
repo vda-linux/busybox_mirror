@@ -1,0 +1,53 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_FEATURE_WGET_HTTPS CONFIG_FEATURE_WGET_TIMEOUT
+# FEATURE: CONFIG_TCPSVD
+
+set -e
+
+die() { printf '%s\n' "${0##*/}: $*" >&2; exit 1; }
+
+# If run as "sh [-x] testsuite/APPLET/THIS_TEST", use busybox from cwd:
+if test -x ./busybox; then
+	bb="$PWD/busybox"
+else
+	bb=`command -v busybox` || die "No busybox"
+	echo "Testing this busybox binary: $bb"
+fi
+
+# Prep
+testdir="${0##*/}.testdir"
+rm -rf "$testdir"
+mkdir -p "$testdir/bin"
+cd "$testdir"
+for a in wget ssl_client tcpsvd; do
+	ln -s -- "$bb" bin/$a
+done
+# This server never responds. It exits when the connection is closed:
+# when wget and its TLS child have exited
+cat >server.sh <<'EOF'
+echo $$ >server.pid
+exec cat >request.bin
+EOF
+
+# Startup
+bin/tcpsvd local:https.socket 0 sh server.sh &
+SVPID=$!
+trap 'kill $SVPID 2>/dev/null' EXIT
+sleep 0.1
+
+# Tests
+# Without other programs in PATH, wget does not find openssl
+if PATH="$PWD/bin" bin/wget -q -T 1 -t 1 -O out.txt https://local:https.socket/ 2>err.txt; then
+	die "FAIL: no response, but exit code is 0"
+fi
+sleep 1
+test -s request.bin || die "FAIL: no TLS handshake: `cat err.txt`"
+if kill "`cat server.pid`" 2>/dev/null; then
+	die "FAIL: the TLS child still runs"
+fi
+echo "PASS: ${0##*/}"
+
+# Cleanup
+kill $SVPID
+wait
+trap - EXIT

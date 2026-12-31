@@ -174,6 +174,14 @@
 //usage:     "\n	-Y on/off	Use proxy"
 
 #include "libbb.h"
+#if defined(__linux__)
+# include <sys/prctl.h>
+// For the TLS child: if the server neither responds nor closes the connection,
+// it would run forever after we gave up
+# define die_with_parent() prctl(PR_SET_PDEATHSIG, SIGTERM)
+#else
+# define die_with_parent() ((void)0)
+#endif
 
 #if 0
 # define log_io(...) bb_error_msg(__VA_ARGS__)
@@ -744,6 +752,7 @@ static int spawn_https_helper_openssl(const char *host, unsigned port)
 		char *argv[13];
 		char **argp;
 
+		die_with_parent();
 		close(sp[0]);
 		xmove_fd(sp[1], 0);
 		xdup2(0, 1);
@@ -834,6 +843,7 @@ static void spawn_ssl_client(const char *host, int network_fd, int flags)
 	pid = BB_MMU ? xfork() : xvfork();
 	if (pid == 0) {
 		/* Child */
+		die_with_parent();
 		close(sp[0]);
 		xmove_fd(sp[1], 0);
 		xdup2(0, 1);
