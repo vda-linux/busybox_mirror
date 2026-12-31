@@ -50,7 +50,7 @@ Description: example package not based on GNU hello.
 (set -e; mk_hello_deb) && {
 
 testing "dpkg-deb -e" \
-	'dpkg-deb -e hello.deb; echo $?; find DEBIAN; rm -rf DEBIAN' \
+	'dpkg-deb -e hello.deb; echo $?; find DEBIAN | sort; rm -rf DEBIAN' \
 	"\
 0
 DEBIAN
