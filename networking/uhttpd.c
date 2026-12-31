@@ -1347,7 +1347,7 @@ static void cgi_setup_env(http_conn_t *c,
 	}
 	// Sanity check
 	if (p > (char*)G.envp)
-		bb_error_msg_and_die("BUG: envbuf[] overflow");
+		bb_simple_error_msg_and_die("BUG: envbuf[] overflow");
 	// The rest of our environment (PATH etc)
 	if (environ)
 		for (i = 0; environ[i] != NULL; i++)
@@ -3064,7 +3064,7 @@ int uhttpd_main(int argc UNUSED_PARAM, char **argv)
 				if (p) { // parse PREFIX
 					*p++ = ':';
 					if (*p != '/') // script names must start with '/'
-						bb_error_msg_and_die("-n PREFIX must start with '/'");
+						bb_simple_error_msg_and_die("-n PREFIX must start with '/'");
 					spec->l_prefix = p;
 //not safe against 2Gb+ long option. Probably not possible on Linux
 					spec->l_pfx_len = strlen(p);

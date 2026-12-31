@@ -1499,7 +1499,7 @@ static void exfat_gen_upcase(void *buf)
 #if EXFAT_SANITY_CHECK
 	csum = exfat_csum32_add(0, buf, XF_UPCASE_SIZE);
 	if ((char*)p != (char*)buf + XF_UPCASE_SIZE || csum != XF_UPCASE_CSUM)
-		bb_error_msg_and_die("BUG bad upcase table");
+		bb_simple_error_msg_and_die("BUG bad upcase table");
 #endif
 }
 

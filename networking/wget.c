@@ -989,7 +989,7 @@ static int send_postdata(int fd, unsigned size)
 	//bb_error_msg("POST>%d,%d", G.post_rem, size);
 	if ((int)size <= 0) {
 		if ((int)size < 0 && errno != EAGAIN)
-			bb_perror_msg_and_die("write error");
+			bb_simple_perror_msg_and_die("write error");
 		return 0;
 	}
 	G.post_rem -= size;
