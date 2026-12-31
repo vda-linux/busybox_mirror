@@ -187,7 +187,7 @@ int pgrep_main(int argc UNUSED_PARAM, char **argv)
 		if (proc->pid == pid)
 			continue;
 
-		if (!opt & OPT_INVERT) {
+		if (!(opt & OPT_INVERT)) {
 			/* Quickly reject -sN -PN -uN -UN mismatches... unless -v */
 			if (ppid2match >= 0 && ppid2match != proc->ppid)
 				continue;
