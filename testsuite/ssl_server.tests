@@ -1,0 +1,114 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+# A 1024-bit RSA key and a self-signed certificate for it.
+# bad_key is the same key with its CRT coefficient (qInv) increased by one,
+# so that RSA private key operations which use the CRT give wrong results.
+key_start='-----BEGIN RSA PRIVATE KEY-----
+MIICXQIBAAKBgQC3FlBX6rUlcGfrvrVshJzyQTkvG8XV3QoniQndY9jQGgThJFtj
+mCFxVPi+wBI7nY9lFeH953owW79sSgeCDaWg1rkiMR0CCGqr2d16TLHL7yPiIlyf
+Zxc2prmFR3HF4w15kIgwVuI/HrQCvvdnqq5rkohL+n0tSHv8uedIFfS2OwIDAQAB
+AoGBAIgM8M8j/lA/4zlvkel98hKjHRdAkBaIFs+iKc52L9sUOqQDHFY56kAJYH5+
+xA3A25nGVRUUOdxNkUWrDUE7WuOUYKuZZreSYCN2ny0UR0EvlEizz978BS6ZXQJE
+0XYz8rbLnc4Ze9wdQDRtEpravdKULA2vZm4nLVzzy6RkrvWhAkEA29fQwGXuyqo0
+9+5XWuDG7N0XLajnmWLHQrulrX0hsYoLwrJcmIvSUM3TKTpQA8d1GYEQ3IITk9+1
+kqRIE6h4jwJBANUy8aG8ueoBBxcTY1orkuc1G50fca4Zz+PF4Zw/u5wXx2L0E1T7
+yqP9xN4jfiZnjhtXKibE+DOX3JWAZaEYRZUCQQCxZhFZb+elOnvLpVRwTPm4oR/X
+BHj+2SqZuvoSaOsLbK3YyjzWC94GvlAq8JcotYbUscV9aqmJpffLAS34TvYZAkBs
+4Nhvrc8QRzgUu80IVqpuMzwH8PAAZqQ5gWwnfJDWNXqY+WcKBpDFUSsB+wRInqf/
+JHOdWwgaaRq4qtq7+4ZFAkBa30IybZCP6lIhffzDbakr6BwPV1661Q8ox4HdN7Q0'
+key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7h
+-----END RSA PRIVATE KEY-----
+"
+bad_key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7i
+-----END RSA PRIVATE KEY-----
+"
+cert='-----BEGIN CERTIFICATE-----
+MIIB0DCCATmgAwIBAgIUPbJF5l2EnmmuUrBy/Zj1z+TyKrIwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHYnVzeWJveDAgFw0yNjEyMjcxNjE5NTRaGA8yMTI2MTIw
+MzE2MTk1NFowEjEQMA4GA1UEAwwHYnVzeWJveDCBnzANBgkqhkiG9w0BAQEFAAOB
+jQAwgYkCgYEAtxZQV+q1JXBn6761bISc8kE5LxvF1d0KJ4kJ3WPY0BoE4SRbY5gh
+cVT4vsASO52PZRXh/ed6MFu/bEoHgg2loNa5IjEdAghqq9ndekyxy+8j4iJcn2cX
+Nqa5hUdxxeMNeZCIMFbiPx60Ar73Z6qua5KIS/p9LUh7/LnnSBX0tjsCAwEAAaMh
+MB8wHQYDVR0OBBYEFK1piVPvC5b5K4gVauEZMZjAAKfbMA0GCSqGSIb3DQEBCwUA
+A4GBAEfoguc7Pp4cnywpHrYMy6zwBMgy4Az66RCg+sXAKBeNlguWMQI32S6tzfvk
+CZVI5EGsQDer/t85sLW6tfH8iToQVsL570281k5ElFduAoKPN9QsVD3dJomW1lfL
+QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
+-----END CERTIFICATE-----
+'
+
+optional SSL_CLIENT
+testing "ssl_server" \
+	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
+	"Hello\n0\n" \
+	"$key$cert" ""
+
+# ssl_server must not send (or use) a wrong RSA result
+testing "ssl_server with a bad RSA CRT coefficient" \
+	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
+	"1\n" \
+	"$bad_key$cert" ""
+SKIP=
+
+# RSA key exchange with a correctly padded premaster secret, and with the
+# padding errors which robot-detect tries. Whether the padding is correct
+# must not be visible, else ssl_server is an oracle for Bleichenbacher's
+# attack: ssl_server must continue with a random premaster secret.
+# The client sends ClientHello (TLS_RSA_WITH_AES_128_GCM_SHA256),
+# ClientKeyExchange, ChangeCipherSpec and a record which is too short
+# to be the encrypted Finished: ssl_server must always get to that record.
+# The encrypted premaster secrets are m^e mod N for these m,
+# with PS = 77 bytes 55, M = 03 03 and 46 bytes 5a:
+#  good padding:    00 02 PS 00 M
+#  bad first bytes: 41 17 PS 00 M
+#  0 inside PS:     00 02 (17 bytes 55) 00 (59 bytes 55) 11 M
+#  no 0 before M:   00 02 PS 11 M
+#  bad version:     00 02 PS 00 02 02 (46 bytes 5a)
+rsa_kx_test() {
+	testing "ssl_server RSA key exchange, $1" \
+		"ssl_server -f input true 2>&1 >/dev/null; echo \$?" \
+		"ssl_server: bad encrypted len:16\n1\n" \
+		"$key$cert" \
+		"$(echo "
+		16030300 2d 01 000029 0303
+		0000000000000000000000000000000000000000000000000000000000000000
+		00 0002 009c 0100
+		16030300 86 10 000082 0080 $2
+		14030300 01 01
+		16030300 10 00000000000000000000000000000000
+		" | tr -d ' \t\n' | sed 's/../\\x&/g')"
+}
+
+rsa_kx_test "good padding" "
+62bea2d314d7713638a3afc09382a1fd7dba2d0f27cca184378d72ab38fe4238
+0354a15506d586853c67851269298c78d78e094713cf2916eb494e07e557bf60
+23982fe7db1b9687dbc8840886c776295f43fbc95908dd9620a46a82595bc435
+3031bd40205ecd57508a0635d8dee3530f85c5f766cc465a5f5df3de788f64fc"
+rsa_kx_test "bad first bytes" "
+1413bcb059935dfa9e93f68ecd4be96ed1e653a1288430ea1078c3439496595d
+7cbb5ee0141de274fd03175c23a491df48441c4a425ac0d346b8e363cd95d11b
+e2524241330b04bef35d6e87edcc23261cdac1bd4ca1ed6187a633e8d19beb7d
+e02b1b1f2c284a9ba2c825ea4d29b4bf480dd9c7f0250e086627246ac917a40c"
+rsa_kx_test "0 inside PS" "
+af98a30dd04e2c337cac7c71b35f10ef3eaf196e5af371b8b94ed9ff259f455b
+e0d2ef61a6adab2282a40f8637b5666cd1ee465658c3ab1c30b7d0670e764e88
+c83ac23b33d066b39dac363dad5ca7dfb89422408d7fcdb82345b9d25bfc2a63
+8db9e4b30a9b946a1cfee9fb4c40aae2bfb17e29c6c383d20a551a4cae052dc2"
+rsa_kx_test "no 0 before M" "
+a2e4e7bdb1df061d28fd2bd587e7907a169e797864c427b1ed71711f4d55d30a
+a567e182ce1356d3239e680f6f557016b64f59e510ccbba6fd0a18886f3bb105
+be88624e1967d6a3b8663bae916afa3f2d18c9dc263f39109bed2abdee52bc80
+65bf28ef0996a4fee33e7393d15533549fe375a3afe8f37647d0d0d13d5dd046"
+rsa_kx_test "bad version" "
+8cdff937950810638ed1a6834408488cf7d06838818df437d60f6184ea5980ca
+538eafb64496197d41bd4e5eda811fcd0aa7725b884e63f0bbce32ddc62e208b
+e2149a644cb2b350967648fe945abc991debecfaf39c0f492341ace7afaea204
+b559f3213fd1750c1d6ed5a4e860ac74ee58302f9bb9e1f534b5588dd1419916"
+
+exit $FAILCOUNT
