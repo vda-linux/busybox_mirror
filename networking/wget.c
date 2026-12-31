@@ -68,12 +68,8 @@
 //config:	Note: currently, TLS code only makes TLS I/O work, it
 //config:	does *not* check that the peer is who it claims to be, etc.
 //config:	IOW: it uses peer-supplied public keys to establish encryption
-//config:	and signing keys, then encrypts and signs outgoing data and
-//config:	decrypts incoming data.
-//config:	It does not check signature hashes on the incoming data:
-//config:	this means that attackers manipulating TCP packets can
-//config:	send altered data and we unknowingly receive garbage.
-//config:	(This check might be relatively easy to add).
+//config:	and signing keys, then encrypts and signs outgoing data,
+//config:	and decrypts incoming data and checks its signature hashes.
 //config:	It does not check public key's certificate:
 //config:	this means that the peer may be an attacker impersonating
 //config:	the server we think we are talking to.
