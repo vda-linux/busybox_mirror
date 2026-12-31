@@ -2818,8 +2818,11 @@ static int get_client_hello(tls_state_t *tls)
 
 		if (ext_type == 0x000a) { /* supported_groups */
 			/* Parse named curve list */
-			int curve_list_len = (p[0] << 8) | p[1];
+			int curve_list_len;
 			dbg("Found supported_groups extension");
+			if (ext_len < 2)
+				return 0; /* malformed */
+			curve_list_len = (p[0] << 8) | p[1];
 			p += 2;
 			ext_len -= 2;
 			if (ext_len != curve_list_len || (ext_len & 1))
