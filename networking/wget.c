@@ -264,6 +264,7 @@ struct globals {
 	char *dir_prefix;
 #if ENABLE_FEATURE_WGET_LONG_OPTIONS
 	char *post_str;
+	char *post_ptr; // what is not sent yet of post_str
 	char *post_file;
 	int post_fd; // fd of --post-file
 	unsigned long long post_size; // remaining bytes to send (post_str or post_file)
@@ -976,8 +977,8 @@ static int send_postdata(int fd, unsigned size)
 		if (size == 0) // already done?
 			return 1; // "do not poll for writability"
 		if (G.post_str) {
-			memcpy(buf, G.post_str, size);
-			G.post_str += size;
+			memcpy(buf, G.post_ptr, size);
+			G.post_ptr += size;
 		} else {
 			// callers are careful to never call with size > sizeof(buf)
 			xread(G.post_fd, buf, size);
@@ -995,16 +996,35 @@ static int send_postdata(int fd, unsigned size)
 	G.post_rem -= size;
 	G.post_size -= size;
 	if (G.post_size == 0) {
-		if (G.post_str)
-			G.post_str = NULL;
-		else // wget --post-file FILE URL1 URL2 ... URL999: do not accumulate open fds
+		if (!G.post_str) // wget --post-file FILE URL1 URL2 ... URL999: do not accumulate open fds
 			close(G.post_fd);
-		shutdown(fd, SHUT_WR);
+		// Only the SSL helper needs this. nginx is shocked to see SHUT_WR on non-HTTPS
+		if (G_post_hack_delay)
+			shutdown(fd, SHUT_WR);
 		return 1; // "do not poll for writability"
 	}
 	if (G.post_rem != 0)
 		memmove(buf, buf + size, G.post_rem);
 	return 0;
+}
+
+// Many servers want all POST data before they respond.
+// Send it, until the response starts: then retrieve_file_data() sends the rest
+static void send_postdata_before_response(int fd)
+{
+	struct pollfd polldata;
+
+	polldata.fd = fd;
+	polldata.events = POLLIN|POLLOUT;
+	ndelay_on(fd);
+	do {
+		set_alarm();
+		safe_poll(&polldata, 1, -1);
+	} while (polldata.revents == POLLOUT
+	 && send_postdata(fd, sizeof(G.post_buf)) == 0
+	);
+	clear_alarm();
+	ndelay_off(fd);
 }
 #endif
 
@@ -1306,6 +1326,15 @@ static void download_one_url(const char *url)
 	/*G.content_len = 0; - redundant, got_clen = 0 is enough */
 	G.got_clen = 0;
 	G.chunked = 0;
+#if ENABLE_FEATURE_WGET_LONG_OPTIONS
+	if (G.post_size != 0) {
+		/* The last response came before all POST data was sent */
+		G.post_size = 0;
+		G.post_rem = 0;
+		if (!G.post_str)
+			close(G.post_fd);
+	}
+#endif
 	if (!ENABLE_FEATURE_WGET_FTP
 	 || use_proxy || target.protocol[0] != 'f' /*not ftp[s]*/
 	) {
@@ -1399,6 +1428,7 @@ static void download_one_url(const char *url)
 			goto send_post_headers;
 		}
 		if (G.post_str) {
+			G.post_ptr = G.post_str;
 			G.post_size = strlen(G.post_str);
  send_post_headers:
 			/* If user did not override it... */
@@ -1435,8 +1465,7 @@ static void download_one_url(const char *url)
 				// This helps:
 				shutdown(fileno(sfp), SHUT_WR);
 			}
-			// else: --post-file: POST data is sent from retrieve_file_data(),
-			// keep our write side open until it's all sent
+			// else: keep our write side open until all POST data is sent
 		}
 #endif
 
@@ -1444,6 +1473,10 @@ static void download_one_url(const char *url)
 		 * Retrieve HTTP response line and check for "200" status code.
 		 */
  read_response:
+#if ENABLE_FEATURE_WGET_LONG_OPTIONS
+		if (G.post_size != 0)
+			send_postdata_before_response(fileno(sfp));
+#endif
 		fgets_trim_sanitize(sfp, "  %s\n");
 
 		str = G.wget_buf;
