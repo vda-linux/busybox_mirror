@@ -1,0 +1,66 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+# An rpm with the files given as arguments: a lead, empty signature and
+# main headers, and a gzipped newc cpio payload. Without a SOURCERPM tag,
+# as a source package, it is installed into the current directory.
+mkrpm() {
+	printf '\355\253\356\333'; dd if=/dev/zero bs=92 count=1 2>/dev/null
+	printf '\216\255\350\001'; dd if=/dev/zero bs=12 count=1 2>/dev/null
+	printf '\216\255\350\001'; dd if=/dev/zero bs=12 count=1 2>/dev/null
+	find "$@" | cpio -o -H newc 2>/dev/null | gzip
+}
+
+# t.rpm with a hard link, and symlinks to a relative name, to a name
+# with ".." and to an absolute name. The hard link and the last two are
+# created after all files are extracted.
+mklinks() {
+	mkdir d && echo x >d/f && ln d/f d/hard &&
+	ln -s f d/rel && ln -s ../d/f d/up && ln -s /nowhere d/abs &&
+	mkrpm d >t.rpm && rm -r d
+}
+showlinks() {
+	for f in rel up abs; do readlink d/$f; done
+	test d/hard -ef d/f && echo hard link
+}
+
+rm -rf rpm.testdir 2>/dev/null
+mkdir rpm.testdir && cd rpm.testdir || exit 1
+
+optional FEATURE_CPIO_O GZIP FEATURE_SEAMLESS_GZ
+testing "rpm -i creates symlinks and hard links" '\
+mklinks
+rpm -i t.rpm; echo $?
+showlinks
+rm -r d t.rpm
+' "\
+0
+f
+../d/f
+/nowhere
+hard link
+" \
+"" ""
+
+testing "rpm -i replaces symlinks and hard links" '\
+mklinks
+rpm -i t.rpm && rpm -i t.rpm; echo $?
+showlinks
+rm -r d t.rpm
+' "\
+0
+f
+../d/f
+/nowhere
+hard link
+" \
+"" ""
+SKIP=
+
+cd .. || exit 1; rm -rf rpm.testdir 2>/dev/null
+
+exit $FAILCOUNT

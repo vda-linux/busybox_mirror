@@ -87,7 +87,13 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
 		}
 	}
 
-	if (archive_handle->ah_flags & ARCHIVE_UNLINK_OLD) {
+	if ((archive_handle->ah_flags & ARCHIVE_UNLINK_OLD)
+#ifdef ARCHIVE_REPLACE_VIA_RENAME
+	/* only regular files are written to a temporary name and renamed */
+	 || ((archive_handle->ah_flags & ARCHIVE_REPLACE_VIA_RENAME)
+	    && (hard_link || !S_ISREG(file_header->mode)))
+#endif
+	) {
 		/* Remove the entry if it exists */
 		if (!S_ISDIR(file_header->mode)) {
 			if (hard_link) {
