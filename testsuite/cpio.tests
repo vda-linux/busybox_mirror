@@ -127,11 +127,15 @@ testing "cpio extracts in existing directory" \
 " "" ""
 SKIP=
 
-optional FEATURE_CPIO_O
+rm -rf cpio.testdir
+optional FEATURE_CPIO_O FEATURE_STAT_FORMAT
+mkdir cpio.testdir
+touch cpio.testdir/file
+test "$user" = 0 && chown 1:1 cpio.testdir/file
 testing "cpio uses by default uid/gid" \
-"echo $0 | cpio -o -H newc | cpio -tv 2>&1 | head -n1 | awk ' { print \$2 } '; echo \$?" \
+"echo cpio.testdir/file | cpio -o -H newc | cpio -tv 2>&1 | head -n1 | awk ' { print \$2 } '; echo \$?" \
 "\
-$user/$group
+$(stat -c %u/%g cpio.testdir/file)
 0
 " "" ""
 SKIP=
