@@ -46,9 +46,6 @@ ls -ln cpio.testdir | $FILTER_LS" \
 SKIP=
 
 
-test x"$SKIP_KNOWN_BUGS" = x"" && {
-# Currently fails. Numerous buglets: "1 blocks" versus "1 block",
-# does not list cpio.testdir/x and cpio.testdir/y
 testing "cpio lists hardlinks" \
 "$ECHO -ne '$hexdump' | bzcat | cpio -t 2>&1; echo \$?" \
 "\
@@ -58,7 +55,6 @@ cpio.testdir/y
 1 blocks
 0
 " "" ""
-}
 
 
 # More complex case
