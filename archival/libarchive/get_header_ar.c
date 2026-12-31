@@ -131,6 +131,7 @@ char FAST_FUNC get_header_ar(archive_handle_t *archive_handle)
 			while (archive_handle->dpkg__action_data_subarchive(sa) == EXIT_SUCCESS)
 				continue;
 			create_links_from_list(sa->link_placeholders);
+			restore_dir_attributes();
 		} else
 #endif
 			archive_handle->action_data(archive_handle);

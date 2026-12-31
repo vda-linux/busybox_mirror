@@ -71,6 +71,17 @@ PKG/bin/hello
 " \
 	"" ""
 
+# Needs to be run under non-root for meaningful test
+testing "dpkg-deb -x over an existing read-only directory" \
+	'mkdir -p PKG/bin; chmod 555 PKG/bin; dpkg-deb -x hello.deb PKG 2>&1; echo $?; find PKG; chmod -R u+w PKG; rm -rf PKG' \
+	"\
+0
+PKG
+PKG/bin
+PKG/bin/hello
+" \
+	"" ""
+
 }
 
 cd .. || exit 1
