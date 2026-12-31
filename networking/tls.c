@@ -2087,6 +2087,8 @@ static void process_server_key(tls_state_t *tls, int len)
 		 */
 		if (*keybuf++ != 4)
 			tls_simple_error_msg_and_die("compressed EC points not supported");
+		if (len < (1+2+1+1 + 2*32))
+			goto malformed;
 		memcpy(tls->hsd->ecc_pub_key32, keybuf, 2 * 32);
 		break;
 	default:
