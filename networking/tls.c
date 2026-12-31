@@ -21,6 +21,7 @@
 //kbuild:lib-$(CONFIG_TLS) += tls_sp_c32.o
 
 #include "tls.h"
+#include <netinet/tcp.h>
 
 // Usually enabled. You can disable some of them to force only
 // specific ciphers to be advertized to server.
@@ -2440,6 +2441,8 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	if (setjmp(tls->err.jmp))
 		xfunc_die();
 #endif
+	// Handshake records are separate writes: no Nagle until it is done
+	setsockopt_1(tls->ofd, IPPROTO_TCP, TCP_NODELAY);
 	send_client_hello_and_alloc_hsd(tls, sni);
 	get_server_hello(tls);
 
@@ -2523,6 +2526,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 //		memset(tls->hsd, 0, tls->hsd->hsd_size);
 	free(tls->hsd);
 	tls->hsd = NULL;
+	setsockopt_int(tls->ofd, IPPROTO_TCP, TCP_NODELAY, 0);
 }
 
 // To run a test server using openssl:
@@ -3590,12 +3594,16 @@ void FAST_FUNC tls_handshake_as_server(tls_state_t *tls,
 		if (!tls->server_ctx)
 			xfunc_die();
 	}
+	// Handshake records are separate writes: no Nagle until it is done
+	setsockopt_1(tls->ofd, IPPROTO_TCP, TCP_NODELAY);
 
 	for (;;) {
 		struct pollfd pfd[1];
 		int r = tls_handshake_server_step(tls);
-		if (r == TLS_OK)
+		if (r == TLS_OK) {
+			setsockopt_int(tls->ofd, IPPROTO_TCP, TCP_NODELAY, 0);
 			return;
+		}
 		// Blocking fds: WANT_READ/WRITE can't happen:
 		// reads block in tls_fill_inbuf(),
 		// writes block in twrite(),
