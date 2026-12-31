@@ -380,12 +380,15 @@ int main(int argc, char **argv)
 			tt = cdir->D_MTIME;
 			ptm = gmtime(&tt);
 		}
-		dst = fmt_04u(dst, 1900 + ptm->tm_year); *dst++ = '-';
-		dst = fmt_02u(dst, ptm->tm_mon + 1); *dst++ = '-';
-		dst = fmt_02u(dst, ptm->tm_mday); *dst++ = ' ';
-		dst = fmt_02u(dst, ptm->tm_hour); *dst++ = ':';
-		dst = fmt_02u(dst, ptm->tm_min); *dst++ = ':';
-		dst = fmt_02u(dst, ptm->tm_sec);
+		/* No date if gmtime() fails, or the year has more than 4 digits */
+		if (ptm && (unsigned)ptm->tm_year + 1900 <= 9999) {
+			dst = fmt_04u(dst, 1900 + ptm->tm_year); *dst++ = '-';
+			dst = fmt_02u(dst, ptm->tm_mon + 1); *dst++ = '-';
+			dst = fmt_02u(dst, ptm->tm_mday); *dst++ = ' ';
+			dst = fmt_02u(dst, ptm->tm_hour); *dst++ = ':';
+			dst = fmt_02u(dst, ptm->tm_min); *dst++ = ':';
+			dst = fmt_02u(dst, ptm->tm_sec);
+		}
 		*dst++ = '\n';
 
 		/* Flush after every 256 files (typically around 50k of output) */
