@@ -2640,7 +2640,7 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 			dbg("NETWORK HAS DATA");
  read_record:
 			nread = tls_xread_record(tls, "encrypted data");
-			if (nread < 1) {
+			if (nread < 0) {
 				/* TLS protocol has no real concept of one-sided shutdowns:
 				 * if we get "TLS EOF" from the peer, writes will fail too
 				 */
@@ -2661,6 +2661,48 @@ void FAST_FUNC tls_run_copy_loop(tls_state_t *tls, unsigned flags)
 		}
 	}
 }
+
+#if ENABLE_UNIT_TEST
+
+BBUNIT_DEFINE_TEST(tls_empty_record)
+{
+	/* In the clear, as before ChangeCipherSpec */
+	static const uint8_t records[] ALIGN1 = {
+		RECORD_TYPE_APPLICATION_DATA, TLS_MAJ, TLS_MIN, 0, 0,
+		RECORD_TYPE_APPLICATION_DATA, TLS_MAJ, TLS_MIN, 0, 2, 'O', 'K',
+	};
+	tls_state_t *tls = new_tls_state();
+	struct fd_pair net, out;
+	int old_stdin, old_stdout, len;
+	char buf[8];
+
+	xpiped_pair(net);
+	xpiped_pair(out);
+	xwrite(net.wr, records, sizeof(records));
+	close(net.wr);
+	tls->ifd = net.rd;
+
+	old_stdin = dup(STDIN_FILENO);
+	xmove_fd(xopen(bb_dev_null, O_RDONLY), STDIN_FILENO);
+	old_stdout = dup(STDOUT_FILENO);
+	xmove_fd(out.wr, STDOUT_FILENO);
+	tls_run_copy_loop(tls, 0);
+	xmove_fd(old_stdin, STDIN_FILENO);
+	xmove_fd(old_stdout, STDOUT_FILENO);
+
+	len = read(out.rd, buf, sizeof(buf));
+	BBUNIT_ASSERT_EQ(2, len);
+	BBUNIT_ASSERT_EQ(0, memcmp(buf, "OK", 2));
+
+	BBUNIT_ENDTEST;
+
+	close(out.rd);
+	close(net.rd);
+	free(tls->inbuf);
+	free(tls);
+}
+
+#endif /* ENABLE_UNIT_TEST */
 
 #if TLS_SERVER
 
