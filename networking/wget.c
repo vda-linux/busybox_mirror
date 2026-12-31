@@ -294,6 +294,9 @@ struct globals {
 #endif
 	smallint chunked;         /* chunked transfer encoding */
 	smallint got_clen;        /* got content-length: from server  */
+#if ENABLE_FEATURE_WGET_HTTPS
+	smallint tls_note_shown;  /* "validation not implemented" printed */
+#endif
 	/* Local downloads do benefit from big buffer.
 	 * With 512 byte buffer, it was measured to be
 	 * an order of magnitude slower than with big one.
@@ -817,8 +820,8 @@ static void spawn_ssl_client(const char *host, int network_fd, int flags)
 	int pid;
 	char *servername, *p;
 
-	if (!(option_mask32 & WGET_OPT_NO_CHECK_CERT)) {
-		option_mask32 |= WGET_OPT_NO_CHECK_CERT;
+	if (!(option_mask32 & WGET_OPT_NO_CHECK_CERT) && !G.tls_note_shown) {
+		G.tls_note_shown = 1;
 		bb_simple_error_msg("note: TLS certificate validation not implemented");
 	}
 

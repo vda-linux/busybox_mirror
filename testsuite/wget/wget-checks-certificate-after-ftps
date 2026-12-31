@@ -1,0 +1,89 @@
+#!/bin/sh
+# FEATURE: CONFIG_FEATURE_WGET_LONG_OPTIONS CONFIG_FEATURE_WGET_FTP CONFIG_FEATURE_WGET_HTTPS CONFIG_FEATURE_WGET_OPENSSL CONFIG_SSL_SERVER CONFIG_TCPSVD
+
+# ftps:// uses the internal TLS code, which does not check certificates
+# and says so once. An https:// URL after it must still be checked by
+# openssl, unless there is --no-check-certificate.
+
+set -e
+
+cat >test.pem <<'PEM'
+-----BEGIN PRIVATE KEY-----
+MIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBAMLPHgi76BJTy1U3
+Rha7VpV5ppYDZXEqdzFMQ91P/kAfXe8N6oQ+imN5eSRFHHR8ocmaZh2/aCrNDLw7
+WJh+U67bhVTKzlFBLkc4spVFF33Jtx+492dw2VVQ2Xobxlytch6+H5HtBb42byvO
+rVt0vNBe9jilzD5b3x0dlRQoAxphAgMBAAECgYEAisb/b1tlXMEC5gcFUCZO7RcH
+fHCY8IA+/wiEhAF7b3So9yajvWfMMEcV7KerOLSckMEEJAb6DxuaCfIBEElWFMfj
++MTBImDJRRvu9HflzJA9H73iXwgZzTul79NIRRqogaF9s9bSemedFcPRBm8rA0Rt
+BD/Z2zuWDCAbN3psz30CQQD4Zk29md0Kx8WU9QNKBH8MgKMw5TdBd/eGHo3Lkkxt
+uzYTDUXiLtkxXuGxUUhyyO0mDSiWvGpV94KI6ikau/CHAkEAyMUK5ZrX5liGRZug
+UgnMCNtlxpMpdyWieqPJTnnBIWCcVyLqSclIo+yA1VT0nMyhTKNKCOXiw+q1f15Y
+h0Zf1wJBALqv8MeJ5yYeBHIyPtmXTYExAPVToFa0+jQzrHAOMSDbbgWdmSMoAJZp
+cAhbRa73MbzCcPnw+55GmjWaf3AXResCQQC6HgAWDc9rmFERIk4i/zYIV+snhLEB
+5P+UlVU+zJv/JyKHnLR4poIShGKCYXlKCmDVPOKbERGA8YpDguCqttCNAkASRbTc
+RalptnhG9Q/TVZpmJLRTFOHztItvraEvQHbl3zzbxtxMMrpceeLP3org0xvu1af8
+7nB3i6TZOj/G4SFZ
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIICBjCCAW+gAwIBAgIUC0BFN5AVrT4wUGB+KbPcearKigAwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIzMTAxMTQyNloYDzIxMjYx
+MjA3MDExNDI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwgZ8wDQYJKoZIhvcNAQEB
+BQADgY0AMIGJAoGBAMLPHgi76BJTy1U3Rha7VpV5ppYDZXEqdzFMQ91P/kAfXe8N
+6oQ+imN5eSRFHHR8ocmaZh2/aCrNDLw7WJh+U67bhVTKzlFBLkc4spVFF33Jtx+4
+92dw2VVQ2Xobxlytch6+H5HtBb42byvOrVt0vNBe9jilzD5b3x0dlRQoAxphAgMB
+AAGjUzBRMB0GA1UdDgQWBBRV59UTF7hd5PWnqekPEaPfW0ndhzAfBgNVHSMEGDAW
+gBRV59UTF7hd5PWnqekPEaPfW0ndhzAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3
+DQEBCwUAA4GBABSnau29H+e8+a6SPWVozmS/7lLoXMiyikvkgYkzrEpkx9uIIcLx
+Ih8xa4UTKls/4WkLyopgAVO1Ca6BmTG5czMIYOLn9ykCjrTtb5hCeCtXmat+Fb9j
+siEFl+dUe5OlxBB8pF05l+T950IMltfDVD15GifMr2ulspnAGN7KQVZF
+-----END CERTIFICATE-----
+PEM
+
+# An FTP server which only has empty files. The greeting is long because
+# wget can miss a short one which comes together with the end of the TLS
+# handshake.
+cat >ftp.sh <<'SCRIPT'
+printf '220 %3000s\n' ready
+while read cmd arg; do
+	case $cmd in
+	USER) echo "230 ok" ;;
+	TYPE) echo "200 ok" ;;
+	SIZE) echo "213 0"; echo "226 ok" ;;
+	esac
+done
+SCRIPT
+
+# An "openssl" which writes down its arguments and answers any request
+mkdir bin
+cat >bin/openssl <<'SCRIPT'
+#!/bin/sh
+echo "$*" >>openssl.log
+while read -r line; do
+	test "${#line}" -le 1 && break
+done
+printf 'HTTP/1.0 200 OK\r\n\r\n'
+SCRIPT
+chmod +x bin/openssl
+# NOMMU builds run ssl_client
+ln -s "$(command -v busybox)" bin/ssl_client
+PATH="$PWD/bin:$PATH"
+
+PORT=$((15000 + $$ % 5000))
+busybox tcpsvd -v 127.0.0.1 $PORT busybox ssl_server -f test.pem sh ftp.sh 2>tcpsvd.log &
+trap "cat *.log; kill $!" EXIT
+until grep listening tcpsvd.log; do
+	kill -0 $!
+	sleep 0.1
+done
+
+ftps=ftps://127.0.0.1:$PORT
+https=https://127.0.0.1/
+
+busybox wget -O /dev/null $https $ftps/a $ftps/b $https $https 2>wget.log
+test "$(grep -c "validation not implemented" wget.log)" = 1
+test "$(grep -c -e "-verify_return_error" openssl.log)" = 3
+
+rm openssl.log
+busybox wget --no-check-certificate -O /dev/null $https $ftps/a $https 2>wget.log
+test "$(grep -c "validation not implemented" wget.log)" = 0
+test "$(grep -c -v -e "-verify" openssl.log)" = 2
