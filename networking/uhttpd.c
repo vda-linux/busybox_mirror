@@ -119,7 +119,7 @@
  * (A CGI's own alarm() call replaces it: presumably it has its own
  * timeout logic then. While a pipe to the CGI (or a background
  * grandchild holding its stdout) is open, the conn's no-progress
- * deadline is max(-T, -t); it reverts to plain -T once only the
+ * deadline is max(-T, -t + 1 sec); it reverts to plain -T once only the
  * CGI's buffered output remains.)
  *
  * Robustness
@@ -551,9 +551,11 @@ static void refresh_conn_close_deadline(http_conn_t *c)
 	) {
 		// -t SEC (maybe per-PREFIX via -n), 0: off
 		unsigned t = c->cgi_timeout_us;
-		// If it's larger than -T, use it
-		if (t > us)
-			us = t;
+		// If it's not smaller than -T, use it.
+		// +1 sec: the CGI gets SIGALRM after -t SEC, do not close
+		// the conn before the CGI can exit and we can respond
+		if (t >= us)
+			us = t + 1000000;
 	}
 	ioloop_set_timer12(c, us); // postpone conn close by -T or -t SEC
 }
@@ -857,11 +859,13 @@ static int cgi_set_polling_return_0(http_conn_t *c)
 	 * all the way to the CGI) */
 	ioloop_want_read21(c, c->f21.read_fd >= 0
 			&& c->xlen < XBUF_SIZE);
-	ioloop_want_write21(c, c->xsent < c->xlen
+	ioloop_want_write21(c, c->state == CS_CGI_SEND // CS_CGI_HDRS: nothing to send yet
+		&& (c->xsent < c->xlen
 #if ENABLE_FEATURE_UHTTPD_HTTPS
 		// TLS: not-yet-flushed records count as "unsent" too
-		|| (c->tls && c->tls->out_queue_size != 0)
+		|| (c->tls && c->tls->out_queue_buffered != 0)
 #endif
+		)
 	);
 	return 0;
 }
@@ -993,10 +997,14 @@ static int cgi_send_to_net(http_conn_t *c)
 			goto abort;
 		refresh_conn_close_deadline(c);
 		c->response_sent += n;
+		if (r == TLS_WANT_WRITE) {
+			// "Buffer is full": do not read more from the CGI
+			// until the socket takes the queued records
+			c->xsent = c->xlen = XBUF_SIZE;
+			goto wait;
+		}
 		// One chunk fully sent (head + block/body): restart counters
 		c->xsent = c->xlen = 0;
-		if (r == TLS_WANT_WRITE)
-			goto wait;
 		goto check_cgi_stdout;
 	}
 #endif
