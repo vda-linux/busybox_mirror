@@ -1717,6 +1717,8 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	BUILD_BUG_ON(offsetof(http_conn_t, rdbuf) & 3);
 	next_line = c->rdbuf;
 	url = get_line(&next_line, 0); // the request line: not a NAME: line
+	if (!url) // The line has a NUL: respond 400
+		goto bad;
 	if (MATCH_ALIGNED32_STR(c->rdbuf, "GET ")) {
 		// GET: most common
 		c->method = METHOD_GET;
