@@ -1,0 +1,22 @@
+# "date -r" must fail if the year of the mtime does not fit into an int
+
+mtime=67768036191676800
+trap 'rm -rf /dev/shm/date.$$' EXIT
+# ext4 can't store this mtime, tmpfs and btrfs can. touch can't always
+# set it (glibc's mktime() fails), tar can.
+for dir in . /dev/shm/date.$$; do
+	mkdir -p $dir
+	busybox uudecode -o - <<EOF | busybox tar xz -C $dir || true
+begin-base64 644 file.tar.gz
+H4sIAAAAAAACA0vLzElloDEwAAIzExMwDQToNJjdAFL44dDqmpCVDQaGQGjMoGDAQAdQWlySWAR0
+CsMoGAWjYBSMLAAAxw63tAAGAAA=
+====
+EOF
+	test "`stat -c %Y $dir/file`" != $mtime || break
+done
+if test "`stat -c %Y $dir/file`" != $mtime; then
+	echo "UNTESTED: no filesystem which can store the mtime"
+	exit 0
+fi
+
+test x"`TZ=UTC0 busybox date -r $dir/file 2>&1`" = x"date: time $mtime is out of range"

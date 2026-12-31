@@ -440,4 +440,20 @@ tar: can't create hardlink 'portal/ESCAPED' to 'seed': Not a directory
 "" ""
 cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
 
+mkdir tar.tempdir && cd tar.tempdir || exit 1
+optional UUDECODE FEATURE_SEAMLESS_GZ
+testing "tar -tv with a year which does not fit into an int" "\
+uudecode -o input && TZ=UTC0 tar tvzf input | sed 's/.*[/][^ ]* *//'
+" "\
+0   67768036191676800 file
+" \
+"" "\
+begin-base64 644 file.tar.gz
+H4sIAAAAAAACA0vLzElloDEwAAIzExMwDQToNJjdAFL44dDqmpCVDQaGQGjMoGDAQAdQWlySWAR0
+CsMoGAWjYBSMLAAAxw63tAAGAAA=
+====
+"
+SKIP=
+cd .. || exit 1; rm -rf tar.tempdir 2>/dev/null
+
 exit $FAILCOUNT
