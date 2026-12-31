@@ -25,6 +25,7 @@ void FAST_FUNC hmac_begin(hmac_ctx_t *ctx, const uint8_t *key, unsigned key_size
 #endif
 	uint8_t key_xor_ipad[SHA2_INSIZE];
 	uint8_t key_xor_opad[SHA2_INSIZE];
+	uint8_t tempkey[SHA1_OUTSIZE < SHA256_OUTSIZE ? SHA256_OUTSIZE : SHA1_OUTSIZE];
 	unsigned i;
 
 	// "The authentication key can be of any length up to INSIZE, the
@@ -32,7 +33,6 @@ void FAST_FUNC hmac_begin(hmac_ctx_t *ctx, const uint8_t *key, unsigned key_size
 	// than INSIZE bytes will first hash the key using H and then use the
 	// resultant OUTSIZE byte string as the actual key to HMAC."
 	if (key_size > SHA2_INSIZE) {
-		uint8_t tempkey[SHA1_OUTSIZE < SHA256_OUTSIZE ? SHA256_OUTSIZE : SHA1_OUTSIZE];
 		/* use ctx->hashed_key_xor_ipad as scratch ctx */
 		begin(&ctx->hashed_key_xor_ipad);
 		md5sha_hash(&ctx->hashed_key_xor_ipad, key, key_size);
@@ -105,3 +105,27 @@ unsigned FAST_FUNC hmac_peek_hash(hmac_ctx_t *ctx, uint8_t *out, ...)
 
 	return hmac_end(&tmpctx, out);
 }
+
+#if ENABLE_UNIT_TEST
+
+BBUNIT_DEFINE_TEST(hmac_long_key)
+{
+	/* RFC 4231, test case 6 */
+	static const char data[] ALIGN1 = "Test Using Larger Than Block-Size Key - Hash Key First";
+	static const uint8_t expected[SHA256_OUTSIZE] ALIGN1 = {
+		0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f,
+		0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5, 0xb7, 0x7f,
+		0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14,
+		0x05, 0x46, 0x04, 0x0f, 0x0e, 0xe3, 0x7f, 0x54,
+	};
+	uint8_t key[131];
+	uint8_t mac[SHA256_OUTSIZE];
+
+	memset(key, 0xaa, sizeof(key));
+	hmac_block(key, sizeof(key), sha256_begin, data, sizeof(data) - 1, mac);
+	BBUNIT_ASSERT_EQ(0, memcmp(expected, mac, sizeof(mac)));
+
+	BBUNIT_ENDTEST;
+}
+
+#endif /* ENABLE_UNIT_TEST */
