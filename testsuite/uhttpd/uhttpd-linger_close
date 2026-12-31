@@ -1,5 +1,5 @@
 #!/bin/sh
-# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA
+# FEATURE: CONFIG_FEATURE_UNIX_LOCAL CONFIG_NC CONFIG_NC_EXTRA CONFIG_LONG_OPTS
 
 # If run by "runtest uhttpd", the script is run in .tmpdir.APPLET/
 # The output (stdout+err) goes to .tmpdir.APPLET/TESTNAME.stdout.txt
@@ -35,7 +35,7 @@ export PATH="$PWD/bin:$PATH"
 # Startup
 mkdir http
 #strace -tt -s99 -ff -o ustrace.log -D \
-uhttpd -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
+uhttpd --workers 0 -f -v -h http -p local:uhttpd.socket >uhttpd.log 2>&1 &
 UHPID=$!
 trap 'kill $UHPID 2>/dev/null' EXIT
 sleep 0.1
@@ -66,7 +66,14 @@ printf 'Hello\n' >http/hello.txt
 printf 'GET /hello.txt HTTP/1.1\r\nContent-Length: 50000\r\n\r\n'
 head -c 50000 /dev/zero
 } >REQUEST.bin
-nc local:uhttpd.socket <REQUEST.bin >RESPONSE.log || die "FAIL: nc exited with $?"
+# Stop the server ("--workers 0": it is one process) until nc has sent everything:
+# if it closes the connection earlier, nc gets EPIPE and exits with 1
+kill -STOP $UHPID
+nc local:uhttpd.socket <REQUEST.bin >RESPONSE.log &
+NCPID=$!
+sleep 0.1
+kill -CONT $UHPID
+wait $NCPID || die "FAIL: nc exited with $?"
 # Date, Last-Modified, ETag vary: drop them. Keep CRs: CRLF correctness is part of the test.
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
