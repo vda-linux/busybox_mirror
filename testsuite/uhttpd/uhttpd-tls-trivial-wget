@@ -82,7 +82,11 @@ cd "$testdir"
 ln -s -- "$bb" bin/busybox
 ln -s -- "$bb" bin/uhttpd
 ln -s -- "$bb" bin/wget
+ln -s -- "$bb" bin/ssl_client # wget runs it on NOMMU
 export PATH="$PWD/bin:$PATH"
+# If wget finds the openssl program, it uses that instead of our TLS code,
+# and openssl can't connect to local:SOCKET
+wget() { PATH="$PWD/bin" "$PWD/bin/wget" "$@"; }
 
 # Startup
 mkdir http
