@@ -3392,7 +3392,9 @@ static void load_pem_into_ctx(ERRJMP_PARAM struct tls_server_ctx *ctx,
 		der_size = block_end - block_type_end; /* worst case size */
 		der_data = xmalloc(der_size);
 		der_size = decode_base64_or_die(ERRJMP der_data, block_type_end) - der_data;
-		der_data = xrealloc(der_data, der_size);
+		/* Leave no copy of the key in free memory: clear its text, and
+		 * don't xrealloc(der_data, der_size), which can move the data */
+		nuke_str(block_type_end);
 
 		keyidx = (n == str_EC_KEY) ? KEY_ECDSA : KEY_RSA;
 		if (ctx->keys[keyidx])
@@ -3466,6 +3468,7 @@ struct tls_server_ctx* FAST_FUNC tls_create_server_ctx(const char *key_pem,
 		/* both buffers are NUL-terminated by the reader */
 		pem_data = xmalloc(ksz + csz + 1);
 		memcpy(mempcpy(pem_data, kd, ksz), cd, csz + 1);
+		nuke_str(kd);
 		free(kd);
 		free(cd);
 	}
