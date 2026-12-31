@@ -1727,10 +1727,8 @@ static void find_key_in_der_cert(tls_state_t *tls, uint8_t *der, int len)
 // TLS Handshake routines
 
 // Like tls_xread_record(), plus the HANDSHAKE type check.
-// In async mode can return TLS_WANT_READ/TLS_EOF.
-// Synchronous mode never returns < 0 - it dies.
-// The sync behavior is to die on short/non-handshake block,
-// including clean EOF (len 0)
+// Dies on short/non-handshake block.
+// Can return TLS_EOF, and in async mode TLS_WANT_READ.
 static int tls_xread_handshake_block(tls_state_t *tls, int min_len)
 {
 	struct record_hdr *xhdr;
@@ -1745,6 +1743,16 @@ static int tls_xread_handshake_block(tls_state_t *tls, int min_len)
 		bad_record_die(tls, "handshake record", len);
 	}
 	dbg("got HANDSHAKE");
+	return len;
+}
+
+// Synchronous mode: never returns < 0, dies on clean EOF too
+static int tls_xread_handshake_block_sync(tls_state_t *tls, int min_len)
+{
+	int len = tls_xread_handshake_block(tls, min_len);
+
+	if (len < 0)
+		bad_record_die(tls, "handshake record", 0);
 	return len;
 }
 
@@ -1915,7 +1923,7 @@ static void get_server_hello(tls_state_t *tls)
 	uint8_t *cipherid;
 	int len, len24;
 
-	len = tls_xread_handshake_block(tls, 74 - 32);
+	len = tls_xread_handshake_block_sync(tls, 74 - 32);
 
 	hp = (void*)tls->inbuf;
 	// 74 bytes:
@@ -1977,7 +1985,7 @@ static void get_server_cert(tls_state_t *tls)
 	uint8_t *certbuf;
 	int len, len1;
 
-	len = tls_xread_handshake_block(tls, 10);
+	len = tls_xread_handshake_block_sync(tls, 10);
 
 	xhdr = (void*)tls->inbuf;
 	certbuf = (void*)(xhdr + 1);
@@ -2453,7 +2461,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 	// (for example, kernel.org does not even accept DH_anon cipher id)
 	get_server_cert(tls);
 
-	len = tls_xread_handshake_block(tls, 4);
+	len = tls_xread_handshake_block_sync(tls, 4);
 	if (tls->inbuf[RECHDR_LEN] == HANDSHAKE_SERVER_KEY_EXCHANGE) {
 		// 459 bytes:
 		// 0c   00|01|c7 03|00|17|41|04|87|94|2e|2f|68|d0|c9|f4|97|a8|2d|ef|ed|67|ea|c6|f3|b3|56|47|5d|27|b6|bd|ee|70|25|30|5e|b0|8e|f6|21|5a...
@@ -2473,7 +2481,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 			process_server_key(tls, len);
 
 		// read next handshake block
-		len = tls_xread_handshake_block(tls, 4);
+		len = tls_xread_handshake_block_sync(tls, 4);
 	}
 
 	got_cert_req = (tls->inbuf[RECHDR_LEN] == HANDSHAKE_CERTIFICATE_REQUEST);
@@ -2489,7 +2497,7 @@ void FAST_FUNC tls_handshake(tls_state_t *tls, const char *sni)
 
 		/*send_empty_client_cert(tls); - WRONG (breaks handshake hash calc) */
 		/* need to hash _all_ server replies first, up to ServerHelloDone */
-		len = tls_xread_handshake_block(tls, 4);
+		len = tls_xread_handshake_block_sync(tls, 4);
 	}
 
 	if (tls->inbuf[RECHDR_LEN] != HANDSHAKE_SERVER_HELLO_DONE) {

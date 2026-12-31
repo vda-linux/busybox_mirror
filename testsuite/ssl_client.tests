@@ -1,0 +1,40 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+# Messages of a server which chooses TLS_RSA_WITH_AES_128_GCM_SHA256.
+# The certificate has only what ssl_client looks at: an RSA key.
+hello="16030300 2a 02 000026 0303
+	0000000000000000000000000000000000000000000000000000000000000000
+	00 009c 00"
+cert="16030300 77 0b 000073 000070 00006d
+	306b 3069 020101 3000 3000 3000 3000
+	305c 300d06092a864886f70d0101010500 034b00 3048 0241
+	00c5898759b80143bcba40f8e3bf9028ba6a2b86d4c1b5ed033179d1ec9fc5580c
+	6c5283c5f90fdfd42e889336b7e105f2711d29c88bf85629d46679d5a4b8575b
+	0203010001"
+key_exchange="16030300 04 0c 000000"
+cert_request="16030300 04 0d 000000"
+
+# The server sends $2 and closes the connection
+handshake_eof_test() {
+	testing "ssl_client rejects $1" \
+		"ssl_client -e sh -c 'cat input; exec cat >/dev/null' 2>&1; echo \$?" \
+		"ssl_client: got bad TLS record (len:0) while expecting handshake record\n1\n" \
+		"$(echo "$2" | tr -d ' \t\n' | sed 's/../\\x&/g')" ""
+}
+
+optional SSL_CLIENT
+handshake_eof_test "EOF instead of ServerHello" ""
+handshake_eof_test "EOF instead of Certificate" "$hello"
+handshake_eof_test "EOF after Certificate" "$hello $cert"
+handshake_eof_test "EOF after ServerKeyExchange" "$hello $cert $key_exchange"
+handshake_eof_test "EOF after CertificateRequest" "$hello $cert $cert_request"
+# The level of this alert is not defined, and its data looks like ServerHelloDone
+handshake_eof_test "an alert instead of ServerHelloDone" "$hello $cert 15030300 04 0e000000"
+SKIP=
+
+exit $FAILCOUNT
