@@ -430,9 +430,11 @@ static unsigned get24be(const uint8_t *p)
 static int is_minor_version_valid(tls_state_t *tls, uint8_t minor_ver)
 {
 	if (tls->flags & EXPECTING_1ST_PACKET) {
-		/* First packet: accept TLS 1.0 (3.1) through TLS 1.3 (3.4)
-		 * for compatibility with clients using other record versions */
-		return (minor_ver > 0 && minor_ver <= 4);
+		/* ClientHello. RFC 5246 Appendix E.1: servers "MUST accept
+		 * any value {03,XX} as the record layer version number for
+		 * ClientHello" (tlsfuzzer sends 03 00), and reply with their
+		 * highest version to a higher ClientHello.client_version */
+		return 1;
 	}
 	/* Subsequent packets: must match negotiated version exactly */
 	return minor_ver == TLS_MIN;

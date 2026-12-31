@@ -1,0 +1,73 @@
+#!/bin/sh
+# Licensed under GPLv2, see file LICENSE in this source tree.
+
+. ./testing.sh
+
+# testing "test name" "command" "expected result" "file input" "stdin"
+
+# A 1024-bit RSA key and a self-signed certificate for it.
+# bad_key is the same key with its CRT coefficient (qInv) increased by one,
+# so that RSA private key operations which use the CRT give wrong results.
+key_start='-----BEGIN RSA PRIVATE KEY-----
+MIICXQIBAAKBgQC3FlBX6rUlcGfrvrVshJzyQTkvG8XV3QoniQndY9jQGgThJFtj
+mCFxVPi+wBI7nY9lFeH953owW79sSgeCDaWg1rkiMR0CCGqr2d16TLHL7yPiIlyf
+Zxc2prmFR3HF4w15kIgwVuI/HrQCvvdnqq5rkohL+n0tSHv8uedIFfS2OwIDAQAB
+AoGBAIgM8M8j/lA/4zlvkel98hKjHRdAkBaIFs+iKc52L9sUOqQDHFY56kAJYH5+
+xA3A25nGVRUUOdxNkUWrDUE7WuOUYKuZZreSYCN2ny0UR0EvlEizz978BS6ZXQJE
+0XYz8rbLnc4Ze9wdQDRtEpravdKULA2vZm4nLVzzy6RkrvWhAkEA29fQwGXuyqo0
+9+5XWuDG7N0XLajnmWLHQrulrX0hsYoLwrJcmIvSUM3TKTpQA8d1GYEQ3IITk9+1
+kqRIE6h4jwJBANUy8aG8ueoBBxcTY1orkuc1G50fca4Zz+PF4Zw/u5wXx2L0E1T7
+yqP9xN4jfiZnjhtXKibE+DOX3JWAZaEYRZUCQQCxZhFZb+elOnvLpVRwTPm4oR/X
+BHj+2SqZuvoSaOsLbK3YyjzWC94GvlAq8JcotYbUscV9aqmJpffLAS34TvYZAkBs
+4Nhvrc8QRzgUu80IVqpuMzwH8PAAZqQ5gWwnfJDWNXqY+WcKBpDFUSsB+wRInqf/
+JHOdWwgaaRq4qtq7+4ZFAkBa30IybZCP6lIhffzDbakr6BwPV1661Q8ox4HdN7Q0'
+key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7h
+-----END RSA PRIVATE KEY-----
+"
+bad_key="$key_start
+sDkM++2VEX3XLtQ9zy/Hw8CDYAGg7LrtMussvHbsTy7i
+-----END RSA PRIVATE KEY-----
+"
+cert='-----BEGIN CERTIFICATE-----
+MIIB0DCCATmgAwIBAgIUPbJF5l2EnmmuUrBy/Zj1z+TyKrIwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHYnVzeWJveDAgFw0yNjEyMjcxNjE5NTRaGA8yMTI2MTIw
+MzE2MTk1NFowEjEQMA4GA1UEAwwHYnVzeWJveDCBnzANBgkqhkiG9w0BAQEFAAOB
+jQAwgYkCgYEAtxZQV+q1JXBn6761bISc8kE5LxvF1d0KJ4kJ3WPY0BoE4SRbY5gh
+cVT4vsASO52PZRXh/ed6MFu/bEoHgg2loNa5IjEdAghqq9ndekyxy+8j4iJcn2cX
+Nqa5hUdxxeMNeZCIMFbiPx60Ar73Z6qua5KIS/p9LUh7/LnnSBX0tjsCAwEAAaMh
+MB8wHQYDVR0OBBYEFK1piVPvC5b5K4gVauEZMZjAAKfbMA0GCSqGSIb3DQEBCwUA
+A4GBAEfoguc7Pp4cnywpHrYMy6zwBMgy4Az66RCg+sXAKBeNlguWMQI32S6tzfvk
+CZVI5EGsQDer/t85sLW6tfH8iToQVsL570281k5ElFduAoKPN9QsVD3dJomW1lfL
+QzpiY3o475FrgRtmM74Lf/Yzc5BU/TIFJL50AcC/EtYryydI
+-----END CERTIFICATE-----
+'
+
+# RFC 5246 Appendix E.1: the record layer version of a ClientHello can be
+# any {03,XX}. ssl_server must answer a ClientHello in a record with
+# version 03 00, as tlsfuzzer sends it, with a ServerHello:
+# 16 (handshake record) 03 03 (TLS 1.2) 00 2a (length) 02 (ServerHello).
+testing "ssl_server ClientHello in a record with version 03 00" \
+	"ssl_server -f input true 2>/dev/null | dd bs=1 count=6 2>/dev/null" \
+	"\x16\x03\x03\x00\x2a\x02" \
+	"$key$cert" \
+	"$(echo "
+	16030000 2d 01 000029 0303
+	0000000000000000000000000000000000000000000000000000000000000000
+	00 0002 009c 0100
+	" | tr -d ' \t\n' | sed 's/../\\x&/g')"
+
+optional SSL_CLIENT
+testing "ssl_server" \
+	"ssl_client -e ssl_server -f input echo Hello; echo \$?" \
+	"Hello\n0\n" \
+	"$key$cert" ""
+
+# ssl_server must not send (or use) a wrong RSA result
+testing "ssl_server with a bad RSA CRT coefficient" \
+	"ssl_client -e ssl_server -f input echo Hello 2>/dev/null; echo \$?" \
+	"1\n" \
+	"$bad_key$cert" ""
+SKIP=
+
+exit $FAILCOUNT
