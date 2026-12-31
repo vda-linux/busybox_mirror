@@ -335,7 +335,6 @@ static void ensure_free_bytes(int n)
 		int count;
  again:
 		count = MIN(BUFSIZE - iobuf->wridx, iobuf->size);
-		count = BUFSIZE - iobuf->wridx;
 		count = safe_write(netfd, BUF_TTY2NET + iobuf->wridx, count);
 		if (count < 0) {
 			if (errno == EAGAIN) {
