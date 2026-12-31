@@ -291,7 +291,7 @@ enum {
 	// we do later (env var creation: the "HTTP_" prefix and the
 	// envp[] pointer per line).
 	MAX_HDR_LINES = 100,
-	HTTP_DATE_BUFSIZE = sizeof("Sun, 06 Nov 1994 08:49:37 GMT") + 3 / 4 * 4,
+	HTTP_DATE_BUFSIZE = (sizeof("Sun, 06 Nov 1994 08:49:37 GMT") + 3) / 4 * 4,
 	// Performance tuning:
 	// TCP_NOTSENT_LOWAT size.
 	// Loopback testing (2 MB file, wrk -c128) did *not* detect a slowdown
@@ -645,9 +645,18 @@ static const char *get_mime_type(const char *path)
 // (Day and month names are English: we set LC_TIME to "C")
 #define Date_DATEFMT "Date: %a, %d %b %Y %H:%M:%S GMT"
 #define DATEFMT (Date_DATEFMT + 6)
-static char *format_http_date(char *buf, const char *fmt, time_t t)
+// The year must have 4 digits. Out of this range (or if gmtime() fails),
+// use the current time: RFC 9110 8.8.2.1 says so for a future mtime.
+static char *format_http_date(char *buf, unsigned size, const char *fmt, time_t t)
 {
-	int n = strftime(buf, 6 + HTTP_DATE_BUFSIZE, fmt, gmtime(&t));
+	const struct tm *tm = gmtime(&t);
+	int n;
+
+	if (!tm || (unsigned)tm->tm_year + 1900 - 1000 > 9999 - 1000) {
+		t = time(NULL);
+		tm = gmtime(&t);
+	}
+	n = strftime(buf, size, fmt, tm);
 	return buf + n;
 }
 
@@ -678,7 +687,7 @@ static void set_up_response_in_xbuf(http_conn_t *c, unsigned status, const char 
 		goto add_extra; // 416: needs to show "Content-Range:" (it is in extra_hdr)
 	if (status < 0x40000-0x20000) { // skip "Date:", etc, generation for errors
 		// Date: response time (clients compute ages from it)
-		p = format_http_date(p, Date_DATEFMT, time(NULL)); // slow...
+		p = format_http_date(p, 6 + HTTP_DATE_BUFSIZE, Date_DATEFMT, time(NULL)); // slow...
 		*p++ = '\r';
 		*p++ = '\n';
 		// Content-Type: how to interpret the body (omitted if unknown)
@@ -1996,7 +2005,7 @@ static void handle_request(http_conn_t *c, unsigned reqlen)
 	// Validators: let clients check whether their cached copy is current.
 	// ETag includes nanoseconds: a file changed twice within a second
 	// still gets a new ETag (nginx's "sec-size" ETag doesn't).
-	format_http_date(lastmod, DATEFMT, st.st_mtime);
+	format_http_date(lastmod, sizeof(lastmod), DATEFMT, st.st_mtime);
 	sprintf(etag, "\"%lx-%"OFF_FMT"x\"", (unsigned long)st.st_mtime, st.st_size);
 //^^^ if you change this, check etag[] size calc!
 	xptr = xhdr + sprintf(xhdr,
