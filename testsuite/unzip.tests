@@ -57,7 +57,7 @@ rm -f *
 optional FEATURE_UNZIP_LZMA
 testing "unzip (archive with corrupted lzma 1)" "unzip -p ../unzip_bad_lzma_1.zip 2>&1; echo \$?" \
 "unzip: removing leading '/' from member names
-unzip: corrupted data
+unzip: bad lzma header
 unzip: inflate error
 1
 " \
@@ -69,7 +69,7 @@ rm -f *
 optional FEATURE_UNZIP_LZMA
 testing "unzip (archive with corrupted lzma 2)" "unzip -p ../unzip_bad_lzma_2.zip 2>&1; echo \$?" \
 "unzip: removing leading '/' from member names
-unzip: corrupted data
+unzip: bad lzma header
 unzip: inflate error
 1
 " \

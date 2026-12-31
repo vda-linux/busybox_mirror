@@ -87,7 +87,7 @@ testing "fatlabel FAT32 rootdir label wins over boot sector" \
 testing "fatlabel FAT12 boot sector label fallback" \
 	"rm input \\
 	&& mkfs.vfat -F12 -C input 2048 -n X \\
-	&& printf '\xe5' | dd of=input bs=1 seek=28672 conv=notrunc 2>/dev/null \\
+	&& $ECHO -ne '\xe5' | dd of=input bs=1 seek=28672 conv=notrunc 2>/dev/null \\
 	&& printf 'BOOTONLY   ' | dd of=input bs=1 seek=43 conv=notrunc 2>/dev/null \\
 	&& fatlabel input" \
 'BOOTONLY
