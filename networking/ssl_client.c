@@ -15,7 +15,7 @@
 //kbuild:lib-$(CONFIG_SSL_CLIENT) += ssl_client.o
 
 //usage:#define ssl_client_trivial_usage
-//usage:       "[-n SNI] { -s FD [-r FD] | HOST | -e PROG ARGS }"
+//usage:       "[-n SNI] { [-e] -s FD [-r FD] | HOST | -e PROG ARGS }"
 //usage:#define ssl_client_full_usage ""
 
 #include "libbb.h"
@@ -38,12 +38,10 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
 	tls = new_tls_state();
 
 	/* "+": stop on first non-option */
-	opt = getopt32(argv, "^+" "s:+r:+n:e" "\0"
-		"e--s:e--r:s--e:r--e", &tls->ofd, &tls->ifd, &sni
-	);
+	opt = getopt32(argv, "+" "s:+r:+n:e", &tls->ofd, &tls->ifd, &sni);
 	argv += optind;
 
-	if (opt & OPT_e) {
+	if ((opt & (OPT_e|OPT_s|OPT_r)) == OPT_e) {
 		/* -e PROG: run PROG and talk TLS to its stdin/stdout */
 		// Talk to local HTTP server behind local TLS server:
 		// printf "GET / HTTP/1.1\r\n\r\n" | ssl_client -e ssl_server -d PRIVKEY.der -e httpd -i
@@ -89,7 +87,7 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
 		tls->ifd = tls->ofd = create_and_connect_stream_or_die(argv[0], 443);
 
 	} else {
-		/* -s FD [-r FD] */
+		/* [-e] -s FD [-r FD] */
 		if (!(opt & OPT_s) || argv[0])
 			bb_show_usage();
 		if (!(opt & OPT_r)) {
@@ -100,7 +98,8 @@ int ssl_client_main(int argc UNUSED_PARAM, char **argv)
 
 	tls_handshake(tls, sni);
 
-	exit_if_stdin_closed = (opt & OPT_s) ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0;
+	/* -e with -s: exit when stdin is closed */
+	exit_if_stdin_closed = (opt & OPT_e) && (opt & OPT_s) ? TLSLOOP_EXIT_ON_LOCAL_EOF : 0;
 	tls_run_copy_loop(tls, /*flags*/ exit_if_stdin_closed);
 
 	return EXIT_SUCCESS;
