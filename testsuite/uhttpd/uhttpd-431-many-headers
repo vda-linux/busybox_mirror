@@ -59,7 +59,11 @@ send_with_n_headers() { # send_with_n_headers COUNT >RESPONSE
 printf 'Hello\n' >http/hello.txt
 
 # 2 + 99 = 101 lines: over the limit
-send_with_n_headers 99 | nc local:uhttpd.socket >RESPONSE.log || true
+# (from a file, not from a pipe: uhttpd responds and closes the connection
+# when it sees line 101. If nc has more to send then, it gets EPIPE
+# and exits without reading the response)
+send_with_n_headers 99 >REQUEST.txt
+nc local:uhttpd.socket <REQUEST.txt >RESPONSE.log || true
 # Date varies: drop it. Keep CRs: CRLF correctness is part of the test.
 # (not grep -v: it adds a newline if the last line has none)
 sed -e '/^Date: /d' -e '/^Last-Modified: /d' -e '/^ETag: /d' RESPONSE.log >RESPONSE.cmp
