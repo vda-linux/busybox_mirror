@@ -299,6 +299,9 @@ typedef uint64_t bb__aliased_uint64_t FIX_ALIASING;
  */
 #define get_le32(u32p) ({ uint32_t v = *(bb__aliased_uint32_t*)(u32p); SWAP_LE32(v); })
 
+/* Actually... "give it to me as return value" is so user-friendly */
+#define get_unaligned_long(buf) ({ long v; move_from_unaligned_long(v, buf); v; })
+
 
 /* ---- Size-saving "small" ints (arch-dependent) ----------- */
 

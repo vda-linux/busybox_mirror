@@ -72,6 +72,50 @@
 #endif
 
 
+// This needs to go to libbb?
+
+#if BB_UNALIGNED_MEMACCESS_OK
+# define memcmp16_au(a,b) memcmp16_aa(a,b)
+static long memcmp16_aa(const void *aa, const void *bb)
+{
+#if defined(__SSE__)
+	// any x86_64 has it... what SSE has NOT got
+	// is a way to compare two operands for equality in less than 3 uops
+	// pcmpeqb xmm0,xmm1; pmovmskb xmm1,eax; cmp 0xffff; je - NOOOOOO
+	// I would rather... cmpsq; je; cmpsq; je ?
+#endif
+	long r;
+	const long *a = aa;
+	const long *b = bb;
+	r = a[0] ^ b[0];
+#if LONG_MAX <= 0x7fffffffffffffff
+	r |= a[1] ^ b[1];
+# if LONG_MAX == 0x7fffffff
+	r |= a[2] ^ b[2];
+	r |= a[3] ^ b[3];
+# endif
+#endif
+	return r;
+}
+#else // !BB_UNALIGNED_MEMACCESS_OK
+static long memcmp16_au(const void *aa, const void *bb)
+{
+	long r;
+	const long *a = aa;
+	const long *b = bb;
+	r = a[0] ^ get_unaligned_long(&b[0]);
+# if LONG_MAX <= 0x7fffffffffffffff
+	r |= a[1] ^ get_unaligned_long(&b[1]);
+#  if LONG_MAX == 0x7fffffff
+	r |= a[2] ^ get_unaligned_long(&b[2]);
+	r |= a[3] ^ get_unaligned_long(&b[3]);
+#  endif
+# endif
+	return r;
+}
+#endif
+
+
 //TLS 1.2
 #define TLS_MAJ 3
 #define TLS_MIN 3
@@ -1198,14 +1242,8 @@ static void tls_aesgcm_decrypt(tls_state_t *tls, uint8_t *buf, int size)
 	COUNTER(nonce) = htonl(1);
 	aes_encrypt_one_block(&tls->aes_decrypt, nonce, scratch);
 	xorbuf_aligned_AES_BLOCK_SIZE(authtag, scratch);
-	{
-		unsigned n;
-		long *ours = (void*)(authtag);
-		long *rcvd = (void*)(buf + 8 + size);
-		for (n = 0; n < AES_BLOCK_SIZE / sizeof(long); n++)
-			if (ours[n] != rcvd[n])
-				tls_error_msg_and_die("GCM: bad record mac");
-	}
+	if (memcmp16_au(authtag, buf + 8 + size) != 0)
+		tls_error_msg_and_die("GCM: bad record mac");
 
 	if (!ENABLE_FEATURE_TLS_UNROLL_CTR) {
 		unsigned cnt;
